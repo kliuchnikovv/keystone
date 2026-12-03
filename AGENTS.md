@@ -61,7 +61,11 @@ Matter-over-WiFi.
   `go test ./...` in that directory (Go ≥ 1.24).
 - `scripts/` — `matter-build.sh` (esp-matter Docker build), `gen-hub-cert.sh` (TLS identity),
   `build-relay.sh` (the Go relay binary), `make-label.sh` (the label that goes on the box),
-  `kcon.py` (a board's console over USB: batch or interactive, `--watch`), and the relay
+  `flash-all.sh` (**all three boards of the hub, one command** — finds each board by MAC,
+  never erases the flash, so the Zigbee network and the Matter fabric survive),
+  `partition-table.py` (reads a partition table binary), `test-counts.sh` (counts the tests
+  and checks the numbers in the docs), `kcon.py` (a board's console over USB: batch or
+  interactive, `--watch`), and the relay
   deployment files for a VPS (`keystone-relay.service`, `keystone-relay.env.example`,
   `Caddyfile` — see [docs/relay-deploy.md](docs/relay-deploy.md)).
 - `docs/` — per-phase notes (wiring, expected output), `ota.md`, `app-protocol.md`
@@ -88,6 +92,15 @@ cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
+
+**How many tests?** `scripts/test-counts.sh` counts them the same way CI does and
+compares the result with the table in `docs/overview.md` § «Тесты»; `--check`
+is a CI job, so a number in the docs that has gone stale fails the push. Run
+`scripts/test-counts.sh --write` to update the table.
+
+**CI.** `.github/workflows/ci.yml` runs the host tests, the app tests (`vitest`
++ `tsc`) and the relay tests (`go vet` + `go test`) on every push to `main` and
+on every pull request — plus the test-count check. Nothing there needs hardware.
 
 **App (TypeScript, Node ≥ 22)** — from `app/`: `npm install`, `npm test` (vitest, includes the
 UI rendered in jsdom), `npm run typecheck`, `npm run mock-hub` (a fake home to point the app
@@ -131,6 +144,20 @@ hub from it) — see [relay/README.md](relay/README.md) and [docs/relay-security
   ```
 
 - `thread-c6` (Matter) builds in the esp-matter Docker image: `scripts/matter-build.sh thread-c6`.
+
+**All three boards at once** — `scripts/flash-all.sh` writes the brain, the
+Zigbee coordinator and the Thread/Matter chip, in that order:
+
+```bash
+scripts/flash-all.sh --list          # what is plugged in (port, chip, MAC)
+scripts/flash-all.sh                  # build what is missing, flash all three
+scripts/flash-all.sh --only brain     # one board: brain | zigbee | thread
+```
+
+It finds each board by its **MAC** (the port names swap on every re-plug) and
+**never erases the flash and never writes NVS** — the Zigbee network
+(`zb_storage`), the Thread dataset, the Matter fabric, the Wi-Fi credentials
+and the rules all survive. `--erase` is available and destructive.
 
 **The Matter build is resource-bounded on purpose.** It compiles ~1700 translation units of
 CHIP and links ~400 KB of objects, and it is memory hungry: measured on a Raspberry Pi 5 (4 GB),

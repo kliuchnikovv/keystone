@@ -157,8 +157,14 @@ The ESP32-CAM recorder is **not required** for any of this: it is one more possi
 asks for "a simple event log on SD"; a sink on the brain's own flash (a rotating file in a small LittleFS partition)
 or on an SD card on the brain would do as well, without a second board. Still open:
 
-- **A persistent sink** — the ring is empty after a reboot. Decide where (flash wear: batch writes, e.g. once a
-  minute and on `boot`/`panic`; or the CAM over the bus, or an SD card) and whether the app should read it with the same `history`.
+- **A persistent sink** — ✅ done: the history now outlives the boot. `core/event_store.hpp`
+  (portable: a fixed-width codec + a bounded file) and a dedicated `events` partition on the
+  brain's flash; the brain writes it in batches (once a minute and on `boot`) because a flash
+  cell wears out after ~100 000 erases. Hardware-verified: after three reboots the flash holds
+  four events with continuous sequence numbers. NVS was not an option — it is 24 KB and already
+  holds the Wi-Fi credentials, the token, the names, the rules, the schedules, the scenes and the
+  desired state. Still open: reading the old events in the app (the `history` request falls back
+  to the flash when the RAM ring has nothing older, but the app does not page that far back yet).
 - ✅ **Live push** — done: the main loop sends what is new every 250 ms as a `history` message (§5.1); the app polls
   only as a safety net once it has seen one.
 - **Rule/schedule/timer names** in events: they carry the slot number, which is reused, so "Rule 2 ran" can name a
