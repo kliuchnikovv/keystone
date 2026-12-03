@@ -79,6 +79,17 @@ run_host() {
   # number after "out of".
   HOST_COUNT="$(printf '%s\n' "$out" | sed -n 's/.*tests failed out of \([0-9][0-9]*\).*/\1/p' | tail -1)"
   HOST_COUNT="${HOST_COUNT:-0}"
+  # ctest EXITS 0 when it finds no tests at all ("No tests were found!!!") —
+  # and then there is no "out of N" line, so the count is 0. That is not a
+  # suite with no tests, it is a suite that was never built (the doctest
+  # fetch failed, the build did not produce the test binary), and it has to
+  # say so rather than look like "the project has no tests".
+  if [ "$HOST_COUNT" = "0" ]; then
+    say "host: ctest found no tests — the suite was not built"
+    printf '%s\n' "$out" | tail -10
+    echo "::error title=the host suite was not built::ctest found no tests (the build did not produce the test binary)"
+    return 1
+  fi
   say "host: $HOST_COUNT tests"
 }
 
