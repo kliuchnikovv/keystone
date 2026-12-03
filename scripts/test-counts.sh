@@ -30,19 +30,33 @@ HOST_COUNT=0
 APP_COUNT=0
 RELAY_COUNT=0
 
+# Where the verdict goes: the checker's own words, and the summary with the
+# numbers. CI publishes the summary as an artifact, so that a failure on a
+# runner that is not this machine says WHICH number was wrong instead of
+# being a guess.
+VERDICT_FILE="$ROOT/build/test-counts-verdict.txt"
+VERDICT_OUT="$ROOT/build/test-counts.txt"
+
 say() { printf '%s\n' "$*"; }
 
 # ---------------------------------------------------------------- host tests
 run_host() {
   if [ ! -d "$HOST_BUILD" ]; then
     say "host: configuring $HOST_BUILD"
-    cmake -S "$ROOT" -B "$HOST_BUILD" >/dev/null
+    if ! cmake -S "$ROOT" -B "$HOST_BUILD" >/dev/null; then
+      say "host: the configure failed"
+      return 1
+    fi
   fi
   say "host: building"
-  cmake --build "$HOST_BUILD" -j"$(nproc 2>/dev/null || echo 2)" >/dev/null
+  if ! cmake --build "$HOST_BUILD" -j"$(nproc 2>/dev/null || echo 2)" >/dev/null; then
+    say "host: the build failed"
+    return 1
+  fi
   local out
   out="$(ctest --test-dir "$HOST_BUILD" --output-on-failure 2>&1)" || {
     printf '%s\n' "$out" | tail -40
+    say "host: the tests failed"
     return 1
   }
   # ctest prints "100% tests passed, 0 tests failed out of 500" — take the
@@ -109,33 +123,16 @@ run_relay() {
 }
 
 run_all() {
-  run_host
-  run_app
-  run_relay
+  # Every suite is run even if an earlier one failed: the point of this
+  # script is to say what the numbers ARE, and a suite that did not run is
+  # part of the answer. `set -e` must not cut the run short — otherwise the
+  # verdict (the file CI publishes) is never written.
+  local rc=0
+  run_host || rc=$?
+  run_app || rc=$?
+  run_relay || rc=$?
+  return "$rc"
 }
-
-case "$MODE" in
-  --check|--write)
-    run_all
-    ;;
-  "")
-    # Counts only. The app tests are the slow part; if vitest has a cached
-    # result we take it, else we run the suite.
-    run_host
-    if [ -f "$ROOT/app/node_modules/.vitest-result.json" ]; then
-      APP_COUNT="$(sed -n 's/.*"numPassedTests":\([0-9]*\).*/\1/p' "$ROOT/app/node_modules/.vitest-result.json" | tail -1)"
-      APP_COUNT="${APP_COUNT:-0}"
-      say "app: $APP_COUNT tests (cached)"
-    else
-      run_app
-    fi
-    run_relay
-    ;;
-  *)
-    say "usage: $0 [--check|--write]" >&2
-    exit 2
-    ;;
-esac
 
 say ""
 say "host=$HOST_COUNT app=$APP_COUNT relay=$RELAY_COUNT"
@@ -247,9 +244,6 @@ PY
 # Two files: the checker's own words (written by the Python), and the summary
 # with the numbers (written here). The summary is written BEFORE the check, so
 # it is there even when the check exits the script.
-VERDICT_FILE="$ROOT/build/test-counts-verdict.txt"
-VERDICT_OUT="$ROOT/build/test-counts.txt"
-
 write_verdict() {
   local out="$VERDICT_OUT"
   mkdir -p "$(dirname "$out")" 2>/dev/null || true
@@ -268,24 +262,46 @@ write_verdict() {
   } >"$out" 2>&1 || true
 }
 
+# ---------------------------------------------------------------- the dispatch
+#
+# Everything is defined by now: the functions above are called from here, and
+# `set -u` catches a function that does not exist (which is how the verdict
+# went missing once: it was defined *after* the dispatch).
 case "$MODE" in
-  --write)
-    write_counts
-    write_verdict
-    ;;
-  --check)
-    # The checker's own words go to $VERDICT_FILE; the summary (the numbers it
-    # counted, the table it compared them with, and the checker's verdict) goes
-    # to $VERDICT_OUT, which CI publishes as an artifact.
-    #
-    # The summary is written BEFORE the check as well, so that it is there even
-    # if the check dies in a way that skips the rest of the script — and again
-    # after, so that it carries the checker's verdict.
-    rm -f "$VERDICT_FILE"
-    write_verdict
+  --check|--write)
+    # `set -e` must not cut this short: a suite that failed is exactly when
+    # the verdict is worth reading, and the verdict is written below.
     rc=0
-    check_counts || rc=$?
-    write_verdict
+    run_all || rc=$?
+    rm -f "$VERDICT_FILE"
+    if [ "$MODE" = "--check" ]; then
+      # The summary first (so it exists even if the check dies hard), then the
+      # check, then the summary again (so it carries the checker's verdict).
+      write_verdict
+      rc=0
+      check_counts || rc=$?
+      write_verdict
+    else
+      write_counts
+      write_verdict
+    fi
     exit "$rc"
+    ;;
+  "")
+    # Counts only. The app tests are the slow part; if vitest has a cached
+    # result we take it, else we run the suite.
+    run_host
+    if [ -f "$ROOT/app/node_modules/.vitest-result.json" ]; then
+      APP_COUNT="$(sed -n 's/.*"numPassedTests":\([0-9]*\).*/\1/p' "$ROOT/app/node_modules/.vitest-result.json" | tail -1)"
+      APP_COUNT="${APP_COUNT:-0}"
+      say "app: $APP_COUNT tests (cached)"
+    else
+      run_app
+    fi
+    run_relay
+    ;;
+  *)
+    say "usage: $0 [--check|--write]" >&2
+    exit 2
     ;;
 esac
