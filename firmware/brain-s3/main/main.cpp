@@ -3616,6 +3616,25 @@ void app_on_state(void* /*ctx*/, std::uint16_t entity, std::uint8_t attr, const 
   if (xQueueSend(g_app_ev_q, &e, 0) != pdTRUE) g_app_resync = true;  // clients resync, no gap recovery needed
 }
 
+// An entity the hub no longer knows (a chip started a fresh declaration cycle and
+// dropped it). The clients show the list of devices, so they have to hear about
+// the ones that went — otherwise the device stays on the screen with its last
+// value and the person believes it is still there.
+//
+// The coordinator drops the entities on the task that delivered its message (the
+// UART RX task), so the news is queued for the main loop, which owns the clients.
+QueueHandle_t g_gone_q = nullptr;
+std::atomic<bool> g_gone_resync{false};
+
+void app_on_entity_gone(void* /*ctx*/, std::uint16_t entity) noexcept {
+  if (g_gone_q == nullptr) return;
+  if (xQueueSend(g_gone_q, &entity, 0) != pdTRUE) {
+    // The queue is full: the clients will get a fresh snapshot instead, which
+    // replaces the whole list anyway.
+    g_gone_resync = true;
+  }
+}
+
 // How the last attempt to add a Matter device stands. The main loop owns it: matter_bridge's
 // progress reports arrive on the bridge's worker task (queued) and the app asks for it
 // (`matter.status`) or hears about it (the `matter` push).
@@ -5349,6 +5368,9 @@ extern "C" void app_main(void) {
   g_bus = &bus;
 
   static EXT_RAM_BSS_ATTR core::RadioCoordinator<Registry> coord(bus, reg);
+  // A chip that starts a fresh declaration cycle drops its entities. The clients
+  // show the list of devices, so they have to hear about the ones that went.
+  coord.on_removed(&app_on_entity_gone, nullptr);
   static EXT_RAM_BSS_ATTR core::StateMachine<Registry> sm(bus, reg);
   static EXT_RAM_BSS_ATTR Dispatcher disp(bus, reg);
   static EXT_RAM_BSS_ATTR core::ChipMonitor monitor(bus, &now_ms, nullptr);
@@ -5440,6 +5462,8 @@ extern "C" void app_main(void) {
   g_app_ev_q = xQueueCreate(32, sizeof(AppEvent));
   g_dev_ota_q = xQueueCreate(16, sizeof(DevOtaEvent));
   g_matter_q = xQueueCreate(8, sizeof(MatterUpdate));
+  // The entities that went away: the coordinator drops them on the UART RX task.
+  g_gone_q = xQueueCreate(32, sizeof(std::uint16_t));
   g_app_pending_mu = xSemaphoreCreateMutex();
   {
     char tok[core::app::kMaxToken + 1] = {};
@@ -5707,6 +5731,16 @@ extern "C" void app_main(void) {
         core::app::encode_state(w, ev.entity, ev.attr, ev.value);
         if (w.ok()) hub_broadcast(b, w.size());
       }
+      // The entities that went away (a chip started a fresh declaration cycle).
+      // The client drops them from its list.
+      std::uint16_t gone = 0;
+      while (g_gone_q != nullptr && xQueueReceive(g_gone_q, &gone, 0) == pdTRUE) {
+        if (hub_client_count() == 0) continue;
+        char b[64];
+        core::JsonWriter w(b, sizeof(b));
+        core::app::encode_entity_removed(w, gone);
+        if (w.ok()) hub_broadcast(b, w.size());
+      }
       // The firmware session of a Zigbee device (the chip reports the phase).
       DevOtaEvent de;
       while (xQueueReceive(g_dev_ota_q, &de, 0) == pdTRUE) {
@@ -5778,7 +5812,10 @@ extern "C" void app_main(void) {
           AppSource src(reg, rules, schedule_table, timer_table, scene_store, coord, t);
           const std::uint32_t fp = src.fingerprint();
           const bool overflow = g_app_resync.exchange(false);
-          if (overflow || fp != app_last_fp) {
+          // The removals that did not fit into the queue: a fresh snapshot
+          // replaces the whole list, so nothing is lost.
+          const bool gone_overflow = g_gone_resync.exchange(false);
+          if (overflow || gone_overflow || fp != app_last_fp) {
             app_last_fp = fp;
             app_send_snapshot(-1, src);  // structure changed (or events were lost): start over
           }

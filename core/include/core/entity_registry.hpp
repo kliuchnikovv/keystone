@@ -41,6 +41,11 @@ class EntityRegistry {
   using Names = EntityNames<MaxEntities, MaxNameLen>;
   using Rooms = EntityRooms<MaxEntities>;
 
+  /** How many entities the table holds. A caller that needs a buffer for them
+   * (the radio coordinator, when it reports the entities it drops) sizes it
+   * with this. */
+  static constexpr std::size_t kMaxEntities = MaxEntities;
+
   /** How long a name may be, in bytes (without the terminator). Buffers that hold a
    * name have to be at least this big - the compiler checks that, too. */
   static constexpr std::size_t kMaxNameLen = MaxNameLen;

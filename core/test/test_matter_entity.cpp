@@ -421,3 +421,30 @@ TEST_CASE("Matter values become hub values, unit conversions included") {
     CHECK_FALSE(to_hub(A::kEvent, as_unsigned(1), v));
   }
 }
+
+// ---- what to do with a node the hub could not read ---------------------------------------
+//
+// The bridge reads a Matter node's descriptor when the device joins and again on
+// every boot. The second read can fail — the device is asleep, out of range,
+// mid-reboot — and the hub's registry is cleared for every chip that starts a
+// fresh declaration cycle.
+//
+// What happens to the node then decides whether the sensor is still in the app
+// or gone for good.
+
+TEST_CASE("a node that has just joined is released; a node that was there is kept") {
+  using core::matter::NodeVerdict;
+  using core::matter::verdict_for;
+
+  // A device that has just joined: it can be released. The person removes it
+  // from the app if they want it gone.
+  CHECK(verdict_for(/*attempt=*/true, /*has_known_entities=*/false) == NodeVerdict::kForget);
+  CHECK(verdict_for(/*attempt=*/true, /*has_known_entities=*/true) == NodeVerdict::kForget);
+
+  // A node that was already there and worked before: keep it, so it comes back
+  // when the device answers. Forget it and the sensor is gone for good.
+  CHECK(verdict_for(/*attempt=*/false, /*has_known_entities=*/true) == NodeVerdict::kKeep);
+
+  // Nothing to re-declare: keeping the slot would leave an empty reservation.
+  CHECK(verdict_for(/*attempt=*/false, /*has_known_entities=*/false) == NodeVerdict::kForget);
+}

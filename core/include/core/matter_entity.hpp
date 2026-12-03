@@ -535,4 +535,38 @@ inline WritePlan to_matter_identify(std::uint16_t seconds) noexcept {
   return plan;
 }
 
+// ---- what to do with a node whose descriptor did not come ------------------------------------
+//
+// A Matter node can be read twice: once when the hub learns about it (the
+// commissioning) and again on every boot. The second read can fail — the device
+// is asleep, out of range, mid-reboot — and the hub's registry is cleared for
+// every chip that starts a fresh declaration cycle.
+//
+// What happens to the node then is a decision the firmware used to make ad hoc,
+// and it is the difference between "the sensor is in the app" and "the sensor
+// vanished". It is a pure question, so it lives here and is tested here.
+
+// What to do with a node the hub could not read this time round.
+enum class NodeVerdict : std::uint8_t {
+  kForget = 0,  // the device is not ours to model: release the slot
+  kKeep = 1,    // keep the slot and the last entity list: the device may come back
+};
+
+// The verdict for a node whose plan is empty.
+//
+// `attempt` says whether the node has just joined (the commissioning) or was
+// already there (the restore). A device that has just joined can be released:
+// the person removes it from the app if they want it gone. A node that was
+// already there worked before — throwing it away because one read came back
+// empty drops the sensor from the hub *and* from NVS, and nothing would ever
+// declare it again, so it would simply vanish from the app.
+//
+// `has_known_entities` says whether the bridge still remembers an entity list
+// for the node. Without one there is nothing to re-declare, so keeping the slot
+// would only leave an empty reservation behind.
+inline NodeVerdict verdict_for(bool attempt, bool has_known_entities) noexcept {
+  if (attempt) return NodeVerdict::kForget;
+  return has_known_entities ? NodeVerdict::kKeep : NodeVerdict::kForget;
+}
+
 }  // namespace core::matter

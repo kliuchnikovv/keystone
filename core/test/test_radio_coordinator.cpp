@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -390,5 +391,104 @@ TEST_CASE("UNDECLARE from a chip that does not own the entity is ignored") {
   // An unknown id is harmless too.
   u.entity_id = 0x0FFF;
   chip.publish(u, nullptr, 0);
+  CHECK(reg.size() == 1);
+}
+
+// ---- "the entity is gone" -----------------------------------------------------------------
+//
+// A chip that starts a fresh declaration cycle drops its entities from the
+// registry. The clients show the list of devices, so they have to hear about the
+// ones that went — otherwise the device stays on the screen with its last value
+// and the person believes it is still there.
+
+namespace {
+
+// Records the entity ids that were reported as gone.
+struct Gone {
+  std::vector<std::uint16_t> ids;
+  static void on(void* ctx, std::uint16_t entity_id) noexcept {
+    static_cast<Gone*>(ctx)->ids.push_back(entity_id);
+  }
+};
+
+}  // namespace
+
+TEST_CASE("a fresh declaration cycle reports the entities it dropped") {
+  InMemoryLink la, lb;
+  InMemoryLink::connect(la, lb);
+  UartTransport brain(la);
+  UartTransport chip(lb);
+  Registry reg;
+  core::RadioCoordinator<Registry> coord(brain, reg);
+
+  Gone gone;
+  REQUIRE(coord.on_removed(&Gone::on, &gone));
+
+  chip.publish(mk(MsgType::Hello, 0x01, 1), nullptr, 0);
+  publish_declare(chip, 0x01, 0x0010, DeviceType::Light, kLight.data(), 2);
+  publish_declare(chip, 0x01, 0x0020, DeviceType::Switch, kSwitch.data(), 1);
+  chip.publish(mk(MsgType::DeclareEnd, 0x01, 1), nullptr, 0);
+  REQUIRE(reg.size() == 2);
+  CHECK(gone.ids.empty());
+
+  // The chip announces itself again: a fresh cycle, the entities are dropped.
+  chip.publish(mk(MsgType::Hello, 0x01, 1), nullptr, 0);
+
+  CHECK(reg.size() == 0);
+  REQUIRE(gone.ids.size() == 2);
+  CHECK(std::find(gone.ids.begin(), gone.ids.end(), 0x0010) != gone.ids.end());
+  CHECK(std::find(gone.ids.begin(), gone.ids.end(), 0x0020) != gone.ids.end());
+}
+
+TEST_CASE("a reboot reports the entities it dropped, and only that chip's") {
+  InMemoryLink la, lb;
+  InMemoryLink::connect(la, lb);
+  UartTransport brain(la);
+  UartTransport chip(lb);
+  Registry reg;
+  core::RadioCoordinator<Registry> coord(brain, reg);
+
+  Gone gone;
+  coord.on_removed(&Gone::on, &gone);
+
+  chip.publish(mk(MsgType::Hello, 0x01, 1), nullptr, 0);
+  publish_declare(chip, 0x01, 0x0010, DeviceType::Light, kLight.data(), 2);
+  chip.publish(mk(MsgType::DeclareEnd, 0x01, 1), nullptr, 0);
+  chip.publish(mk(MsgType::Hello, 0x03, 1), nullptr, 0);
+  publish_declare(chip, 0x03, 0x0300, DeviceType::Sensor, kSensor.data(), 3);
+  chip.publish(mk(MsgType::DeclareEnd, 0x03, 1), nullptr, 0);
+  REQUIRE(reg.size() == 2);
+  gone.ids.clear();
+
+  // The Zigbee chip reboots (new boot_id): only its own entities go.
+  chip.publish(mk(MsgType::Heartbeat, 0x01, 2), nullptr, 0);
+
+  REQUIRE(gone.ids.size() == 1);
+  CHECK(gone.ids[0] == 0x0010);
+  CHECK(reg.find(0x0300) != nullptr);  // the Matter device is untouched
+}
+
+TEST_CASE("a chip that drops nothing reports nothing") {
+  InMemoryLink la, lb;
+  InMemoryLink::connect(la, lb);
+  UartTransport brain(la);
+  UartTransport chip(lb);
+  Registry reg;
+  core::RadioCoordinator<Registry> coord(brain, reg);
+
+  Gone gone;
+  coord.on_removed(&Gone::on, &gone);
+
+  // A chip that was never heard from: nothing to drop.
+  chip.publish(mk(MsgType::Heartbeat, 0x01, 1), nullptr, 0);
+  CHECK(gone.ids.empty());
+
+  // A HEARTBEAT with the same boot_id does not disturb anything either.
+  chip.publish(mk(MsgType::Hello, 0x01, 1), nullptr, 0);
+  publish_declare(chip, 0x01, 0x0010, DeviceType::Light, kLight.data(), 2);
+  chip.publish(mk(MsgType::DeclareEnd, 0x01, 1), nullptr, 0);
+  gone.ids.clear();
+  chip.publish(mk(MsgType::Heartbeat, 0x01, 1), nullptr, 0);
+  CHECK(gone.ids.empty());
   CHECK(reg.size() == 1);
 }

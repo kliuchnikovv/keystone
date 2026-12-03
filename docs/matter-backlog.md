@@ -1816,6 +1816,59 @@ Home." — true for both kinds of device.
 
 Still missing: a run on real hardware (the TIMMERFLOTTE in the fabric).
 
+### A Matter sensor that vanished from the app (01.12.2026, built — not yet on hardware)
+
+A temperature sensor was in the hub and in the app, and then it was gone — with
+nothing rewritten, no work in progress. The NVS was never the culprit: the
+co-processor's `bridge:` namespace still held the bridged endpoint
+(`b/epida` → endpoint 2, `b/2/pi` → device type `0x00300100`, `b/2/da` →
+`BridgedAddr{chip 0x01, entity 0x0100}`). The record was there; the *hub* had
+forgotten the entity.
+
+**How it went wrong.** Three things lined up:
+
+1. **`RadioCoordinator` clears a chip on every declaration cycle** (a HELLO, or
+   a boot_id change — `core/include/core/radio_coordinator.hpp`). That is the
+   resync primitive of SPEC §4.4: the chip lost everything it had in RAM, so
+   its old declarations are dropped and it is asked again. The Matter pseudo-chip
+   (0x03) is answered by `matter_bridge::republish()` — but that only re-declares
+   the nodes the bridge *still holds*, and a node whose descriptor read had
+   failed was dropped from that table entirely.
+2. **A failed read destroyed the node.** `handle_power_source()` called
+   `forget_slot()` whenever the plan came out empty — in the *restore* path as
+   well as in the commissioning path. `forget_slot()` wipes the slot **and saves
+   the NVS table**, so the node was gone for good: nothing would ever declare it
+   again, and it could not come back even if the device answered the next
+   second.
+3. **Nobody told the app.** `core::app::encode_entity_removed()` existed and the
+   app handled `{"type":"entity","op":"remove"}` — but the brain never called
+   it. A removal reached the client only through a full snapshot.
+
+**The fix.**
+
+- *The node is kept.* A device that has **just joined** may be released (the
+  person removes it from the app); a node that **was already there** worked
+  before, so one empty read must not throw it away. The decision is a pure
+  function in the core — `core::matter::verdict_for()` — so it is host-tested.
+- *The last known entity list is kept.* The bridge remembers the entity list
+  that worked (`known_entities`) and persists it in NVS (the `matter/ents` blob,
+  next to `matter/nodes`). A republish declares that list, so a device that is
+  asleep at the moment the hub restarts is still in the app — and its values
+  resume as soon as it reports them.
+- *A failed read is not repeated in a loop.* `handle_descriptor(false)` used to
+  leave the slot `!modelled`, so `start_next_restore()` took the very same slot
+  again and again — an endless loop that kept the worker busy and stopped the
+  other nodes from being read. The slot is now marked "do not read again for
+  now", and the next declaration cycle reads it again.
+- *The app hears about a removal.* `RadioCoordinator` grew an `on_removed()`
+  callback: it reports the entity ids it dropped, the brain queues them, and the
+  main loop sends `{"type":"entity","op":"remove"}` to the clients. A device
+  that really left now leaves the screen instead of sitting there with its last
+  value.
+
+The device that really left is still removed explicitly (the app's **Remove
+device**), not by a failed read — that is the one path that must stay loud.
+
 ### The image had to fit again: the removal's 6 KB (16.11.2026)
 
 Taking a device out of the fabric needs one thing the hub did not have before:

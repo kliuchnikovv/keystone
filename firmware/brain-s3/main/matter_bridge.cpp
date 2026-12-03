@@ -123,6 +123,21 @@ struct RuntimeNode {
   // Whether this device has the Identify cluster at all (a sensor without it
   // cannot be told to blink).
   bool has_identify = false;
+  // The last entity list that worked, kept separately from the one above.
+  //
+  // `entities` is what the *current* descriptor read produced; it is empty when
+  // the read failed (the device is asleep, out of range, mid-reboot). The hub's
+  // registry, however, was just cleared for this chip — so a republish that
+  // declared nothing would leave the sensor missing from the app, and it would
+  // only come back when the device happened to answer.
+  //
+  // Keeping the last known list means the bridge can always re-declare the
+  // device it knew about: the hub keeps showing it, and the values resume as
+  // soon as the device reports them again. A device that really left is removed
+  // explicitly (the app's "Remove device"), not by a failed read.
+  std::uint8_t known_entity_count = 0;
+  RuntimeEntity known_entities[kEntitiesPerNode] = {};
+  bool has_known_entities = false;
 };
 
 RuntimeNode g_nodes[kSlots];
@@ -347,9 +362,44 @@ constexpr const char* kNodeNamespace = "matter";
 constexpr const char* kNodesKey = "nodes";
 constexpr std::uint32_t kNodesMagic = 0x4D54524EU;  // "MTRN"
 
+// The entity list of every node, as it was last read. It is kept so that a
+// bridge that cannot reach a device right now still declares it: the hub's
+// registry is cleared on every declaration cycle, and a node that answers
+// later would otherwise be missing from the app until the next read.
+//
+// Without this, a device that is asleep (or out of range) at the moment the hub
+// restarts disappears from the app and stays gone — that is the "the sensor
+// vanished" case.
+constexpr const char* kEntitiesKey = "ents";
+constexpr std::uint32_t kEntitiesMagic = 0x4D54454EU;  // "MTEN"
+
 struct SavedNodes {
   std::uint32_t magic;
   std::uint64_t node_id[kSlots];
+};
+
+// The persisted form of one entity. It mirrors RuntimeEntity/RuntimeAttr, but
+// packed by hand: the structures have padding, and a blob in NVS must be
+// exactly the same bytes on every boot.
+struct SavedAttr {
+  std::uint8_t attr;
+  std::uint8_t type;
+  std::uint16_t endpoint;
+  std::uint32_t cluster;
+  std::uint32_t path;
+};
+
+struct SavedEntity {
+  std::uint16_t id;
+  std::uint8_t device_type;
+  std::uint8_t attr_count;
+  SavedAttr attrs[kAttrsPerEntity];
+};
+
+struct SavedEntities {
+  std::uint32_t magic;
+  std::uint8_t count[kSlots];               // entities per node
+  SavedEntity ents[kSlots][kEntitiesPerNode];
 };
 
 void save_slots() {
@@ -369,6 +419,74 @@ void save_slots() {
   if (err != ESP_OK) ESP_LOGW(kTag, "cannot save the Matter node table: %s", esp_err_to_name(err));
 }
 
+// The entity list of every node, saved next to the node ids.
+void save_entities() {
+  SavedEntities saved{};
+  saved.magic = kEntitiesMagic;
+  for (std::size_t i = 0; i < kSlots; ++i) {
+    const RuntimeNode& node = g_nodes[i];
+    if (!node.used || !node.has_known_entities) continue;
+    saved.count[i] = node.known_entity_count;
+    for (std::uint8_t e = 0; e < node.known_entity_count; ++e) {
+      const RuntimeEntity& src = node.known_entities[e];
+      SavedEntity& dst = saved.ents[i][e];
+      dst.id = src.id;
+      dst.device_type = static_cast<std::uint8_t>(src.device_type);
+      dst.attr_count = src.attr_count;
+      for (std::uint8_t a = 0; a < src.attr_count; ++a) {
+        dst.attrs[a].attr = src.attrs[a].attr;
+        dst.attrs[a].type = static_cast<std::uint8_t>(src.attrs[a].type);
+        dst.attrs[a].endpoint = src.attrs[a].endpoint;
+        dst.attrs[a].cluster = src.attrs[a].cluster;
+        dst.attrs[a].path = src.attrs[a].path;
+      }
+    }
+  }
+  nvs_handle_t handle;
+  if (nvs_open(kNodeNamespace, NVS_READWRITE, &handle) != ESP_OK) {
+    ESP_LOGW(kTag, "cannot save the Matter entity table");
+    return;
+  }
+  const esp_err_t err = nvs_set_blob(handle, kEntitiesKey, &saved, sizeof(saved));
+  if (err == ESP_OK) nvs_commit(handle);
+  nvs_close(handle);
+  if (err != ESP_OK) ESP_LOGW(kTag, "cannot save the Matter entity table: %s", esp_err_to_name(err));
+}
+
+// The entity lists the hub knew last time. A node that cannot be reached now
+// still gets its entities back from here.
+void load_entities() {
+  SavedEntities saved{};
+  std::size_t len = sizeof(saved);
+  nvs_handle_t handle;
+  if (nvs_open(kNodeNamespace, NVS_READONLY, &handle) != ESP_OK) return;
+  const esp_err_t err = nvs_get_blob(handle, kEntitiesKey, &saved, &len);
+  nvs_close(handle);
+  if (err != ESP_OK || len != sizeof(saved) || saved.magic != kEntitiesMagic) return;
+  for (std::size_t i = 0; i < kSlots; ++i) {
+    if (saved.count[i] == 0 || saved.count[i] > kEntitiesPerNode) continue;
+    RuntimeNode& node = g_nodes[i];
+    node.known_entity_count = saved.count[i];
+    for (std::uint8_t e = 0; e < saved.count[i]; ++e) {
+      const SavedEntity& src = saved.ents[i][e];
+      RuntimeEntity& dst = node.known_entities[e];
+      dst.id = src.id;
+      dst.device_type = static_cast<hubproto::DeviceType>(src.device_type);
+      dst.attr_count = src.attr_count;
+      for (std::uint8_t a = 0; a < src.attr_count; ++a) {
+        dst.attrs[a].attr = src.attrs[a].attr;
+        dst.attrs[a].type = static_cast<hubproto::ValueType>(src.attrs[a].type);
+        dst.attrs[a].endpoint = src.attrs[a].endpoint;
+        dst.attrs[a].cluster = src.attrs[a].cluster;
+        dst.attrs[a].path = src.attrs[a].path;
+      }
+    }
+    node.has_known_entities = true;
+    ESP_LOGI(kTag, "restoring %u known entity(ies) of Matter node in slot %u",
+             static_cast<unsigned>(saved.count[i]), static_cast<unsigned>(i));
+  }
+}
+
 void load_slots() {
   SavedNodes saved{};
   std::size_t len = sizeof(saved);
@@ -384,6 +502,9 @@ void load_slots() {
     ESP_LOGI(kTag, "restoring Matter node 0x%016llx in slot %u",
              static_cast<unsigned long long>(saved.node_id[i]), static_cast<unsigned>(i));
   }
+  // The entity lists of those nodes, so a device that does not answer right
+  // now still shows up in the app (see load_entities).
+  load_entities();
 }
 
 // ---- slots -------------------------------------------------------------------------------
@@ -471,10 +592,46 @@ void fail_attempt(hubproto::MatterCode code) {
 // appliance, an over-the-air updater, …). Release the slot for the next device instead of
 // keeping a reservation that would never declare anything; the node itself stays on the CHIP
 // fabric until the person removes it (Remove device -> handle_unpair).
+//
+// Only for a device that has just joined: a node that was already there and worked
+// must not be forgotten because one read came back empty (see handle_power_source).
 void forget_slot(std::uint8_t slot) {
   if (slot >= kSlots) return;
   g_nodes[slot] = RuntimeNode{};
   save_slots();
+  save_entities();  // the node is gone: its entity list goes with it
+}
+
+// The node is on the fabric and was there before, but this time its descriptor
+// says nothing the hub models — or the read failed altogether.
+//
+// This is NOT the same as a device that has just joined: that one can be released
+// (the person can remove it from the app). This one worked before, so throwing its
+// slot away would drop the sensor from the hub *and* from NVS — and nothing would
+// ever declare it again, because the bridge only re-declares the slots it still
+// holds (republish()). The device would simply vanish from the app.
+//
+// So the slot is kept, and with it the last entity list that worked: the bridge
+// keeps declaring the device the hub already knows, so it stays in the app, and
+// the values resume as soon as the device reports them again.
+//
+// The list that worked is put back into `entities` — that is the list the
+// subscription and the incoming reports are matched against, so the device keeps
+// working instead of just sitting there.
+//
+// "modelled" says "do not read this node again for now": the read that just
+// failed must not be repeated in a loop (see handle_descriptor). The next
+// republish — what a fresh declaration cycle triggers — reads it again.
+void keep_slot(std::uint8_t slot) {
+  if (slot >= kSlots) return;
+  RuntimeNode& node = g_nodes[slot];
+  node.modelled = true;
+  node.entity_count = 0;
+  if (!node.has_known_entities) return;
+  for (std::uint8_t e = 0; e < node.known_entity_count; ++e) {
+    node.entities[e] = node.known_entities[e];
+  }
+  node.entity_count = node.known_entity_count;
 }
 
 // ---- descriptor read ---------------------------------------------------------------------
@@ -832,8 +989,17 @@ void handle_descriptor(bool ok) {
       // of leaving an invisible node behind.
       release_attempt(false);
       report(hubproto::MatterState::Failed, hubproto::MatterCode::Failed, 0);
-    }
-    if (!attempt) {
+    } else {
+      // The node stays in the table and keeps its last known entities (the device
+      // is simply not answering), but it must not be picked again right away:
+      // start_next_restore() would take the very same slot, read it again, fail
+      // again — an endless loop that keeps the worker busy and never lets the
+      // other nodes be read.
+      //
+      // "modelled" says "do not read this node again for now". It is cleared by
+      // the next republish (which is what a fresh declaration cycle triggers), so
+      // the device is tried again when the hub next talks to it.
+      if (g_build.slot < kSlots) g_nodes[g_build.slot].modelled = true;
       Request req;
       req.op = Op::kRestoreNext;
       xQueueSend(g_queue, &req, 0);
@@ -896,11 +1062,24 @@ void handle_power_source() {
   if (!plan.known) {
     ESP_LOGW(kTag, "node 0x%016llx has nothing the hub models",
              static_cast<unsigned long long>(g_build.node_id));
-    forget_slot(g_build.slot);
-    if (attempt) {
-      release_attempt(false);
-      report(hubproto::MatterState::Failed, hubproto::MatterCode::Unsupported, 0);
+    // What to do with the node: a device that has just joined can be released;
+    // a node that was already there is kept, so it comes back when it answers
+    // (core::matter::verdict_for decides, and the core test covers it).
+    const core::matter::NodeVerdict verdict =
+        core::matter::verdict_for(attempt, g_nodes[g_build.slot].has_known_entities);
+    if (verdict == core::matter::NodeVerdict::kForget) {
+      forget_slot(g_build.slot);
+      if (attempt) {
+        release_attempt(false);
+        report(hubproto::MatterState::Failed, hubproto::MatterCode::Unsupported, 0);
+      } else {
+        Request req{Op::kRestoreNext};
+        xQueueSend(g_queue, &req, 0);
+      }
     } else {
+      keep_slot(g_build.slot);
+      ESP_LOGW(kTag, "node 0x%016llx is kept: the hub will try it again",
+               static_cast<unsigned long long>(g_build.node_id));
       Request req{Op::kRestoreNext};
       xQueueSend(g_queue, &req, 0);
     }
@@ -942,6 +1121,17 @@ void handle_power_source() {
     }
     node.entity_count = static_cast<std::uint8_t>(e + 1);
   }
+
+  // This is the entity list that works: remember it, so a later republish can
+  // declare the device even when the device does not answer right now.
+  node.known_entity_count = node.entity_count;
+  for (std::uint8_t e = 0; e < node.entity_count; ++e) {
+    node.known_entities[e] = node.entities[e];
+  }
+  node.has_known_entities = node.entity_count > 0;
+  // It survives a reboot too, so a device that is asleep when the hub restarts
+  // is still in the app afterwards.
+  save_entities();
 
   for (std::uint8_t e = 0; e < node.entity_count; ++e) publish_declare(node.entities[e]);
   publish_declare_end();
@@ -1055,6 +1245,7 @@ void handle_unpair(const Request& req) {
     }
   }
   save_slots();
+  save_entities();  // the device is gone: its entity list goes with it
 
   auto& client = esp_matter::controller::matter_controller_client::get_instance();
   auto* commissioner = client.get_commissioner();
@@ -1505,11 +1696,35 @@ void worker(void*) {
         break;
 
       case Op::kRepublish: {
+        // The hub has just cleared this chip's entities (a fresh declaration
+        // cycle) and asked for them again. Every node we know must be declared
+        // back — including the ones whose descriptor read failed this time
+        // round: their last known entity list is declared instead, so the
+        // device stays in the app instead of vanishing until it happens to
+        // answer.
         for (auto& node : g_nodes) {
           if (!node.used) continue;
-          for (std::uint8_t e = 0; e < node.entity_count; ++e) publish_declare(node.entities[e]);
+          // The list that works: the one just read, or the last one that did.
+          const RuntimeEntity* ents = node.entity_count > 0 ? node.entities : node.known_entities;
+          const std::uint8_t n = node.entity_count > 0 ? node.entity_count : node.known_entity_count;
+          if (n == 0) continue;
+          if (node.entity_count == 0) {
+            ESP_LOGW(kTag,
+                     "node 0x%016llx did not describe itself: re-declaring the %u entity(ies) "
+                     "the hub already knows",
+                     static_cast<unsigned long long>(node.node_id), static_cast<unsigned>(n));
+          }
+          for (std::uint8_t e = 0; e < n; ++e) publish_declare(ents[e]);
+          // The node is read again: a fresh declaration cycle is the moment to
+          // ask the device how it looks now.
+          node.modelled = false;
         }
         publish_declare_end();
+        // The nodes that did not answer are read again — but not in a tight
+        // loop: the read that just failed is not repeated here, the next
+        // declaration cycle is.
+        Request next{Op::kRestoreNext};
+        xQueueSend(g_queue, &next, 0);
         break;
       }
 
