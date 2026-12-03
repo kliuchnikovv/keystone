@@ -61,7 +61,15 @@ run_app() {
     printf '%s\n' "$out" | tail -40
     return 1
   }
-  APP_COUNT="$(printf '%s\n' "$out" | sed -n 's/.*Tests *\([0-9][0-9]*\) passed.*/\1/p' | tail -1)"
+  # vitest prints "Tests  607 passed | 15 skipped (622)" — the number in
+  # brackets is the total, which is what "how many tests are there" means.
+  # The skipped ones are still tests (they are skipped on this platform, not
+  # missing), so they are counted.
+  APP_COUNT="$(printf '%s\n' "$out" | sed -n 's/.*Tests .*(\([0-9][0-9]*\)).*/\1/p' | tail -1)"
+  if [ -z "$APP_COUNT" ] || [ "$APP_COUNT" = "0" ]; then
+    # Older vitest output: "Tests  578 passed (578)".
+    APP_COUNT="$(printf '%s\n' "$out" | sed -n 's/.*Tests *\([0-9][0-9]*\) passed.*/\1/p' | tail -1)"
+  fi
   APP_COUNT="${APP_COUNT:-0}"
   say "app: $APP_COUNT tests"
 }
