@@ -55,7 +55,17 @@ run_host() {
 # ---------------------------------------------------------------- app tests
 run_app() {
   say "app: installing"
-  (cd "$ROOT/app" && npm ci --silent >/dev/null 2>&1 || npm install --silent >/dev/null)
+  # `npm ci` wipes node_modules and reinstalls from the lockfile; `npm install`
+  # is the fallback for a lockfile that is out of sync. A failure here is NOT
+  # swallowed: the count would then be taken from a broken install and the
+  # comparison would fail with a number that means nothing.
+  if ! (cd "$ROOT/app" && npm ci --silent >/dev/null 2>&1); then
+    say "app: npm ci failed, trying npm install"
+    if ! (cd "$ROOT/app" && npm install --silent >/dev/null 2>&1); then
+      say "app: the dependencies could not be installed"
+      return 1
+    fi
+  fi
   local out
   out="$(cd "$ROOT/app" && npm test 2>&1)" || {
     printf '%s\n' "$out" | tail -40
@@ -194,6 +204,13 @@ for tool, value in want.items():
     if value == "unknown":
         # The tool that counts this suite is not installed here, so the number
         # cannot be checked — do not fail on it.
+        continue
+    if value == "0":
+        # A zero means the suite did not run (a broken install, a missing
+        # tool) — not that the project has no tests. Say so, because
+        # "the doc says 520, the tests say 0" sends the reader looking in the
+        # wrong place.
+        bad.append(f"{tool}: the suite did not run — the count is 0")
         continue
     if m.group(1) != value:
         bad.append(f"{tool}: the doc says {m.group(1)}, the tests say {value}")

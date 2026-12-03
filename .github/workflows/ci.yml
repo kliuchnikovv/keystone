@@ -70,13 +70,14 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: app/package-lock.json
-      - name: install
-        run: npm ci
-        working-directory: app
       # The docs used to quote test counts that had drifted (the roadmap said
-      # "322 vitest / 349 host tests" when it was 578 / 500). This job counts
+      # "322 vitest / 349 host tests" when it was 622 / 520). This job counts
       # the tests the same way the three jobs above do and compares the result
       # with the table in docs/overview.md — so a stale number fails the push
       # instead of quietly misleading the next reader.
+      #
+      # The script installs the app's dependencies itself (it has to, to count
+      # the tests), so this job does not run `npm ci` separately — two installs
+      # of the same tree in a row is just a way to lose a race.
       - name: check
         run: scripts/test-counts.sh --check
