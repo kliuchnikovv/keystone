@@ -16,9 +16,15 @@
 #   Subtype `spiffs` is a placeholder: LittleFS reads a SPIFFS-typed partition
 #   fine, and switching to a dedicated `littlefs` subtype is a one-liner once
 #   the plugin loader lands.
-# - 6 MB past `plugins` is left unformatted, as headroom for future partitions
-#   (bigger OTA slots on esp-matter growth, a scene/history persistence blob,
-#   firmware OTA images for other devices, etc.).
+# - `events` is the persistent event log (core/event_store.hpp): the history
+#   has to survive a reboot, so it cannot live in the RAM ring. It is its own
+#   partition because NVS is only 24 KB and is already full of the Wi-Fi
+#   credentials, the token, the names, the rules, the schedules, the scenes
+#   and the desired state — and because a blob of several hundred events does
+#   not belong in NVS, which wears out and does not do bulk writes.
+# - 5 MB past `events` is left unformatted, as headroom for future partitions
+#   (bigger OTA slots on esp-matter growth, firmware OTA images for other
+#   devices, etc.).
 #
 # Name,    Type, SubType, Offset,    Size,      Flags
 nvs,       data, nvs,     0x9000,    0x6000,
@@ -27,3 +33,4 @@ otadata,   data, ota,     0x10000,   0x2000,
 ota_0,     app,  ota_0,   0x20000,   0x400000,
 ota_1,     app,  ota_1,   0x420000,  0x400000,
 plugins,   data, spiffs,  0x820000,  0x200000,
+events,    data, 0x40,    0xa20000,  0x80000,
