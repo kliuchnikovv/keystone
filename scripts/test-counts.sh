@@ -128,9 +128,9 @@ run_all() {
   # part of the answer. `set -e` must not cut the run short — otherwise the
   # verdict (the file CI publishes) is never written.
   local rc=0
-  run_host || rc=$?
-  run_app || rc=$?
-  run_relay || rc=$?
+  run_host || { rc=1; echo "::error title=the host tests did not pass::the ctest suite failed (see the log)"; }
+  run_app || { rc=1; echo "::error title=the app tests did not pass::the vitest suite failed (see the log)"; }
+  run_relay || { rc=1; echo "::error title=the relay tests did not pass::the go test suite failed (see the log)"; }
   return "$rc"
 }
 
@@ -211,6 +211,8 @@ for tool, value in want.items():
         # "the doc says 520, the tests say 0" sends the reader looking in the
         # wrong place.
         bad.append(f"{tool}: the suite did not run — the count is 0")
+        print(f"::error title=the suite did not run::{tool} — the count is 0 "
+              "(a broken install, or the tool is missing)")
         continue
     if m.group(1) != value:
         bad.append(f"{tool}: the doc says {m.group(1)}, the tests say {value}")
@@ -227,6 +229,11 @@ if bad:
         for line in bad:
             fh.write("  " + line + "\n")
         fh.write("run: scripts/test-counts.sh --write\n")
+    # GitHub renders a workflow command as an annotation on the run page — and
+    # an annotation is readable without admin rights, while the log of a
+    # private repo is not. So the reason goes there too.
+    for line in bad:
+        print(f"::error title=stale test count::{line}")
     # The exit code is the shell's business (the shell also writes the
     # summary), so that the summary is never left saying "the check did not
     # finish" when the check did finish and said "stale".
