@@ -180,15 +180,18 @@ PY
 }
 
 check_counts() {
-  python3 - "$OVERVIEW" "$HOST_COUNT" "$APP_COUNT" "$RELAY_COUNT" <<'PY'
+  python3 - "$OVERVIEW" "$HOST_COUNT" "$APP_COUNT" "$RELAY_COUNT" "$VERDICT_FILE" <<'PY'
 import re
 import sys
 
 path, host, app, relay = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+verdict_path = sys.argv[5]
 with open(path, encoding="utf-8") as fh:
     text = fh.read()
 
 if "<!-- test-counts:" not in text:
+    with open(verdict_path, "w", encoding="utf-8") as fh:
+        fh.write("docs/overview.md has no test-counts block — run scripts/test-counts.sh --write\n")
     sys.exit("docs/overview.md has no test-counts block — run scripts/test-counts.sh --write")
 
 block = re.search(r"<!-- test-counts:.*?(?=\n\n|\Z)", text, flags=re.S).group(0)
@@ -220,22 +223,47 @@ if bad:
     for line in bad:
         print("  " + line, file=sys.stderr)
     print("run: scripts/test-counts.sh --write", file=sys.stderr)
+    # The verdict, for the file that CI publishes: the reason, not only the
+    # comparison.
+    with open(verdict_path, "w", encoding="utf-8") as fh:
+        fh.write("STALE\n")
+        for line in bad:
+            fh.write("  " + line + "\n")
+        fh.write("run: scripts/test-counts.sh --write\n")
+    # The exit code is the shell's business (the shell also writes the
+    # summary), so that the summary is never left saying "the check did not
+    # finish" when the check did finish and said "stale".
     sys.exit(1)
 print("the numbers in docs/overview.md match the tests")
+with open(verdict_path, "w", encoding="utf-8") as fh:
+    fh.write("the numbers in docs/overview.md match the tests\n")
 PY
 }
 
 # The verdict, in a file, so that CI can publish it as an artifact: a failure
 # on a runner that is not this machine is otherwise a guess ("the doc says X,
 # the tests say Y" — but which Y, and why).
+#
+# Two files: the checker's own words (written by the Python), and the summary
+# with the numbers (written here). The summary is written BEFORE the check, so
+# it is there even when the check exits the script.
+VERDICT_FILE="$ROOT/build/test-counts-verdict.txt"
+VERDICT_OUT="$ROOT/build/test-counts.txt"
+
 write_verdict() {
-  local out="$ROOT/build/test-counts.txt"
+  local out="$VERDICT_OUT"
   mkdir -p "$(dirname "$out")" 2>/dev/null || true
   {
-    echo "host=$HOST_COUNT app=$APP_COUNT relay=$RELAY_COUNT"
+    echo "counted: host=$HOST_COUNT app=$APP_COUNT relay=$RELAY_COUNT"
     if [ -f "$ROOT/docs/overview.md" ]; then
       echo "--- docs/overview.md says:"
       sed -n '/<!-- test-counts:/,/^```/p' "$ROOT/docs/overview.md"
+    fi
+    echo "--- the check says:"
+    if [ -s "$VERDICT_FILE" ]; then
+      cat "$VERDICT_FILE"
+    else
+      echo "(the check did not finish — the suite probably did not run)"
     fi
   } >"$out" 2>&1 || true
 }
@@ -246,7 +274,18 @@ case "$MODE" in
     write_verdict
     ;;
   --check)
-    check_counts
+    # The checker's own words go to $VERDICT_FILE; the summary (the numbers it
+    # counted, the table it compared them with, and the checker's verdict) goes
+    # to $VERDICT_OUT, which CI publishes as an artifact.
+    #
+    # The summary is written BEFORE the check as well, so that it is there even
+    # if the check dies in a way that skips the rest of the script — and again
+    # after, so that it carries the checker's verdict.
+    rm -f "$VERDICT_FILE"
     write_verdict
+    rc=0
+    check_counts || rc=$?
+    write_verdict
+    exit "$rc"
     ;;
 esac
