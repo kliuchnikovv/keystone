@@ -43,20 +43,36 @@ say() { printf '%s\n' "$*"; }
 run_host() {
   if [ ! -d "$HOST_BUILD" ]; then
     say "host: configuring $HOST_BUILD"
-    if ! cmake -S "$ROOT" -B "$HOST_BUILD" >/dev/null; then
+    local cfg
+    if ! cfg="$(cmake -S "$ROOT" -B "$HOST_BUILD" 2>&1)"; then
+      printf '%s\n' "$cfg" | tail -20
       say "host: the configure failed"
+      while IFS= read -r line; do
+        [ -n "$line" ] && echo "::error title=the host configure failed::${line}"
+      done < <(printf '%s\n' "$cfg" | tail -8)
       return 1
     fi
   fi
   say "host: building"
-  if ! cmake --build "$HOST_BUILD" -j"$(nproc 2>/dev/null || echo 2)" >/dev/null; then
+  local bld
+  if ! bld="$(cmake --build "$HOST_BUILD" -j"$(nproc 2>/dev/null || echo 2)" 2>&1)"; then
+    printf '%s\n' "$bld" | tail -20
     say "host: the build failed"
+    while IFS= read -r line; do
+      [ -n "$line" ] && echo "::error title=the host build failed::${line}"
+    done < <(printf '%s\n' "$bld" | tail -8)
     return 1
   fi
   local out
   out="$(ctest --test-dir "$HOST_BUILD" --output-on-failure 2>&1)" || {
-    printf '%s\n' "$out" | tail -40
+    # The last lines of ctest's output — the reason it failed. It goes into
+    # an annotation, because the log of a private repo cannot be read without
+    # admin rights and an artifact cannot be downloaded either.
+    printf '%s\n' "$out" | tail -20
     say "host: the tests failed"
+    while IFS= read -r line; do
+      [ -n "$line" ] && echo "::error title=the host tests failed::${line}"
+    done < <(printf '%s\n' "$out" | tail -8)
     return 1
   }
   # ctest prints "100% tests passed, 0 tests failed out of 500" — take the
