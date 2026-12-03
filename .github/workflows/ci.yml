@@ -81,3 +81,14 @@ jobs:
       # of the same tree in a row is just a way to lose a race.
       - name: check
         run: scripts/test-counts.sh --check
+      # The verdict in a file, so that a failure on a runner that is not the
+      # developer's machine says WHICH number was wrong instead of being a
+      # guess. The file is written even when the check fails.
+      - name: the verdict
+        if: always()
+        run: cat build/test-counts.txt || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-counts
+          path: build/test-counts.txt

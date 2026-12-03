@@ -225,7 +225,28 @@ print("the numbers in docs/overview.md match the tests")
 PY
 }
 
+# The verdict, in a file, so that CI can publish it as an artifact: a failure
+# on a runner that is not this machine is otherwise a guess ("the doc says X,
+# the tests say Y" — but which Y, and why).
+write_verdict() {
+  local out="$ROOT/build/test-counts.txt"
+  mkdir -p "$(dirname "$out")" 2>/dev/null || true
+  {
+    echo "host=$HOST_COUNT app=$APP_COUNT relay=$RELAY_COUNT"
+    if [ -f "$ROOT/docs/overview.md" ]; then
+      echo "--- docs/overview.md says:"
+      sed -n '/<!-- test-counts:/,/^```/p' "$ROOT/docs/overview.md"
+    fi
+  } >"$out" 2>&1 || true
+}
+
 case "$MODE" in
-  --write) write_counts ;;
-  --check) check_counts ;;
+  --write)
+    write_counts
+    write_verdict
+    ;;
+  --check)
+    check_counts
+    write_verdict
+    ;;
 esac
