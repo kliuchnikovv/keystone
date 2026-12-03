@@ -11,9 +11,22 @@
 # grew to 0x1F0000 (64 KB of headroom each) and `ota_1` moved to 0x210000 —
 # `ota_0` stays at 0x20000, so the USB flash recipe is unchanged.
 #
+# `events` is the persistent event log (core/event_store.hpp): the history has
+# to survive a reboot, so it cannot live in the RAM ring. It is its own
+# partition because NVS is only 24 KB and is already full of the Wi-Fi
+# credentials, the token, the names, the rules, the schedules, the scenes and
+# the desired state — and because a blob of several hundred events does not
+# belong in NVS, which wears out and does not do bulk writes.
+#
+# On this 4 MB board the room for it is taken from `ota_1`: the history needs
+# 16 KB (about 780 events), and the second OTA slot shrinks by the same
+# 16 KB. The 16 MB board (partitions-n16r8.csv) has plenty of room and does
+# not need this trade.
+#
 # Name,    Type, SubType, Offset,   Size,     Flags
 nvs,       data, nvs,     0x9000,   0x6000,
 phy_init,  data, phy,     0xf000,   0x1000,
 otadata,   data, ota,     0x10000,  0x2000,
 ota_0,     app,  ota_0,   0x20000,  0x1F0000,
-ota_1,     app,  ota_1,   0x210000, 0x1F0000,
+ota_1,     app,  ota_1,   0x210000, 0x1B0000,
+events,    data, 0x40,    0x3C0000, 0x40000,

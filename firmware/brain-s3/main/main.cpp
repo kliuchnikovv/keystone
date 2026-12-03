@@ -87,6 +87,7 @@
 #include "core/zcl_profile.hpp"
 #include "core/app_requests.hpp"
 #include "core/event_log.hpp"
+#include "event_log_store.hpp"
 #include "ota_job.hpp"
 #include "relay_client.hpp"
 #include "status_led.hpp"
@@ -640,6 +641,17 @@ core::EventFanout<4> g_ev_out;
 core::StateDedup<64> g_ev_state_seen;  // a restarted chip re-reports what has not changed: not news
 core::ChipEventGate g_ev_chip_gate;    // a crash loop must not fill the ring with "rebooted"
 SemaphoreHandle_t g_ev_mu = nullptr;
+
+// The copy of the history that outlives the boot (event_log_store.hpp): the
+// ring above is empty after a restart, and the `boot` event — the one that
+// says *why* the hub restarted — is the first thing it drops.
+keystone::PartitionBlob g_ev_blob;
+core::PersistentEventSink<512> g_ev_persist{&g_ev_blob};
+// When the history was last written out. A flash cell wears out after ~100 000
+// erases and a busy home makes hundreds of events a day, so the history is
+// written in batches: once a minute, and on `boot`/`panic`.
+constexpr std::uint32_t kEventFlushMs = 60'000;
+std::uint32_t g_ev_flush_at_ms = 0;
 
 // Who is making the hub send a command, for the `command` event. A command is built and sent in one call
 // on one task, so a per-task value set around the call is enough; rules are the one producer that sends from
@@ -4311,6 +4323,28 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
       n = g_ev_ring.read(q.before, q.limit + 1, page, q.entity_only, q.entity);  // one more than asked: is there more?
       oldest = g_ev_ring.oldest();
       latest = g_ev_ring.latest();
+      // The ring only holds what happened since the boot. When the client asks
+      // for something older ("what happened yesterday?"), the events that the
+      // flash still holds are read from there instead — so the history
+      // outlives the reboot.
+      if (n == 0 && q.before != 0 && g_ev_persist.size() > 0) {
+        const std::size_t have = g_ev_persist.read(page, q.limit + 1);
+        if (have > 0) {
+          // The store is oldest-first; the answer is newest-first.
+          std::size_t keep = have < q.limit + 1 ? have : q.limit + 1;
+          for (std::size_t i = 0; i < keep; ++i) {
+            page[i] = page[have - 1 - i];
+          }
+          // Only the events strictly older than `before` belong in the answer.
+          std::size_t m = 0;
+          for (std::size_t i = 0; i < keep; ++i) {
+            if (page[i].seq < q.before) page[m++] = page[i];
+          }
+          n = m;
+          oldest = g_ev_persist.oldest_seq();
+          latest = g_ev_persist.newest_seq();
+        }
+      }
       xSemaphoreGive(g_ev_mu);
       const bool more = n > q.limit;
       if (more) n = q.limit;
@@ -5288,6 +5322,35 @@ extern "C" void app_main(void) {
   // Event history first: everything below may emit.
   g_ev_mu = xSemaphoreCreateMutex();
   g_ev_out.add(&g_ev_ring);
+  // The copy that survives a reboot. The partition is optional — an image
+  // flashed with the old partition table has none, and the history then stays
+  // in RAM only (the hub works, it just forgets on restart).
+  if (g_ev_blob.begin()) {
+    const char* why = nullptr;
+    const bool had = g_ev_persist.begin(&why);
+    g_ev_out.add(&g_ev_persist);
+    if (had) {
+      ESP_LOGI(kTag, "event history: the flash holds %u event(s)", static_cast<unsigned>(g_ev_persist.size()));
+    } else {
+      ESP_LOGI(kTag, "event history: nothing to read from the flash (%s)",
+               why != nullptr ? why : "unknown");
+    }
+  } else {
+    // The partition is not there — say what the bootloader sees, so the log
+    // says which table was flashed instead of only that it did not work.
+    ESP_LOGW(kTag, "event history: no 'events' partition — the history will not survive a reboot");
+    esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, nullptr);
+    if (it != nullptr) {
+      const esp_partition_t* p = nullptr;
+      while ((p = esp_partition_get(it)) != nullptr) {
+        ESP_LOGW(kTag, "  partition: %-16s type=0x%02x sub=0x%02x size=%u", p->label,
+                 static_cast<unsigned>(p->type), static_cast<unsigned>(p->subtype),
+                 static_cast<unsigned>(p->size));
+        if (esp_partition_next(it) == nullptr) break;
+      }
+      esp_partition_iterator_release(it);
+    }
+  }
   {
     core::app::ResetWhy why = core::app::ResetWhy::Other;
     switch (esp_reset_reason()) {
@@ -5300,6 +5363,11 @@ extern "C" void app_main(void) {
       default: break;
     }
     ev_plain(core::EventKind::Boot, static_cast<std::uint8_t>(why), 0);
+  }
+  // The boot event is the first thing the history must not lose, so it goes
+  // out now and not in a minute.
+  if (!g_ev_persist.flush()) {
+    ESP_LOGW(kTag, "event history: the boot event did not reach the flash");
   }
 
   // Zigbee link (UART1).
@@ -5801,6 +5869,18 @@ extern "C" void app_main(void) {
         }
       }
       history_push(scene_store, t);
+      // The history that has to survive a reboot goes out in batches — a
+      // flash cell wears out after ~100 000 erases, and a busy home makes
+      // hundreds of events a day.
+      if (g_ev_flush_at_ms == 0) {
+        g_ev_flush_at_ms = t + kEventFlushMs;
+      } else if (static_cast<std::int32_t>(t - g_ev_flush_at_ms) >= 0) {
+        g_ev_flush_at_ms = t + kEventFlushMs;
+        if (g_ev_persist.flush()) {
+          ESP_LOGD(kTag, "event history: %u event(s) written to the flash",
+                   static_cast<unsigned>(g_ev_persist.size()));
+        }
+      }
       mdns_sync();
       wifi_service(t);
       setup_service(t);
