@@ -8,6 +8,62 @@
 # It is applied on top of the base defaults and the Matter overlay, so the
 # Thread host, the UART link and the OTA sink stay exactly as they are.
 
+# --- No Border Router, and therefore no Wi-Fi ---
+#
+# The Border Router is what the *server* image needs: its SRP server and
+# DNS-SD server are how the hub's own Matter accessory becomes visible on the
+# LAN (the phone in Apple Home finds it over mDNS), and its border routing is
+# what routes between the Thread mesh and the Wi-Fi backbone.
+#
+# The commissioner needs none of that. It has to be an ordinary *node* of the
+# Thread network — that is all a CASE session to a commissioned device
+# requires — and it reads the dataset it hands over from our own NVS
+# (thread_save_dataset), not from the network.
+#
+# And the BR cannot exist without a backbone interface: the Wi-Fi STA is what
+# the BR routes through. So "no BR" means "no Wi-Fi at all" here, and the
+# Wi-Fi stack is the expensive part: net80211 + mesh + pp + wpa_supplicant are
+# ~0.7 MB of the image. The commissioner's image did not fit into the C6's
+# 1.875 MB OTA slot (it was 2.19 MB); dropping the BR and the Wi-Fi with it
+# is what makes it fit (docs/commissioner-swap.md).
+#
+# The link to the brain is the UART, not the network, so nothing is lost:
+# the chip still publishes Hello/State over hubproto and still answers the
+# brain's ThreadDatasetReq.
+#
+# NOTE: CONFIG_ESP_WIFI_ENABLED cannot be turned off here — in IDF 5.5 it is a
+# *hidden* Kconfig symbol (a "bool" with no prompt) that defaults to y on any
+# SoC with Wi-Fi, so sdkconfig.defaults is ignored for it. The Wi-Fi stack
+# leaves the image because the commissioner build does not list esp_wifi in
+# its REQUIRES (main/CMakeLists.txt) and nothing else pulls it in: the
+# linker garbage-collects the whole component.
+CONFIG_OPENTHREAD_BORDER_ROUTER=n
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+
+# The Border Router's glue is what implements lwIP's IPv6 *input* hook
+# (lwip_hook_ip6_input) — it is the piece that lets an IPv6 packet that
+# arrived on the backbone into the mesh. Without the BR there is no such
+# implementation, and the link fails with "undefined reference to
+# lwip_hook_ip6_input".
+#
+# So the commissioner takes lwIP's own weak implementation of that hook (the
+# one that drops IPv6 traffic on an interface without a link-local address).
+# That is right for it: the commissioner is a *node*, it has no backbone, and
+# every IPv6 packet it cares about arrives over the "ot" netif — which is
+# exactly the netif that carries the mesh-local address the SLAAC module
+# forms.
+#
+# This has to be set here, and not only in sdkconfig.defaults.matter: the
+# Matter overlay turns the *route* hook on (the BR needs it), and the two
+# choices are independent — so the commissioner can have the default route
+# hook and the default input hook at the same time.
+CONFIG_LWIP_HOOK_IP6_INPUT_DEFAULT=y
+
+# mDNS is the Border Router's reflector ("_meshcop", the SRP records of the
+# Thread devices). Without the BR there is nothing to reflect, so the mdns
+# component has no business in the image.
+CONFIG_MDNS_MAX_INTERFACES=1
+
 # --- Matter: the controller, not the server ---
 CONFIG_ENABLE_CHIP_CONTROLLER_BUILD=y
 CONFIG_ESP_MATTER_CONTROLLER_ENABLE=y

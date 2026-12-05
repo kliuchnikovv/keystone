@@ -89,10 +89,6 @@ bool mode_start(core::Bus* bus);
 // The brain asked for a commissioning (MatterPair).
 void mode_commission(std::uint8_t kind, const std::uint8_t* bytes, std::size_t len);
 
-// Remember the OTA slot this image booted from (the server image calls it), so
-// the commissioner image can switch back to it.
-void mode_remember_home_slot();
-
 // Switch back to the server image and reboot.
 void mode_go_home();
 

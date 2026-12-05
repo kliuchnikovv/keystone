@@ -18,16 +18,17 @@
 //
 // The devices' entities and states go to the brain as the pseudo-chip 0x03 —
 // the same frames the brain used to produce itself.
+//
+// This file is compiled into the COMMISSIONER image only: it uses the CHIP
+// controller (esp_matter_controller_client.h), which the server image does not
+// link — there the Matter server and the bridge are in charge instead. The
+// OTA-slot bookkeeping both images need lives in image_slots.cpp.
 
 #include <cstring>
 
 #include <esp_log.h>
-#include <esp_ota_ops.h>
-#include <esp_partition.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <nvs.h>
-#include <nvs_flash.h>
 #include <openthread/dataset.h>
 #include <openthread/instance.h>
 
@@ -38,6 +39,7 @@
 
 #include "commissioner.hpp"
 #include "hubproto/version.hpp"
+#include "image_slots.hpp"
 #include "matter_paa.hpp"
 
 namespace {
@@ -49,11 +51,6 @@ const char* kTag = "cmsr-mode";
 constexpr std::uint64_t kNodeId = 112233;
 constexpr std::uint64_t kFabricId = 1;
 constexpr std::uint16_t kUdpPort = 5580;
-
-// NVS: which OTA slot holds the image this chip must go back to when the
-// commissioning is done. The server image writes it at every boot; the
-// commissioner image reads it and switches back.
-constexpr const char* kHomeSlotKey = "home_slot";
 
 core::Bus* g_bus = nullptr;
 
@@ -113,8 +110,6 @@ volatile bool g_attempt_over = false;
 // has to reach the brain, and the brain has to pass it on to the app.
 constexpr std::uint32_t kHomeDelayMs = 8000;
 
-void go_home();
-
 // The task that brings the server image back. It cannot run in the progress
 // callback: that one runs on CHIP's own task, and blocking it would stall the
 // stack.
@@ -124,7 +119,7 @@ void home_task(void* /*arg*/) {
     if (!g_attempt_over) continue;
     ESP_LOGI(kTag, "the attempt is over: going back to the server image");
     vTaskDelay(pdMS_TO_TICKS(kHomeDelayMs));
-    go_home();
+    image_slots::go_home();
     vTaskDelete(nullptr);
   }
 }
@@ -147,77 +142,6 @@ void commissioner_progress(void* /*ctx*/, hubproto::MatterState state, hubproto:
   if (state == hubproto::MatterState::Done || state == hubproto::MatterState::Failed) {
     g_attempt_over = true;
   }
-}
-
-// ---- the swap back ---------------------------------------------------------
-
-int slot_of(const esp_partition_t* part) {
-  if (part == nullptr) return -1;
-  if (part->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0) return 0;
-  if (part->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1) return 1;
-  return -1;
-}
-
-// Which slot this chip booted from (0 or 1).
-int current_slot() {
-  const esp_partition_t* running = esp_ota_get_running_partition();
-  return slot_of(running);
-}
-
-// The slot to go back to: the one the server image lives in. The server image
-// writes it at every boot; we read it.
-int home_slot() {
-  nvs_handle_t h;
-  if (nvs_open("keystone", NVS_READONLY, &h) != ESP_OK) return -1;
-  std::int32_t v = -1;
-  nvs_get_i32(h, kHomeSlotKey, &v);
-  nvs_close(h);
-  return v;
-}
-
-// Remember the slot this image booted from, so the commissioner image can come
-// back to it. The server image calls this at every boot.
-void remember_home_slot() {
-  const int slot = current_slot();
-  if (slot < 0) return;
-  nvs_handle_t h;
-  if (nvs_open("keystone", NVS_READWRITE, &h) != ESP_OK) return;
-  nvs_set_i32(h, kHomeSlotKey, slot);
-  nvs_commit(h);
-  nvs_close(h);
-}
-
-// Switch the boot slot and restart. After the commissioning the chip goes back
-// to the server image, so the hub is back in Apple Home.
-void switch_to_slot(int slot) {
-  const esp_partition_t* target =
-      (slot == 0) ? esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr)
-                   : esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, nullptr);
-  if (target == nullptr) {
-    ESP_LOGE(kTag, "there is no OTA slot %d", slot);
-    return;
-  }
-  const esp_err_t err = esp_ota_set_boot_partition(target);
-  if (err != ESP_OK) {
-    ESP_LOGE(kTag, "esp_ota_set_boot_partition: %s", esp_err_to_name(err));
-    return;
-  }
-  ESP_LOGI(kTag, "switching to the slot %d and rebooting", slot);
-  esp_restart();
-}
-
-// The commissioning is over: go back to the server image.
-void go_home() {
-  const int home = home_slot();
-  if (home < 0) {
-    ESP_LOGW(kTag, "no home slot recorded: staying in the commissioner image");
-    return;
-  }
-  if (home == current_slot()) {
-    ESP_LOGW(kTag, "the home slot is the one we are running from");
-    return;
-  }
-  switch_to_slot(home);
 }
 
 }  // namespace
@@ -284,10 +208,7 @@ void mode_commission(std::uint8_t kind, const std::uint8_t* bytes, std::size_t l
   }
 }
 
-// Remember the slot this image booted from (the server image calls it).
-void mode_remember_home_slot() { remember_home_slot(); }
-
 // Back to the server image.
-void mode_go_home() { go_home(); }
+void mode_go_home() { image_slots::go_home(); }
 
 }  // namespace commissioner

@@ -152,8 +152,16 @@ elif [[ "${APP}" == "thread-c6" ]]; then
   # A stale CMake cache can keep a sources list from an earlier layout (the
   # build/ dir once resurrected a deleted .cpp). KS_CLEAN=0 keeps the build dir
   # for a faster incremental build while chasing link errors.
+  #
+  # The clean must remove the build dir THIS build uses: the commissioner image
+  # builds into build-commissioner, and wiping the server image's build/ (or
+  # the other way round) threw away a 20-minute build for nothing.
   if [[ "${KS_CLEAN:-1}" != "0" ]]; then
-    BUILD_CMD="rm -rf build && ${BUILD_CMD}"
+    if [ -n "${KS_COMMISSIONER:-}" ]; then
+      BUILD_CMD="rm -rf build-commissioner && ${BUILD_CMD}"
+    else
+      BUILD_CMD="rm -rf build && ${BUILD_CMD}"
+    fi
   fi
 elif [[ "${APP}" == "commissioner-c6" ]]; then
   # Stage 0 of the commissioner-on-C6 experiment (docs/commissioner-swap.md,

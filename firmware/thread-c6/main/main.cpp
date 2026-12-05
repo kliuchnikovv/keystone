@@ -36,19 +36,12 @@
 #include "nvs_flash.h"
 
 #include "esp_openthread.h"
-#include "esp_openthread_border_router.h"
 #include "esp_openthread_lock.h"
 #include "esp_openthread_netif_glue.h"
 #include "esp_openthread_types.h"
 #include "esp_netif.h"
-#include "esp_wifi.h"
-#include "esp_mac.h"
 #include "esp_vfs_eventfd.h"
-#include "esp_coexist.h"
 #include "soc/soc_caps.h"
-#include "mdns.h"
-#include "wifi_secrets.h"
-#include <openthread/border_routing.h>
 #include <openthread/dataset.h>
 #include <openthread/dataset_ftd.h>
 #include <openthread/error.h>
@@ -57,9 +50,28 @@
 #include <openthread/thread.h>
 #include <openthread/thread_ftd.h>
 
+#ifndef KS_COMMISSIONER
+// The Border Router and its Wi-Fi backbone — the server image only.
+//
+// The commissioner image has neither: it is an ordinary node of the Thread
+// network (that is all a CASE session to a commissioned device needs), and
+// the BR cannot exist without a backbone interface anyway. Leaving these out
+// takes the Wi-Fi stack (net80211 + mesh + pp + wpa_supplicant, ~0.7 MB of
+// the image) out of the commissioner's build, and that is what makes it fit
+// into the C6's 1.875 MB OTA slot — see docs/commissioner-swap.md.
+#include "esp_openthread_border_router.h"
+#include "esp_wifi.h"
+#include "esp_mac.h"
+#include "esp_coexist.h"
+#include "mdns.h"
+#include "wifi_secrets.h"
+#include <openthread/border_routing.h>
+#endif
+
 #include "hal/brownout_ll.h"
 #include "esp_ota_sink.hpp"
 #include "esp_uart_link.hpp"
+#include "image_slots.hpp"
 #include "nvs_boot_id.hpp"
 #include "core/ota_receiver.hpp"
 #include "crypto_selftest.hpp"
@@ -120,10 +132,15 @@ std::uint16_t g_next_seq = 1;
 // Wi-Fi backbone + Border Router state. Declared here because thread_bring_up
 // (further down) needs them; the Wi-Fi bringup code itself is in a section
 // below it.
+//
+// The commissioner image has no backbone and no BR, so it has no such state —
+// it is an ordinary node of the Thread network.
+#ifndef KS_COMMISSIONER
 esp_netif_t* g_wifi_netif = nullptr;
 SemaphoreHandle_t g_wifi_got_ip = nullptr;
 bool g_wifi_connected = false;
 bool g_br_started = false;
+#endif
 
 hubproto::Header header(hubproto::MsgType type,
                         std::uint16_t entity = hubproto::kSelfEntityId,
@@ -160,7 +177,11 @@ constexpr std::uint8_t kThreadChannel = 26;
 // The name this chip answers to on the backbone (mDNS). The Border Router
 // publishes the Thread network under it, and the Thread services reflected
 // from the mesh hang on it.
+//
+// Server image only — the commissioner has no backbone to be known by.
+#ifndef KS_COMMISSIONER
 constexpr char kBrHostname[] = "keystone-br";
+#endif
 
 bool thread_load_dataset(otOperationalDatasetTlvs& out) {
   nvs_handle_t h;
@@ -361,20 +382,16 @@ void thread_print_dataset_tlvs(const otOperationalDatasetTlvs& tlvs) {
   }
 }
 
+// The Border Router's own state: the OMR and on-link prefixes it owns, the
+// prefixes the mesh publishes and the border-routing counters.
+//
+// Only the server image has a BR (the commissioner is an ordinary node of the
+// mesh), so the whole block is compiled out there. The mesh-local prefix and
+// the "ot" netif are printed by thread_print_node() — they matter in both
+// images: the netif is how lwIP reaches the mesh at all.
 void thread_print_br(otInstance* ot) {
+#ifndef KS_COMMISSIONER
   char text[48] = {0};
-  const otMeshLocalPrefix* mlp = otThreadGetMeshLocalPrefix(ot);
-  if (mlp != nullptr) {
-    // The mesh-local prefix comes back as the eight bytes of a network prefix;
-    // the printer wants a full prefix with a length.
-    otIp6Prefix ml{};
-    ml.mPrefix.mFields.mComponents.mNetworkPrefix = *mlp;
-    ml.mLength = 64;
-    otIp6PrefixToString(&ml, text, sizeof(text));
-    printf("mesh-local prefix: %s\n", text);
-  } else {
-    printf("mesh-local prefix: none\n");
-  }
   otIp6Prefix omr{};
   const bool have_omr = otBorderRoutingGetOmrPrefix(ot, &omr) == OT_ERROR_NONE;
   if (have_omr) {
@@ -408,12 +425,17 @@ void thread_print_br(otInstance* ot) {
     if (++n > 16) break;
   }
   if (n == 0) printf("  on-mesh prefix:   none\n");
+#endif
   // The "ot" netif is the door into the mesh: lwIP forwards a backbone packet
   // into it, and it can only resolve a next hop for a mesh address if the
   // netif carries an address of the prefix the mesh lives in. That address is
   // the one the SLAAC module forms out of the "slaac" on-mesh prefix above
   // (main/esp_ot_custom_config.h turns the module on) — without it lwIP has
   // no route into the mesh at all and drops the packet with ERR_RTE.
+  //
+  // This matters in the commissioner image too: the commissioner reaches the
+  // device it commissions over CASE, and that session travels through this
+  // netif.
   printf("ot slaac:         %s\n", otIp6IsSlaacEnabled(ot) ? "on" : "off");
   esp_netif_t* ot_netif = esp_openthread_get_netif();
   if (ot_netif != nullptr) {
@@ -425,14 +447,12 @@ void thread_print_br(otInstance* ot) {
       std::memcpy(address.mFields.m8, addrs[i].addr, sizeof(address.mFields.m8));
       char line[48] = {0};
       otIp6AddressToString(&address, line, sizeof(line));
-      const bool in_omr =
-          have_omr && std::memcmp(address.mFields.m8, omr.mPrefix.mFields.m8, 8) == 0;
-      printf("  %s%s\n", line,
-             in_omr ? "   (in the omr prefix: lwIP can route into the mesh)" : "");
+      printf("  %s\n", line);
     }
   } else {
     printf("ot netif:         none\n");
   }
+#ifndef KS_COMMISSIONER
   const otBorderRoutingCounters* c = otIp6GetBorderRoutingCounters(ot);
   if (c != nullptr) {
     printf("br counters: in_unicast=%u pkt/%u B  out_unicast=%u pkt/%u B  "
@@ -447,6 +467,24 @@ void thread_print_br(otInstance* ot) {
            static_cast<unsigned>(c->mRaTxSuccess), static_cast<unsigned>(c->mRaTxFailure),
            static_cast<unsigned>(c->mRsRx), static_cast<unsigned>(c->mRsTxSuccess),
            static_cast<unsigned>(c->mRsTxFailure), static_cast<unsigned>(c->mRaRx));
+  }
+#endif
+}
+
+// The mesh-local prefix and the role — of both images.
+void thread_print_mesh_local(otInstance* ot) {
+  char text[48] = {0};
+  const otMeshLocalPrefix* mlp = otThreadGetMeshLocalPrefix(ot);
+  if (mlp != nullptr) {
+    // The mesh-local prefix comes back as the eight bytes of a network prefix;
+    // the printer wants a full prefix with a length.
+    otIp6Prefix ml{};
+    ml.mPrefix.mFields.mComponents.mNetworkPrefix = *mlp;
+    ml.mLength = 64;
+    otIp6PrefixToString(&ml, text, sizeof(text));
+    printf("mesh-local prefix: %s\n", text);
+  } else {
+    printf("mesh-local prefix: none\n");
   }
 }
 
@@ -466,8 +504,12 @@ void thread_print_status(const char* why) {
 // The backbone services, in two parts: mDNS first (no OpenThread lock), then
 // the Border Router (an OpenThread call, so it takes the lock for its own
 // duration).
+//
+// Server image only — the commissioner has no backbone and no BR.
+#ifndef KS_COMMISSIONER
 void thread_bring_up_mdns();
 void thread_bring_up_border_router();
+#endif
 
 // Bring the network up: restore the dataset we know (or form a new one),
 // enable the Thread role and lead the network so that a device we commission
@@ -605,6 +647,10 @@ void thread_bring_up() {
 //    the Thread role is up, and that publish needs the mDNS hostname to be
 //    there already: without it the service is dropped ("Failed to publish
 //    meshcop mdns service") and the LAN never hears about our network.
+//
+// Server image only: the commissioner has no backbone, so there is nothing
+// to reflect onto.
+#ifndef KS_COMMISSIONER
 void thread_bring_up_mdns() {
   if (g_wifi_netif == nullptr) {
     return;
@@ -657,14 +703,18 @@ void thread_bring_up_border_router() {
     ESP_LOGE(kTag, "esp_openthread_border_router_init: %d", static_cast<int>(br));
   }
 }
+#endif  // !KS_COMMISSIONER
 
 // Wait until the backbone has a usable IPv6 link-local address (defined with
 // the Wi-Fi code below).
+#ifndef KS_COMMISSIONER
 static bool wait_backbone_ipv6(std::uint32_t timeout_ms);
+#endif
 
 void thread_network_task(void* /*arg*/) {
   // The main loop has to spin before the Thread state machine may run.
   vTaskDelay(pdMS_TO_TICKS(1000));
+#ifndef KS_COMMISSIONER
   // Wait for Wi-Fi to come up before enabling the Thread role: on the C6,
   // the Wi-Fi and 802.15.4 radios share one antenna, and Thread is far
   // chattier than an idle Wi-Fi scan — if Thread is already an active leader
@@ -704,10 +754,16 @@ void thread_network_task(void* /*arg*/) {
   // It also has to be up before the Thread role, because the Border Router
   // publishes its "_meshcop" service the moment the role comes up.
   thread_bring_up_mdns();
+#endif  // !KS_COMMISSIONER
+  // The Thread role itself — in both images. The commissioner needs it too: it
+  // has to be an ordinary node of the mesh to reach the device it commissions
+  // over CASE.
   esp_openthread_lock_acquire(portMAX_DELAY);
   thread_bring_up();
   esp_openthread_lock_release();
+#ifndef KS_COMMISSIONER
   thread_bring_up_border_router();
+#endif
   vTaskDelete(nullptr);
 }
 
@@ -722,6 +778,10 @@ void thread_network_task(void* /*arg*/) {
 // Credentials live in main/wifi_secrets.h (gitignored), same mechanism as the
 // brain uses. Reconnect is handled in the event handler: the Wi-Fi driver drops
 // the link whenever the AP is slow or busy, and silent reconnect keeps BR up.
+//
+// The whole section is the server image's: the commissioner image has no
+// backbone at all (see the note on the includes above).
+#ifndef KS_COMMISSIONER
 
 int g_scan_logged = 0;
 
@@ -879,6 +939,7 @@ bool wifi_bringup_connect() {
   }
   return true;
 }
+#endif  // !KS_COMMISSIONER — the Wi-Fi backbone ends here
 
 // Start OpenThread: the platform (radio), the instance and the main loop.
 bool thread_start() {
@@ -940,12 +1001,17 @@ bool thread_start() {
   // infrastructure interface the BR routes through. Now that the OT stack
   // exists, hand it over; the IDF's own examples/openthread/ot_br does the
   // same right before esp_openthread_border_router_init().
+  //
+  // The commissioner has no backbone and no BR, so it has nothing to hand
+  // over: it is a plain node of the mesh.
+#ifndef KS_COMMISSIONER
   if (g_wifi_netif != nullptr) {
     esp_openthread_set_backbone_netif(g_wifi_netif);
     ESP_LOGI(kTag, "backbone netif set (Wi-Fi), BR path armed");
   } else {
     ESP_LOGW(kTag, "no backbone netif; Border Router disabled this boot");
   }
+#endif
 
   xTaskCreate(thread_network_task, "ks_thread_net", 4096, nullptr, 5, nullptr);
   return true;
@@ -1077,8 +1143,10 @@ static int cmd_thread(int argc, char** argv) {
   thread_print_children(ot);
   thread_print_dataset_ids(tlvs);
   thread_print_dataset_tlvs(tlvs);
+  thread_print_mesh_local(ot);
   thread_print_br(ot);
   esp_openthread_lock_release();
+#ifndef KS_COMMISSIONER
   // The backbone's IPv6: without a usable link-local address the Border Router
   // cannot send a Router Solicitation and the DNS-SD server cannot publish.
   if (g_wifi_netif != nullptr) {
@@ -1093,6 +1161,7 @@ static int cmd_thread(int argc, char** argv) {
       printf("backbone global:     " IPV6STR "\n", IPV62STR(global));
     }
   }
+#endif
   return 0;
 }
 
@@ -1370,9 +1439,17 @@ extern "C" void app_main() {
   //    knows about both radios and the 4-way handshake has airtime.
   // 4) thread_network_task (spawned by thread_start) waits for the IP, then
   //    enables the Thread role and calls border_router_init.
+  //
+  // The commissioner image has no Wi-Fi and no BR, so it goes straight to the
+  // OpenThread stack: steps 1 and 3 belong to the backbone, and step 4's BR
+  // call is skipped there.
+#ifndef KS_COMMISSIONER
   wifi_bringup_init();
+#endif
   thread_start();
+#ifndef KS_COMMISSIONER
   wifi_bringup_connect();
+#endif
 
 #ifdef CHIP_HAVE_CONFIG_H
   // The Matter accessory and its bridge (docs/matter-backlog.md § 10 F2).
@@ -1385,12 +1462,17 @@ extern "C" void app_main() {
   // its DNS-SD/SRP reflection up while the Matter stack is registering its
   // own commissionable service in the same mDNS daemon, and the two collide.
   // Waiting for the router takes the overlap away.
+  //
+  // The commissioner image has no BR at all, and no Matter server either, so
+  // there is nothing to wait for.
+#ifndef KS_COMMISSIONER
   for (int wait_ms = 0; wait_ms < 15000 && !g_br_started; wait_ms += 100) {
     vTaskDelay(pdMS_TO_TICKS(100));
   }
   if (!g_br_started) {
     ESP_LOGW(kTag, "the Border Router is not up yet; starting the Matter stack anyway");
   }
+#endif
 #ifndef KS_COMMISSIONER
   matter_accessory_start(g_bus, g_boot_id);
 #endif
@@ -1407,7 +1489,7 @@ extern "C" void app_main() {
 #else
   // The server image: remember which OTA slot we are, so the commissioner
   // image (the other slot) knows where to come back to.
-  commissioner::mode_remember_home_slot();
+  image_slots::remember_home_slot();
 #endif
 
   bus.publish(header(hubproto::MsgType::Hello), nullptr, 0);

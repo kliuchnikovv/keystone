@@ -15,10 +15,10 @@
 #     hub can add Matter devices. The brain pushes this image into the other
 #     slot and the chip boots into it when a device has to be added; afterwards
 #     it switches back to the server image.
-set(KS_SRCS "main.cpp" "status_led.cpp" "commissioner_mode.cpp")
+set(KS_SRCS "main.cpp" "status_led.cpp" "image_slots.cpp")
 set(KS_REQUIRES core esp_uart_link esp_ota_sink hubproto nvs_boot_id
-                nvs_flash esp_timer esp_wifi esp_netif esp_event
-                openthread vfs console esp_coex
+                nvs_flash esp_timer esp_netif esp_event
+                openthread vfs console
                 # The boot-time crypto self-test: SHA-256, HMAC, PBKDF2 and
                 # P-256 against known answers (firmware/crypto_selftest).
                 crypto_selftest)
@@ -42,7 +42,12 @@ endif()
 # The commissioner image: the CHIP controller instead of the Matter server.
 if(DEFINED ENV{KS_COMMISSIONER})
     list(APPEND KS_REQUIRES esp_matter_controller)
-    list(APPEND KS_SRCS "commissioner.cpp" "matter_paa.cpp")
+    # commissioner_mode.cpp is the glue between the CHIP controller and the
+    # co-processor's ordinary life, so it needs the controller's headers —
+    # which the server image does not link at all (there the Matter server and
+    # the bridge are in charge). The OTA-slot bookkeeping that BOTH images need
+    # lives in image_slots.cpp, which is in the base list above.
+    list(APPEND KS_SRCS "commissioner.cpp" "commissioner_mode.cpp" "matter_paa.cpp")
     # The controller's public headers live in its core/ directory, and the
     # pairing command's in commands/ — neither is on the include path by
     # default.
@@ -51,6 +56,17 @@ if(DEFINED ENV{KS_COMMISSIONER})
          "${ESP_MATTER_PATH}/components/esp_matter/data_model/private"
          "${ESP_MATTER_PATH}/components/esp_matter_controller/core"
          "${ESP_MATTER_PATH}/components/esp_matter_controller/commands")
+else()
+    # The server image: the Border Router and its Wi-Fi backbone. The Wi-Fi
+    # stack is ~0.7 MB of the image (net80211 + mesh + pp + wpa_supplicant),
+    # so it is left out of the commissioner's build entirely — there the
+    # commissioner is an ordinary node of the Thread network and needs no
+    # backbone. The link to the brain is the UART in both images.
+    #
+    # esp_coex is the Wi-Fi/802.15.4 coexistence arbiter: the C6 has ONE
+    # radio for both, so the server image has to tell the arbiter about the
+    # 802.15.4 radio before the Thread role comes up.
+    list(APPEND KS_REQUIRES esp_wifi esp_coex)
 endif()
 
 idf_component_register(SRCS ${KS_SRCS}
