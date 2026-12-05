@@ -39,6 +39,11 @@ if(DEFINED ENV{ESP_MATTER_PATH})
     set(SDKCONFIG_DEFAULTS
         "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults"
         "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults.matter")
+    # The commissioner image (KS_COMMISSIONER=1): the CHIP controller instead of
+    # the Matter server (docs/commissioner-swap.md).
+    if(DEFINED ENV{KS_COMMISSIONER})
+        list(APPEND SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults.commissioner")
+    endif()
     include($ENV{IDF_PATH}/tools/cmake/project.cmake)
     include(${ESP_MATTER_PATH}/examples/common/cmake_common/components_include.cmake)
     include($ENV{ESP_MATTER_DEVICE_PATH}/esp_matter_device.cmake)

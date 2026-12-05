@@ -1,0 +1,45 @@
+# The commissioner image of the co-processor (docs/commissioner-swap.md).
+#
+# This image lives in the other OTA slot: the brain pushes it when a Matter
+# device has to be added, the chip boots into it, commissions the device over
+# BLE (with the Thread dataset from our own network) and switches back to the
+# server image.
+#
+# It is applied on top of the base defaults and the Matter overlay, so the
+# Thread host, the UART link and the OTA sink stay exactly as they are.
+
+# --- Matter: the controller, not the server ---
+CONFIG_ENABLE_CHIP_CONTROLLER_BUILD=y
+CONFIG_ESP_MATTER_CONTROLLER_ENABLE=y
+CONFIG_ESP_MATTER_COMMISSIONER_ENABLE=y
+CONFIG_ESP_MATTER_ENABLE_MATTER_SERVER=n
+
+# --- Attestation: our PAA trust store (the IKEA one) ---
+CONFIG_CUSTOM_ATTESTATION_TRUST_STORE=y
+
+# --- BLE: the commissioning runs over it ---
+# The commissioner needs the radio, and it needs it small: one connection, no
+# ISO, no privacy, small buffers. The controller wants one ~30 KB contiguous
+# block of internal RAM, and this chip has 244 KB in total.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_ENABLE_ESP32_BLE_CONTROLLER=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_LE_MAX_CONNECTIONS=1
+CONFIG_BT_LE_LL_ISO=n
+CONFIG_BT_LE_FEAT_LL_PRIVACY=n
+CONFIG_BT_LE_FEAT_LL_EXT_ADV=n
+CONFIG_BT_LE_FEAT_LL_PERIODIC_ADV=n
+CONFIG_BT_LE_FEAT_LL_PERIODIC_ADV_SYNC=n
+CONFIG_BT_LE_ERROR_SIM_ENABLED=n
+CONFIG_BT_LE_ACL_BUF_COUNT=3
+CONFIG_BT_LE_HCI_EVT_HI_BUF_COUNT=8
+CONFIG_BT_LE_HCI_EVT_LO_BUF_COUNT=4
+CONFIG_BT_LE_MSYS_1_BLOCK_COUNT=5
+CONFIG_BT_LE_MSYS_2_BLOCK_COUNT=5
+CONFIG_BT_LE_LL_RESOLV_LIST_SIZE=1
+CONFIG_BT_LE_WHITELIST_SIZE=1
+
+# The commissioning handshake with a software P-256 wants a generous task
+# stack; 3 KB was not enough (the chip died with "Stack protection fault").
+CONFIG_CHIP_TASK_STACK_SIZE=15360

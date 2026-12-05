@@ -22,12 +22,18 @@ import sys
 from pathlib import Path
 
 APP = "brain-s3"
+COMMISSIONER_MODE = False
 ROOT = Path("/opt/espressif/esp-matter")
 
 _argv = sys.argv[1:]
 if _argv and _argv[0] in ("--app", "-a"):
     APP = _argv[1]
     _argv = _argv[2:]
+if _argv and _argv[0] == "--commissioner":
+    # The co-processor's commissioner image: the CHIP controller, but it has to
+    # fit the OTA slot, so the cluster pruning applies to it as well.
+    COMMISSIONER_MODE = True
+    _argv = _argv[1:]
 if _argv:
     ROOT = Path(_argv[0])
 
@@ -246,7 +252,10 @@ KEEP_CLUSTERS = {
 
 def prune_clusters():
     """Drop the generated cluster implementations the controller never uses."""
-    if APP not in CTRL_APPS:
+    # The commissioner apps need them (they read descriptors), but not all of
+    # them: the co-processor's commissioner image runs the same CHIP controller
+    # and must fit its OTA slot, so it prunes with the same list.
+    if APP not in CTRL_APPS and not COMMISSIONER_MODE:
         print("  skip  cluster objects: only the commissioner apps need them")
         return
     if not CLUSTER_OBJECTS_CPP.exists():
@@ -287,18 +296,18 @@ def patch(path, old, new, what, apps=ALL):
 
 def main():
     print(f"== patching esp-matter sources in {ROOT} for {APP}")
-    patch(PAIRING_CMD, PEER_OLD, PEER_NEW, "pairing command: using chip::Transport::PeerAddress", CTRL_APPS)
+    patch(PAIRING_CMD, PEER_OLD, PEER_NEW, "pairing command: using chip::Transport::PeerAddress", CTRL_APPS + (BRIDGE,))
     patch(CLIENT_HDR, PSRAM_OLD, PSRAM_NEW, "controller header: include esp_attr.h", CTRL_APPS)
     patch(CLIENT_HDR, SINGLE_OLD, SINGLE_NEW, "controller header: singleton in PSRAM", CTRL_APPS)
-    patch(NIMBLE_CPP, MTU_OLD, MTU_NEW, "nimble backend: survive a failed MTU exchange", CTRL_APPS)
-    patch(NIMBLE_CPP, CANCEL_OLD, CANCEL_NEW, "nimble backend: no ble_gap_conn_cancel on a dead host", CTRL_APPS)
+    patch(NIMBLE_CPP, MTU_OLD, MTU_NEW, "nimble backend: survive a failed MTU exchange", CTRL_APPS + (BRIDGE,))
+    patch(NIMBLE_CPP, CANCEL_OLD, CANCEL_NEW, "nimble backend: no ble_gap_conn_cancel on a dead host", CTRL_APPS + (BRIDGE,))
     patch(PLATFORM_EVENT_H, PACKETBUF_OLD, PACKETBUF_NEW, "platform event header: include system/SystemPacketBuffer.h")
-    patch(READ_CMD, DML_INCLUDE_OLD, DML_INCLUDE_NEW, "read command: no DataModelLogger include", CTRL_APPS)
-    patch(READ_CMD, DML_ATTR_OLD, DML_ATTR_NEW, "read command: no DataModelLogger::LogAttribute", CTRL_APPS)
-    patch(READ_CMD, DML_EVENT_OLD, DML_EVENT_NEW, "read command: no DataModelLogger::LogEvent", CTRL_APPS)
-    patch(SUBSCRIBE_CMD, DML_INCLUDE_OLD, DML_INCLUDE_NEW, "subscribe command: no DataModelLogger include", CTRL_APPS)
-    patch(SUBSCRIBE_CMD, DML_ATTR_OLD, DML_ATTR_NEW, "subscribe command: no DataModelLogger::LogAttribute", CTRL_APPS)
-    patch(SUBSCRIBE_CMD, DML_EVENT_OLD, DML_EVENT_NEW, "subscribe command: no DataModelLogger::LogEvent", CTRL_APPS)
+    patch(READ_CMD, DML_INCLUDE_OLD, DML_INCLUDE_NEW, "read command: no DataModelLogger include", CTRL_APPS + (BRIDGE,))
+    patch(READ_CMD, DML_ATTR_OLD, DML_ATTR_NEW, "read command: no DataModelLogger::LogAttribute", CTRL_APPS + (BRIDGE,))
+    patch(READ_CMD, DML_EVENT_OLD, DML_EVENT_NEW, "read command: no DataModelLogger::LogEvent", CTRL_APPS + (BRIDGE,))
+    patch(SUBSCRIBE_CMD, DML_INCLUDE_OLD, DML_INCLUDE_NEW, "subscribe command: no DataModelLogger include", CTRL_APPS + (BRIDGE,))
+    patch(SUBSCRIBE_CMD, DML_ATTR_OLD, DML_ATTR_NEW, "subscribe command: no DataModelLogger::LogAttribute", CTRL_APPS + (BRIDGE,))
+    patch(SUBSCRIBE_CMD, DML_EVENT_OLD, DML_EVENT_NEW, "subscribe command: no DataModelLogger::LogEvent", CTRL_APPS + (BRIDGE,))
     prune_clusters()
 
 

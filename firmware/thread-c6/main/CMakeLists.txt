@@ -7,17 +7,29 @@
 # serve as a Matter accessory + bridge (docs/matter-backlog.md § 10, F2). The
 # matter_entry / bridge code lives in its own translation units so a build
 # without esp-matter is still a working Thread host.
-set(KS_SRCS "main.cpp" "status_led.cpp" "matter_accessory.cpp")
+#
+# Two images of this app, one per OTA slot (docs/commissioner-swap.md):
+#   - the server image (the default): the Matter accessory + bridge, so Apple
+#     Home sees the hub.
+#   - the commissioner image (KS_COMMISSIONER=1): the CHIP controller, so the
+#     hub can add Matter devices. The brain pushes this image into the other
+#     slot and the chip boots into it when a device has to be added; afterwards
+#     it switches back to the server image.
+set(KS_SRCS "main.cpp" "status_led.cpp" "commissioner_mode.cpp")
 set(KS_REQUIRES core esp_uart_link esp_ota_sink hubproto nvs_boot_id
                 nvs_flash esp_timer esp_wifi esp_netif esp_event
                 openthread vfs console esp_coex
-                # The boot-time crypto self-test: the C6's hardware P-256
-                # accelerator is broken (see firmware/components/crypto_selftest).
+                # The boot-time crypto self-test: SHA-256, HMAC, PBKDF2 and
+                # P-256 against known answers (firmware/crypto_selftest).
                 crypto_selftest)
 set(KS_PRIV_INCLUDES "")
 if(DEFINED ENV{ESP_MATTER_PATH})
-    list(APPEND KS_REQUIRES esp_matter esp_matter_bridge app_bridge)
-    list(APPEND KS_SRCS "matter_bridge.cpp" "keystone_bridged_device.cpp")
+    # The commissioner image replaces the server: it links the CHIP controller
+    # instead, and the app_bridge (the server's side) has no place there.
+    if(NOT DEFINED ENV{KS_COMMISSIONER})
+        list(APPEND KS_REQUIRES esp_matter esp_matter_bridge app_bridge)
+        list(APPEND KS_SRCS "matter_accessory.cpp" "matter_bridge.cpp" "keystone_bridged_device.cpp")
+    endif()
     # The bridge needs esp-matter's own headers and the integration header of
     # the Electrical Energy Measurement cluster (NotifyCumulativeEnergyMeasured).
     list(APPEND KS_PRIV_INCLUDES
@@ -27,6 +39,20 @@ if(DEFINED ENV{ESP_MATTER_PATH})
          "${ESP_MATTER_PATH}/components/esp_matter/data_model_provider/clusters/electrical_energy_measurement")
 endif()
 
+# The commissioner image: the CHIP controller instead of the Matter server.
+if(DEFINED ENV{KS_COMMISSIONER})
+    list(APPEND KS_REQUIRES esp_matter_controller)
+    list(APPEND KS_SRCS "commissioner.cpp" "matter_paa.cpp")
+    # The controller's public headers live in its core/ directory, and the
+    # pairing command's in commands/ — neither is on the include path by
+    # default.
+    list(APPEND KS_PRIV_INCLUDES
+         "${ESP_MATTER_PATH}/components/esp_matter"
+         "${ESP_MATTER_PATH}/components/esp_matter/data_model/private"
+         "${ESP_MATTER_PATH}/components/esp_matter_controller/core"
+         "${ESP_MATTER_PATH}/components/esp_matter_controller/commands")
+endif()
+
 idf_component_register(SRCS ${KS_SRCS}
                        INCLUDE_DIRS "."
                        PRIV_INCLUDE_DIRS ${KS_PRIV_INCLUDES}
@@ -34,4 +60,8 @@ idf_component_register(SRCS ${KS_SRCS}
 
 if(DEFINED ENV{ESP_MATTER_PATH})
     target_compile_options(${COMPONENT_LIB} PRIVATE "-DCHIP_HAVE_CONFIG_H")
+endif()
+
+if(DEFINED ENV{KS_COMMISSIONER})
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE "KS_COMMISSIONER=1")
 endif()

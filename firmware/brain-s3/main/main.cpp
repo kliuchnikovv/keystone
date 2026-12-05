@@ -809,7 +809,12 @@ void on_bus_forward(void* ctx, const hubproto::Header& h,
   // endpoint), STATE (so it can update the Matter attribute). No need to
   // mirror DECLARE_END — Matter Bridge builds endpoints incrementally as
   // DECLAREs arrive, no batching required.
-  if (h.chip_id == kZigbeeChipId &&
+  //
+  // The Matter devices the hub itself commissioned come from the Matter
+  // pseudo-chip (0x03) — which lives on the co-processor now (it runs the
+  // commissioner), so their frames arrive on the same UART and are mirrored
+  // the same way.
+  if ((h.chip_id == kZigbeeChipId || h.chip_id == kMatterChipId) &&
       (h.type == hubproto::MsgType::Declare ||
        h.type == hubproto::MsgType::State ||
        h.type == hubproto::MsgType::Undeclare)) {  // a device left: drop its Matter endpoint
@@ -4644,6 +4649,14 @@ extern "C" void app_main(void) {
   }
   if (!bus.bind(kThreadChipId, bus_th)) {
     ESP_LOGE(kTag, "no room for the Thread link");
+  }
+  // The Matter pseudo-chip (0x03) — the Matter devices the hub itself
+  // commissioned — lives on the co-processor now: it runs the commissioner, and
+  // its frames arrive on the Thread link. Binding it to the same bus makes a
+  // COMMAND to such a device reach the commissioner, which is the one holding
+  // the node in its fabric.
+  if (!bus.bind(kMatterChipId, bus_th)) {
+    ESP_LOGE(kTag, "no room for the Matter link");
   }
   g_bus = &bus;
 

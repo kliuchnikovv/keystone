@@ -86,3 +86,7 @@ plugins/*/*.wasm
 
 # Python bytecode cache.
 __pycache__/
+firmware/*/.rootowned-build/
+firmware/*/.rootowned-managed_components/
+firmware/.brain-managed-components-rootowned/
+firmware/*/build-commissioner/

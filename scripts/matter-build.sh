@@ -17,6 +17,14 @@ for arg in "$@"; do
       export KS_CLEAN=0
       echo "==> keeping the build dir (incremental build)"
       ;;
+    --commissioner)
+      # The commissioner's image of the co-processor: the CHIP controller
+      # instead of the Matter server (docs/commissioner-swap.md). It lives in
+      # the other OTA slot; the brain pushes it when a Matter device has to be
+      # added.
+      export KS_COMMISSIONER=1
+      echo "==> building the commissioner image"
+      ;;
     --n16r8)
       # Target the ESP32-S3-WROOM-1 N16R8 brain board (16 MB flash, 8 MB
       # octal PSRAM, WS2812 on GPIO 48) instead of the original S3-Zero
@@ -134,7 +142,13 @@ elif [[ "${APP}" == "thread-c6" ]]; then
   # overlay is silently ignored — that is exactly how CONFIG_MBEDTLS_HKDF_C
   # stayed off and the link failed with "undefined reference: mbedtls_hkdf".
   # The file is untracked and is regenerated from the tracked defaults.
-  BUILD_CMD="rm -f sdkconfig sdkconfig.old && python3 /project/scripts/matter-patches.py --app thread-c6 && idf.py -DSDKCONFIG_DEFAULTS='sdkconfig.defaults;sdkconfig.defaults.matter' build -- -j${MATTER_JOBS}"
+  if [ -n "${KS_COMMISSIONER:-}" ]; then
+    # Its own build directory: the server image and the commissioner image are
+    # two different firmwares, and they must not wipe each other's build state.
+    BUILD_CMD="rm -f sdkconfig sdkconfig.old && python3 /project/scripts/matter-patches.py --app thread-c6 --commissioner && idf.py -B build-commissioner -DSDKCONFIG_DEFAULTS='sdkconfig.defaults;sdkconfig.defaults.matter;sdkconfig.defaults.commissioner' build -- -j${MATTER_JOBS}"
+  else
+    BUILD_CMD="rm -f sdkconfig sdkconfig.old && python3 /project/scripts/matter-patches.py --app thread-c6 && idf.py -DSDKCONFIG_DEFAULTS='sdkconfig.defaults;sdkconfig.defaults.matter' build -- -j${MATTER_JOBS}"
+  fi
   # A stale CMake cache can keep a sources list from an earlier layout (the
   # build/ dir once resurrected a deleted .cpp). KS_CLEAN=0 keeps the build dir
   # for a faster incremental build while chasing link errors.
@@ -205,13 +219,18 @@ else
   echo "    so the memory limit does not apply — the job count is what bounds the build."
 fi
 
+# The container runs as root: the CHIP patches (scripts/matter-patches.py) write
+# into the image's own sources under /opt/espressif. What it writes INTO the
+# repository, though, it hands back to the user at the end — otherwise the
+# build leaves root-owned files behind and the component manager (which runs
+# as the user) cannot clean them up.
 exec docker run --rm \
   ${KS_TEST_CRASH:+-e KS_TEST_CRASH=1} \
   ${KS_NO_PLUGINS:+-e KS_NO_PLUGINS=1} \
+  ${KS_COMMISSIONER:+-e KS_COMMISSIONER=1} \
+  -e KS_UID="$(id -u)" -e KS_GID="$(id -g)" \
   "${DOCKER_MEM_ARGS[@]}" \
   --cpus "${MATTER_CPUS:-2}" \
   -v "${REPO_ROOT}:/project" \
-  --user "$(id -u):$(id -g)" \
-  -e HOME=/tmp/ks-build-home \
   "${IMAGE}" \
-  bash -lc "mkdir -p /tmp/ks-build-home && cd /project/${APP_DIR} && ${BUILD_CMD}"
+  bash -lc "cd /project/${APP_DIR} && ${BUILD_CMD}; rc=\$?; chown -R \${KS_UID}:\${KS_GID} /project/${APP_DIR} 2>/dev/null; exit \$rc"

@@ -72,9 +72,14 @@
 #ifdef CHIP_HAVE_CONFIG_H
 // The Matter bridge: the registry entities the brain announces become
 // bridged Matter endpoints under our aggregator (docs/matter-backlog.md § 10).
+#include "commissioner.hpp"
+#ifndef KS_COMMISSIONER
 #include "matter_bridge.hpp"
+#endif
 // The accessory (root + aggregator) and the bridge under it.
+#ifndef KS_COMMISSIONER
 extern "C" void matter_accessory_start(core::Bus* bus, std::uint8_t boot_id);
+#endif
 // Open a commissioning window on the accessory for another administrator
 // (a phone in Apple Home). See matter_accessory.cpp.
 extern "C" int matter_open_commissioning_window(std::uint16_t seconds);
@@ -999,9 +1004,22 @@ void on_bus_message(void* /*ctx*/, const hubproto::Header& h,
       return;
     }
     case hubproto::MsgType::MatterPair: {
-      // We do not commission Matter devices any more — the CHIP stack is gone from this
-      // chip. Say so at once instead of letting the brain wait a minute for an answer
-      // that will never come.
+#ifdef KS_COMMISSIONER
+      // The commissioner image: the brain hands us the bytes the phone read
+      // from the device's QR code, and we do the commissioning (with the
+      // Thread dataset from our own network).
+      hubproto::MatterPairView view{};
+      if (!hubproto::decode_matter_pair(payload, len, view)) {
+        ESP_LOGW(kTag, "the brain sent a %u-byte commissioning request that does not parse",
+                 static_cast<unsigned>(len));
+        return;
+      }
+      commissioner::mode_commission(view.kind, view.bytes, view.len);
+#else
+      // We do not commission Matter devices in this image — the CHIP stack is
+      // gone from it. Say so at once instead of letting the brain wait a
+      // minute for an answer that will never come. The commissioner image
+      // (the other OTA slot) does this job.
       hubproto::MatterResult res{};
       res.state = hubproto::MatterState::Failed;
       res.code = hubproto::MatterCode::Unsupported;
@@ -1011,8 +1029,9 @@ void on_bus_message(void* /*ctx*/, const hubproto::Header& h,
       if (r.ok) {
         g_bus->publish(header(hubproto::MsgType::MatterResult), buf, r.len);
       }
-      ESP_LOGW(kTag, "the brain asked us to commission a Matter device — we cannot");
+      ESP_LOGW(kTag, "the brain asked us to commission a Matter device — this image cannot");
       return;
+#endif
     }
     case hubproto::MsgType::Declare:
     case hubproto::MsgType::State:
@@ -1020,7 +1039,7 @@ void on_bus_message(void* /*ctx*/, const hubproto::Header& h,
       // The brain mirrors the Zigbee chip's declarations and states to us (we
       // are the Matter side of the hub now): the bridge turns them into
       // bridged endpoints (matter_bridge.cpp).
-#ifdef CHIP_HAVE_CONFIG_H
+#if defined(CHIP_HAVE_CONFIG_H) && !defined(KS_COMMISSIONER)
       matter_bridge::on_bus_message(h, payload, len);
 #endif
       return;
@@ -1111,6 +1130,41 @@ const char* thread_reset_reason_name();
 // `matter_share <sec>` — open a commissioning window so another admin (a
 // phone in Apple Home) can join the hub's fabric. The accessory has no BLE,
 // so the phone finds it over DNS-SD and types the setup code.
+#ifdef KS_COMMISSIONER
+// Start a commissioning by hand: the passcode and the discriminator come from
+// the device's label (the QR payload the phone would read). The Thread dataset
+// comes from our own network, so nothing else is needed.
+static int cmd_commissioner_pair(int argc, char** argv) {
+  if (argc != 4) {
+    printf("usage: pair <node_id> <passcode> <discriminator>\n"
+           "  node_id:      decimal, the id we give the device in our fabric (any > 1)\n"
+           "  passcode:     the 8 digits from the device's label\n"
+           "  discriminator: the 12-bit number from its QR code\n");
+    return 1;
+  }
+  const std::uint64_t node_id = std::strtoull(argv[1], nullptr, 10);
+  const std::uint32_t passcode = static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10));
+  const std::uint16_t disc = static_cast<std::uint16_t>(std::strtoul(argv[3], nullptr, 10));
+  if (node_id < 2 || passcode == 0 || passcode > 99999998 || disc > 0xFFF) {
+    printf("bad arguments: node_id >= 2, passcode 1..99999998, discriminator 0..4095\n");
+    return 1;
+  }
+  if (!commissioner::ready()) {
+    printf("the commissioner is not up yet\n");
+    return 1;
+  }
+  if (!commissioner::commission_pin(node_id, passcode, disc, /*with_dataset=*/true)) {
+    printf("the commissioning did not start (another attempt is running?)\n");
+    return 1;
+  }
+  printf("commissioning node %llu (passcode %lu, discriminator %u) started\n",
+         static_cast<unsigned long long>(node_id), static_cast<unsigned long>(passcode),
+         static_cast<unsigned>(disc));
+  return 0;
+}
+#endif
+
+#ifndef KS_COMMISSIONER
 static int cmd_matter_share(int argc, char** argv) {
   if (argc != 2) {
     printf("usage: matter_share <seconds 60..900>\n");
@@ -1123,6 +1177,7 @@ static int cmd_matter_share(int argc, char** argv) {
   }
   return matter_open_commissioning_window(static_cast<std::uint16_t>(sec));
 }
+#endif  // !KS_COMMISSIONER
 #endif
 
 // How long the chip has been up, and which boot this is. The brain sees the
@@ -1173,13 +1228,22 @@ static void start_console() {
                                                         nullptr, cmd_status, nullptr, nullptr},
   };
   for (const auto& c : cmds) esp_console_cmd_register(&c);
-#ifdef CHIP_HAVE_CONFIG_H
+#if defined(CHIP_HAVE_CONFIG_H) && !defined(KS_COMMISSIONER)
   {
     esp_console_cmd_t share_cmd{};
     share_cmd.command = "matter_share";
     share_cmd.help = "Open a commissioning window for another admin (a phone in Apple Home)";
     share_cmd.func = cmd_matter_share;
     esp_console_cmd_register(&share_cmd);
+  }
+#endif
+#ifdef KS_COMMISSIONER
+  {
+    esp_console_cmd_t pair_cmd{};
+    pair_cmd.command = "pair";
+    pair_cmd.help = "pair <node_id> <passcode> <discriminator> - commission a Matter device";
+    pair_cmd.func = cmd_commissioner_pair;
+    esp_console_cmd_register(&pair_cmd);
   }
 #endif
   esp_console_start_repl(repl);
@@ -1327,8 +1391,23 @@ extern "C" void app_main() {
   if (!g_br_started) {
     ESP_LOGW(kTag, "the Border Router is not up yet; starting the Matter stack anyway");
   }
+#ifndef KS_COMMISSIONER
   matter_accessory_start(g_bus, g_boot_id);
+#endif
 
+#endif
+
+#ifdef KS_COMMISSIONER
+  // The commissioner image: no Matter server here — the CHIP controller is the
+  // point. It comes up after the Thread network, because the dataset the
+  // device needs comes from our own network.
+  if (!commissioner::mode_start(g_bus)) {
+    ESP_LOGE(kTag, "the Matter commissioner did not come up");
+  }
+#else
+  // The server image: remember which OTA slot we are, so the commissioner
+  // image (the other slot) knows where to come back to.
+  commissioner::mode_remember_home_slot();
 #endif
 
   bus.publish(header(hubproto::MsgType::Hello), nullptr, 0);
