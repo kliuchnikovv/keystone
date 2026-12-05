@@ -286,31 +286,26 @@ flash_board() {
 
 # ---------------------------------------------------------------------- brain
 build_brain() {
-  step "build: the brain (PlatformIO)"
+  step "build: the brain (PlatformIO — the hub does not carry Matter)"
   if [ "$DRY_RUN" = "1" ]; then
-    log "  would run: (cd firmware/brain-s3 && pio run)"
+    log "  would run: (cd firmware/brain-s3 && pio run -e brain-s3-n16r8)"
     return 0
   fi
-  (cd "$ROOT/firmware/brain-s3" && pio run)
+  # The brain carries no Matter: no CHIP stack, no commissioner, no bridge. The
+  # Matter co-processor holds the commissioner and the fabric; the brain only
+  # speaks hubproto with it. That is what gives the plugin runtime (WAMR) the
+  # internal DRAM it needs — 185 KB free instead of 13 KB.
+  # See docs/commissioner-swap.md.
+  (cd "$ROOT/firmware/brain-s3" && pio run -e brain-s3-n16r8)
 }
 
 flash_brain() {
-  # PlatformIO puts its output in `.pio/build/<env>/`, not in `build/` — and
-  # the CMake build (the one the Matter image uses) puts it in `build/`. The
-  # two name their files differently too (PlatformIO: `firmware.bin`, the IDF
-  # build: `keystone_brain_s3.bin`), so both are looked for.
-  local build=""
-  for candidate in "$ROOT/firmware/brain-s3/.pio/build/brain-s3-n16r8" \
-                   "$ROOT/firmware/brain-s3/build"; do
-    if [ -f "$candidate/firmware.bin" ] || [ -f "$candidate/keystone_brain_s3.bin" ]; then
-      build="$candidate"
-      break
-    fi
-  done
-  [ -n "$build" ] || build="$ROOT/firmware/brain-s3/.pio/build/brain-s3-n16r8"
-
+  # The brain's image is built by PlatformIO into .pio/build/<env>/.
+  local build="$ROOT/firmware/brain-s3/.pio/build/brain-s3-n16r8"
   local image="$build/firmware.bin"
-  [ -f "$image" ] || image="$build/keystone_brain_s3.bin"
+  if [ ! -f "$image" ]; then
+    die "missing $image — build the brain with (cd firmware/brain-s3 && pio run -e brain-s3-n16r8)"
+  fi
 
   # The brain runs on two boards: the 4 MB ESP32-S3-Zero and the 16 MB
   # ESP32-S3-WROOM-1 N16R8 (the current one). They need different partition
@@ -335,7 +330,7 @@ flash_brain() {
 
   flash_board "the brain" "$BRAIN_MAC" esp32s3 "$build" \
     "$image" "$parts" \
-    "$build/bootloader/bootloader.bin" \
+    "$build/bootloader.bin" \
     "$build/ota_data_initial.bin" \
     0x20000 0x8000 brain
 }

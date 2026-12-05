@@ -24,10 +24,21 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-THREAD_MAC="AC:EB:E6:DA:FC:08"   # ESP32-C6, the Thread/Matter co-processor
-BRAIN_MAC="10:51:DB:5E:F8:94"   # ESP32-S3, the brain
+THREAD_MAC="${THREAD_MAC:-AC:EB:E6:DA:FC:08}"   # ESP32-C6, the Thread/Matter co-processor
+BRAIN_MAC="${BRAIN_MAC:-10:51:DB:5E:F8:94}"   # ESP32-S3, the brain
+BRAIN_FLASH_SIZE="${BRAIN_FLASH_SIZE:-4MB}"
 ESPTOOL="${ESPTOOL:-$HOME/.platformio/packages/tool-esptoolpy/esptool.py}"
-BUILD="$ROOT/firmware/thread-c6/build"
+# Which C6 app this script flashes. The default is the co-processor of the
+# live hub; the commissioner-only test harness (firmware/commissioner-c6) is
+# flashed the same way, with KS_APP_DIR=commissioner-c6.
+KS_APP_DIR="${KS_APP_DIR:-thread-c6}"
+KS_IMAGE="${KS_IMAGE:-keystone_thread_c6.bin}"
+KS_ELF="${KS_ELF:-keystone_thread_c6.elf}"
+# The console prompt the board must answer with before it is written to. An
+# empty prompt skips the check (the commissioner harness has no REPL).
+KS_PROMPT="${KS_PROMPT-thread>}"
+LOG_FILE="${LOG_FILE:-}"
+BUILD="$ROOT/firmware/$KS_APP_DIR/build"
 SIZE_ONLY=0
 CONSOLE_ONLY=0
 COREDUMP=0
@@ -36,6 +47,7 @@ RESET_ONLY=0
 FORCE=0
 BEFORE=""
 PORT_OVERRIDE=""
+BRAIN_PORT_OVERRIDE=""
 WATCH_SECONDS=40
 REPEAT=1
 RAW=0
@@ -60,14 +72,25 @@ while [ $# -gt 0 ]; do
     --brain-reset) BRAIN_RESET=1 ;;
     --chip-cmd) CHIP_CMD=1 ;;
     --reboot-log) REBOOT_LOG=1 ;;
+    --app) KS_APP_DIR="$2"; shift ;;
+    --image) KS_IMAGE="$2"; shift ;;
+    --elf) KS_ELF="$2"; shift ;;
+    --prompt) KS_PROMPT="$2"; shift ;;
+    --no-prompt) KS_PROMPT="" ;;
+    --log-file) LOG_FILE="$2"; shift ;;
     --seconds) WATCH_SECONDS="$2"; shift ;;
     --repeat) REPEAT="$2"; shift ;;
     --port) PORT_OVERRIDE="$2"; shift ;;
+    --brain-port) BRAIN_PORT_OVERRIDE="$2"; shift ;;
     --) shift; BRAIN_CMD=("$@"); break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
 done
+
+# The app dir can be overridden by a flag, so the build path is only known
+# after the arguments are read.
+BUILD="$ROOT/firmware/$KS_APP_DIR/build"
 
 # The Espressif USB JTAG/serial unit puts the chip's MAC into the USB
 # serial-number descriptor, and sysfs has it right there.
@@ -111,7 +134,7 @@ if [ "$BRAIN_FLASH" = "1" ]; then
   done
   echo "--- writing the brain's Matter image"
   python3 "$ESPTOOL" --chip esp32s3 -p "$BPORT" -b 460800 write_flash \
-    --flash_mode dio --flash_size 4MB --flash_freq 80m \
+    --flash_mode dio --flash_size "$BRAIN_FLASH_SIZE" --flash_freq 80m \
     0x0     "$BBUILD/bootloader/bootloader.bin" \
     0x8000  "$BBUILD/partition_table/partition-table.bin" \
     0x10000 "$BBUILD/ota_data_initial.bin" \
@@ -182,12 +205,16 @@ if [ "$BRAIN_RESET" = "1" ]; then
 fi
 
 if [ "$BRAIN" = "1" ]; then
-  BPORT="$(port_for_mac "$BRAIN_MAC" || true)"
-  if [ -z "$BPORT" ]; then
-    echo "could not find the brain by MAC ($BRAIN_MAC)" >&2
-    exit 1
+  if [ -n "$BRAIN_PORT_OVERRIDE" ]; then
+    BPORT="$BRAIN_PORT_OVERRIDE"
+  else
+    BPORT="$(port_for_mac "$BRAIN_MAC" || true)"
+    if [ -z "$BPORT" ]; then
+      echo "could not find the brain by MAC ($BRAIN_MAC)" >&2
+      exit 1
+    fi
+    BPORT="/dev/$BPORT"
   fi
-  BPORT="/dev/$BPORT"
   echo "brain = $BPORT ($BRAIN_MAC)"
   if [ "${#BRAIN_CMD[@]}" -eq 0 ]; then
     timeout 30 python3 "$ROOT/scripts/kcon.py" -p "$BPORT" --watch 2>&1 | tr -d '\r' | tail -60
@@ -218,17 +245,19 @@ fi
 # does not run the application that prints the prompt — so asking afterwards
 # always fails.
 out="$(timeout 15 python3 "$ROOT/scripts/kcon.py" -p "$PORT" --wait 6 -- "" 2>/dev/null || true)"
-case "$out" in
-  *"thread>"*) : ;;
-  *)
-    if [ "$FORCE" != "1" ]; then
-      echo "the board on $PORT does not answer as the thread chip (no 'thread>' prompt)." >&2
-      echo "refusing to flash it (use --force if the board is crash-looping)." >&2
-      exit 1
-    fi
-    echo "note: $PORT did not answer; continuing anyway (--force)"
-    ;;
-esac
+if [ -n "$KS_PROMPT" ]; then
+  case "$out" in
+    *"$KS_PROMPT"*) : ;;
+    *)
+      if [ "$FORCE" != "1" ]; then
+        echo "the board on $PORT does not answer as the thread chip (no '$KS_PROMPT' prompt)." >&2
+        echo "refusing to flash it (use --force if the board is crash-looping)." >&2
+        exit 1
+      fi
+      echo "note: $PORT did not answer; continuing anyway (--force)"
+      ;;
+  esac
+fi
 
 # What flash does the module actually have? The Matter image is ~2.1 MB: the
 # 4 MB layout gives it two 1.92 MB OTA slots, an 8 MB module gives two 3.44 MB
@@ -254,7 +283,7 @@ fi
 if [ "$NVS_DUMP" = "1" ]; then
   # The build dir belongs to the container's root and is not writable from
   # here, so the dump goes next to the firmware (and is gitignored).
-  OUT="$ROOT/firmware/thread-c6/nvs.bin"
+  OUT="$ROOT/firmware/$KS_APP_DIR/nvs.bin"
   echo "--- reading the NVS partition (0x10000, 48 KB) into $OUT"
   python3 "$ESPTOOL" --chip esp32c6 -p "$PORT" -b 460800 ${BEFORE:+--before "$BEFORE"} \
     --after no_reset read_flash 0x10000 0xC000 "$OUT" 2>&1 | tail -3
@@ -290,7 +319,7 @@ if [ "$COREDUMP" = "1" ]; then
   # argument makes the tool parse it as an ELF and fail ("expected \x7fELF").
   docker run --rm -v "$DUMPDIR:/dump" -v "$BUILD:/build" \
     espressif/esp-matter:release-v1.6_idf_v5.5.5 \
-    bash -lc 'esp-coredump info_corefile --core /dump/coredump.bin --core-format raw /build/keystone_thread_c6.elf 2>&1 | tail -150'
+    bash -lc "esp-coredump info_corefile --core /dump/coredump.bin --core-format raw /build/$KS_ELF 2>&1 | tail -150"
   exit 0
 fi
 
@@ -308,8 +337,16 @@ if [ "$CONSOLE_ONLY" = "1" ]; then
     # must not end the script: `set -e` plus `pipefail` would take the whole
     # loop down after the first round.
     if [ "$RAW" = "1" ]; then
-      timeout "$WATCH_SECONDS" python3 "$ROOT/scripts/kcon.py" -p "$PORT" --watch 2>&1 \
-        | tr -d '\r' | tail -70 || true
+      if [ -n "$LOG_FILE" ]; then
+        # Live: the raw log goes to the file as it arrives, so a long wait can
+        # be inspected while it is still running. `tail` would hold everything
+        # back until the round ended.
+        timeout "$WATCH_SECONDS" python3 "$ROOT/scripts/kcon.py" -p "$PORT" --watch 2>&1 \
+          | tr -d '\r' | tee -a "$LOG_FILE" | tail -70 || true
+      else
+        timeout "$WATCH_SECONDS" python3 "$ROOT/scripts/kcon.py" -p "$PORT" --watch 2>&1 \
+          | tr -d '\r' | tail -70 || true
+      fi
     else
       timeout "$WATCH_SECONDS" python3 "$ROOT/scripts/kcon.py" -p "$PORT" --watch 2>&1 \
         | tr -d '\r' \
@@ -328,12 +365,12 @@ fi
 echo "--- flashing the Matter image"
 # Refuse to write an image that does not fit its slot: the bootloader would
 # not find a valid image and the chip would come up blank.
-IMAGE="$BUILD/keystone_thread_c6.bin"
+IMAGE="$BUILD/$KS_IMAGE"
 if [ -f "$IMAGE" ]; then
   IMAGE_BYTES=$(wc -c <"$IMAGE")
   # The slot size comes from the partition table the image was built with.
   SLOT_BYTES=$(awk -F, '/^ota_0/ { gsub(/ /, "", $5); print $5 }' \
-    "$ROOT/firmware/thread-c6/partitions.csv" 2>/dev/null)
+    "$ROOT/firmware/$KS_APP_DIR/partitions.csv" 2>/dev/null)
   SLOT_BYTES=$(( SLOT_BYTES ? SLOT_BYTES : 16#1e0000 ))
   if [ "$IMAGE_BYTES" -gt "$SLOT_BYTES" ]; then
     echo "the image is $IMAGE_BYTES bytes, the ota_0 slot holds $SLOT_BYTES — it would not boot." >&2
@@ -353,7 +390,7 @@ python3 "$ESPTOOL" --chip esp32c6 -p "$PORT" -b 460800 ${BEFORE:+--before "$BEFO
   0x0     "$BUILD/bootloader/bootloader.bin" \
   0xc000  "$BUILD/partition_table/partition-table.bin" \
   0x1d000 "$BUILD/ota_data_initial.bin" \
-  0x20000 "$BUILD/keystone_thread_c6.bin" || {
+  0x20000 "$BUILD/$KS_IMAGE" || {
   # A chip that crash-loops reboots in the middle of the write and takes the
   # USB connection with it ("No serial data received"). The window between two
   # crashes is about as long as the write, so a couple of attempts land.
@@ -366,7 +403,7 @@ python3 "$ESPTOOL" --chip esp32c6 -p "$PORT" -b 460800 ${BEFORE:+--before "$BEFO
         0x0     "$BUILD/bootloader/bootloader.bin" \
         0xc000  "$BUILD/partition_table/partition-table.bin" \
         0x1d000 "$BUILD/ota_data_initial.bin" \
-        0x20000 "$BUILD/keystone_thread_c6.bin"; then
+        0x20000 "$BUILD/$KS_IMAGE"; then
       break
     fi
   done

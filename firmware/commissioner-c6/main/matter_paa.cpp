@@ -1,7 +1,5 @@
 #include "matter_paa.hpp"
 
-#ifdef KEYSTONE_HAVE_MATTER
-
 #include <credentials/attestation_verifier/DeviceAttestationVerifier.h>
 #include <esp_log.h>
 #include <esp_matter_attestation_trust_store.h>
@@ -181,5 +179,3 @@ void matter_install_paa_trust_store() {
     ESP_LOGI(TAG, "PAA trust store installed (%u roots: IKEA PAA G1 + the two Chip-Test ones)",
              static_cast<unsigned>(sizeof(kPaas) / sizeof(kPaas[0])));
 }
-
-#endif  // KEYSTONE_HAVE_MATTER

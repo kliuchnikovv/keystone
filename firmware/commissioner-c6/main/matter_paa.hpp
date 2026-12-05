@@ -18,13 +18,9 @@
 //
 // experiment/commissioner-on-s3 — see docs/matter-backlog.md §3.
 
-#ifdef KEYSTONE_HAVE_MATTER
-
 // Install the PAA trust store into the commissioner.
 //
 // MUST be called before matter_controller_client::setup_commissioner(): that
 // is where esp-matter reads the trust store (and builds the attestation
 // verifier around it).
 void matter_install_paa_trust_store();
-
-#endif  // KEYSTONE_HAVE_MATTER

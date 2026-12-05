@@ -44,6 +44,7 @@ if(DEFINED ENV{ESP_MATTER_PATH})
     include($ENV{ESP_MATTER_DEVICE_PATH}/esp_matter_device.cmake)
     set(EXTRA_COMPONENT_DIRS
         "${CMAKE_CURRENT_LIST_DIR}/../components"
+        "${CMAKE_CURRENT_LIST_DIR}/../crypto_selftest"
         "${ESP_MATTER_PATH}/examples/common"
         "${MATTER_SDK_PATH}/config/esp32/components"
         "${ESP_MATTER_PATH}/components"

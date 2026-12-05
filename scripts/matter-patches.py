@@ -33,7 +33,18 @@ if _argv:
 
 BRAIN = "brain-s3"
 BRIDGE = "thread-c6"
-ALL = (BRAIN, BRIDGE)
+# commissioner-c6: a throwaway harness that runs the CHIP controller on a bare
+# C6 (docs/commissioner-swap.md, docs/matter-backlog.md §10 fork F2). It wants
+# the same controller patches as the brain, and nothing bridge-specific.
+COMMISSIONER = "commissioner-c6"
+# Controller apps: everything that links esp_matter_controller — the pairing
+# command fix, the nimble backend fixes, the DataModelLogger cutouts, the
+# cluster pruning. The PSRAM move of the controller singleton is also here;
+# on the C6 EXT_RAM_BSS_ATTR is a no-op (no CONFIG_SPIRAM_ALLOW_BSS_SEG_...),
+# so the patch is still applied but it has no effect — the singleton lands
+# in internal BSS, which is exactly what the Stage 0 measurement wants.
+CTRL_APPS = (BRAIN, COMMISSIONER)
+ALL = (BRAIN, BRIDGE, COMMISSIONER)
 
 # --- 1) missing using-declaration in the pairing command -------------------
 #
@@ -234,9 +245,9 @@ KEEP_CLUSTERS = {
 
 
 def prune_clusters():
-    """Drop the generated cluster implementations the brain never uses."""
-    if APP != BRAIN:
-        print("  skip  cluster objects: only the commissioner (brain-s3) needs them")
+    """Drop the generated cluster implementations the controller never uses."""
+    if APP not in CTRL_APPS:
+        print("  skip  cluster objects: only the commissioner apps need them")
         return
     if not CLUSTER_OBJECTS_CPP.exists():
         raise SystemExit(f"  FAIL  cluster objects: {CLUSTER_OBJECTS_CPP} not found")
@@ -276,18 +287,18 @@ def patch(path, old, new, what, apps=ALL):
 
 def main():
     print(f"== patching esp-matter sources in {ROOT} for {APP}")
-    patch(PAIRING_CMD, PEER_OLD, PEER_NEW, "pairing command: using chip::Transport::PeerAddress", (BRAIN,))
-    patch(CLIENT_HDR, PSRAM_OLD, PSRAM_NEW, "controller header: include esp_attr.h", (BRAIN,))
-    patch(CLIENT_HDR, SINGLE_OLD, SINGLE_NEW, "controller header: singleton in PSRAM", (BRAIN,))
-    patch(NIMBLE_CPP, MTU_OLD, MTU_NEW, "nimble backend: survive a failed MTU exchange", (BRAIN,))
-    patch(NIMBLE_CPP, CANCEL_OLD, CANCEL_NEW, "nimble backend: no ble_gap_conn_cancel on a dead host", (BRAIN,))
+    patch(PAIRING_CMD, PEER_OLD, PEER_NEW, "pairing command: using chip::Transport::PeerAddress", CTRL_APPS)
+    patch(CLIENT_HDR, PSRAM_OLD, PSRAM_NEW, "controller header: include esp_attr.h", CTRL_APPS)
+    patch(CLIENT_HDR, SINGLE_OLD, SINGLE_NEW, "controller header: singleton in PSRAM", CTRL_APPS)
+    patch(NIMBLE_CPP, MTU_OLD, MTU_NEW, "nimble backend: survive a failed MTU exchange", CTRL_APPS)
+    patch(NIMBLE_CPP, CANCEL_OLD, CANCEL_NEW, "nimble backend: no ble_gap_conn_cancel on a dead host", CTRL_APPS)
     patch(PLATFORM_EVENT_H, PACKETBUF_OLD, PACKETBUF_NEW, "platform event header: include system/SystemPacketBuffer.h")
-    patch(READ_CMD, DML_INCLUDE_OLD, DML_INCLUDE_NEW, "read command: no DataModelLogger include", (BRAIN,))
-    patch(READ_CMD, DML_ATTR_OLD, DML_ATTR_NEW, "read command: no DataModelLogger::LogAttribute", (BRAIN,))
-    patch(READ_CMD, DML_EVENT_OLD, DML_EVENT_NEW, "read command: no DataModelLogger::LogEvent", (BRAIN,))
-    patch(SUBSCRIBE_CMD, DML_INCLUDE_OLD, DML_INCLUDE_NEW, "subscribe command: no DataModelLogger include", (BRAIN,))
-    patch(SUBSCRIBE_CMD, DML_ATTR_OLD, DML_ATTR_NEW, "subscribe command: no DataModelLogger::LogAttribute", (BRAIN,))
-    patch(SUBSCRIBE_CMD, DML_EVENT_OLD, DML_EVENT_NEW, "subscribe command: no DataModelLogger::LogEvent", (BRAIN,))
+    patch(READ_CMD, DML_INCLUDE_OLD, DML_INCLUDE_NEW, "read command: no DataModelLogger include", CTRL_APPS)
+    patch(READ_CMD, DML_ATTR_OLD, DML_ATTR_NEW, "read command: no DataModelLogger::LogAttribute", CTRL_APPS)
+    patch(READ_CMD, DML_EVENT_OLD, DML_EVENT_NEW, "read command: no DataModelLogger::LogEvent", CTRL_APPS)
+    patch(SUBSCRIBE_CMD, DML_INCLUDE_OLD, DML_INCLUDE_NEW, "subscribe command: no DataModelLogger include", CTRL_APPS)
+    patch(SUBSCRIBE_CMD, DML_ATTR_OLD, DML_ATTR_NEW, "subscribe command: no DataModelLogger::LogAttribute", CTRL_APPS)
+    patch(SUBSCRIBE_CMD, DML_EVENT_OLD, DML_EVENT_NEW, "subscribe command: no DataModelLogger::LogEvent", CTRL_APPS)
     prune_clusters()
 
 

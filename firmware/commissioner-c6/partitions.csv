@@ -1,0 +1,16 @@
+# Partition table for the Thread/Matter co-processor (ESP32-C6, 4 MB flash).
+# Matches esp-matter examples/light layout: two 1.92 MB OTA slots + fctry
+# (Matter factory data) + esp_secure_cert (DAC/PAI). See docs/matter-backlog.md.
+# Name,        Type, SubType,  Offset,    Size,     Flags
+esp_secure_cert, 0x3F, ,       0xd000,    0x2000,   encrypted
+nvs,             data, nvs,    0x10000,   0xC000,
+nvs_keys,        data, nvs_keys, ,        0x1000,   encrypted
+otadata,         data, ota,    ,          0x2000,
+phy_init,        data, phy,    ,          0x1000,
+ota_0,           app,  ota_0,  0x20000,   0x1E0000,
+ota_1,           app,  ota_1,  0x200000,  0x1E0000,
+fctry,           data, nvs,    0x3E0000,  0x6000,
+# A crash dump of the last panic, so the rare "Load access fault" at the Border
+# Router's start can be read instead of guessed at. The tail of the flash was
+# unused; this takes 64 KB of it.
+coredump,        data, coredump, 0x3F0000, 0x10000,

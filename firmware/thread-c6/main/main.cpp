@@ -62,6 +62,7 @@
 #include "esp_uart_link.hpp"
 #include "nvs_boot_id.hpp"
 #include "core/ota_receiver.hpp"
+#include "crypto_selftest.hpp"
 #include "core/uart_transport.hpp"
 #include "hubproto/message.hpp"
 #include "hubproto/payload.hpp"
@@ -1213,6 +1214,11 @@ extern "C" void app_main() {
   brownout_ll_bod_enable(false);
   brownout_ll_ana_reset_enable(false);
   ESP_LOGI(kTag, "reset reason: %s", thread_reset_reason_name());
+  // The crypto this chip's Matter server depends on (PASE, CASE, attestation).
+  // On the C6 the hardware P-256 accelerator is broken, so this check belongs
+  // at the boot: it says so out loud instead of failing later inside a
+  // handshake nobody can read.
+  keystone::crypto_self_test(kTag);
   ESP_ERROR_CHECK(nvs_flash_init());
   // Mark app valid immediately so the bootloader never rolls back to an empty
   // ota_1 slot after erase_flash. The OtaConfirmGate (30 s + brain link) still

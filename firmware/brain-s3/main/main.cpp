@@ -77,8 +77,6 @@
 #include "core/setup_mode.hpp"
 #include "core/thread_dataset.hpp"
 #include "core/wifi_policy.hpp"
-#include "matter_paa.hpp"
-#include "matter_bridge.hpp"
 #include "esp_heap_caps.h"
 #include "esp_app_desc.h"
 #include "esp_attr.h"
@@ -91,7 +89,9 @@
 #include "ota_job.hpp"
 #include "relay_client.hpp"
 #include "status_led.hpp"
+#ifndef KEYSTONE_NO_PLUGINS
 #include "wasm_host/wasm_host.hpp"
+#endif
 
 // Wi-Fi credentials live in main/wifi_secrets.h (gitignored; see the .example.h).
 #if __has_include("wifi_secrets.h")
@@ -107,20 +107,6 @@
 // experiment/commissioner-on-s3: when the Docker build links esp_matter in,
 // brain-s3 also runs the Matter controller (CASE/PASE + BLE commissioner).
 // PlatformIO builds without KEYSTONE_HAVE_MATTER and skips all of this.
-#ifdef KEYSTONE_HAVE_MATTER
-#include <esp_matter.h>
-#include <esp_matter_controller_client.h>
-#include <esp_matter_controller_pairing_command.h>
-// lwIP for the IPv6 diagnostics of the Matter path (see cmd_ip6). These have to
-// be included here, outside the anonymous namespace: otherwise lwIP's types
-// (struct netif, struct ip6_addr_t) would land in it.
-#include <arpa/inet.h>
-#include "lwip/errno.h"
-#include "lwip/ip6_addr.h"
-#include "lwip/netif.h"
-#include "lwip/sockets.h"
-#include "lwip/tcpip.h"
-#endif
 
 #ifdef KEYSTONE_HAVE_TLS
 // The setup code lives in the generated hub_identity.cpp (scripts/gen-hub-cert.sh). An identity made before
@@ -225,31 +211,6 @@ static void wifi_creds_erase() {
 // has a usable IPv6 link-local address (see matter_controller_start below):
 // CHIP binds its mDNS endpoints when the controller is created, and it can
 // only do that on an interface that has an address.
-#ifdef KEYSTONE_HAVE_MATTER
-static void matter_controller_start();
-static void matter_controller_task(void* arg);
-
-// Woken when the controller task is done: the main loop waits for it, so that
-// the CHIP controller is created while the internal heap is still one big
-// block (see matter_controller_task).
-static SemaphoreHandle_t g_matter_ctrl_done = nullptr;
-
-// True once the CHIP controller exists. It is created only when the Wi-Fi
-// interface has its IPv6 address (see matter_controller_start), so until then
-// there is no commissioner and no mDNS endpoint — a request would be accepted
-// and then silently dropped.
-static bool g_matter_controller_ready = false;
-
-// Why the controller is not up (or that it is). The boot log says it once and
-// then the line scrolls away, while the console stays open for hours — so the
-// reason is kept and shown with the next commissioning request.
-//
-// A pointer, not a copy: the strings are literals that are in flash anyway,
-// and this image has only a few hundred bytes of room in its app partition.
-static const char* g_matter_status = "not started";
-
-static void matter_set_status(const char* what) { g_matter_status = what; }
-#endif
 
 // The IPv6 link-local address of the Wi-Fi interface.
 //
@@ -298,25 +259,6 @@ static void wifi_ipv6_linklocal() {
 // has finished (about a second), and esp_netif_get_ip6_linklocal() only hands
 // out a "preferred" one. CHIP's mDNS skips a tentative address, so the
 // controller must not be created before this returns true.
-static bool wait_wifi_ipv6_linklocal(std::uint32_t timeout_ms) {
-    esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-    if (netif == nullptr) {
-        ESP_LOGW(kTag, "no Wi-Fi netif; no IPv6 link-local address");
-        return false;
-    }
-    for (std::uint32_t waited = 0; waited <= timeout_ms; waited += 100) {
-        wifi_ipv6_linklocal();
-        esp_ip6_addr_t ll{};
-        if (esp_netif_get_ip6_linklocal(netif, &ll) == ESP_OK) {
-            ESP_LOGI(kTag, "Wi-Fi IPv6 link-local: " IPV6STR, IPV62STR(ll));
-            return true;
-        }
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    ESP_LOGW(kTag, "the Wi-Fi interface has no usable IPv6 link-local address after %u ms",
-             static_cast<unsigned>(timeout_ms));
-    return false;
-}
 
 // Обработчик событий WiFi
 static void event_handler(void* arg, esp_event_base_t event_base,
@@ -415,10 +357,8 @@ static void wifi_bootstrap(void) {
 // and only apply our own credentials + event handlers on top. On PlatformIO
 // (no Matter) this phase does the full init itself.
 static void wifi_start_driver(void) {
-#ifndef KEYSTONE_HAVE_MATTER
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-#endif
     // Our own NVS key is the single source of truth, not the driver's copy (a trial must not stick).
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
 
@@ -439,10 +379,8 @@ static void wifi_start_driver(void) {
         std::strncpy(creds.pass, KEYSTONE_WIFI_PASSWORD, sizeof(creds.pass) - 1);
         source = "built-in default";
     }
-#ifndef KEYSTONE_HAVE_MATTER
     // Matter sets STA mode itself when it starts the Wi-Fi stack.
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-#endif
     if (creds.ssid[0] != '\0') {
         wifi_config_t wc = {};
         std::strncpy(reinterpret_cast<char*>(wc.sta.ssid), creds.ssid, sizeof(wc.sta.ssid) - 1);
@@ -455,15 +393,7 @@ static void wifi_start_driver(void) {
     } else {
         ESP_LOGW(kTag, "Wi-Fi: no credentials yet; use `wifi_join <ssid> <password>`");
     }
-#ifdef KEYSTONE_HAVE_MATTER
-    // Matter already called esp_wifi_start() during esp_matter::start(); calling
-    // it again returns ESP_ERR_WIFI_NOT_INIT or similar. Just connect with our creds.
-    if (creds.ssid[0] != '\0') {
-      (void)esp_wifi_connect();  // first attempt; event handler will retry on failure
-    }
-#else
     ESP_ERROR_CHECK(esp_wifi_start());
-#endif
 }
 
 // UART1 = Zigbee coordinator (chip 0x01).
@@ -494,35 +424,6 @@ using Reconciler = core::Reconciler<Dispatcher>;
 // transport out to all subscribers. Kept private to this app for now; if a
 // second app ever needs it we'll move it into core with host tests.
 
-#ifdef KEYSTONE_HAVE_MATTER
-// The Matter pseudo-chip (0x03) has no UART: its messages come from matter_bridge, and the
-// router injects them straight into the fan-out. This bus exists only so that the core can
-// publish to 0x03 like it publishes to any other chip: a COMMAND becomes a CHIP invoke/write,
-// and the core's QUERY (it does this for a chip it has just (re)discovered) becomes a
-// re-declaration of every Matter entity.
-class MatterLink final : public core::Bus {
- public:
-  bool subscribe(MessageFn fn, void* ctx) noexcept override {
-    (void)fn;
-    (void)ctx;
-    return true;
-  }
-
-  bool publish(const hubproto::Header& h, const std::uint8_t* payload,
-               std::size_t len) noexcept override {
-    if (h.chip_id != matter_bridge::kChipId) return false;
-    if (h.type == hubproto::MsgType::Query) {
-      matter_bridge::republish();
-      return true;
-    }
-    if (h.type != hubproto::MsgType::Command) return false;
-    // The COMMAND body is entity_id(u16), attr_id(u8), value; the bridge answers with a
-    // CMD_ACK for `seq` once CHIP accepted the invoke/write, so the dispatcher's bookkeeping
-    // stays the same as for a real co-processor.
-    return matter_bridge::command(h.seq, payload, len);
-  }
-};
-#endif
 class ChipRouter final : public core::Bus {
  public:
   // Bind an underlying bus to a chip_id. Subscribes internally so its inbound
@@ -861,101 +762,31 @@ void on_reconcile(void* /*ctx*/, Reconciler::Kind kind, std::uint16_t entity,
 }
 
 // ---- Matter commissioning ---------------------------------------------------------------------
-// The phone reads a Matter device over Bluetooth and hands the hub the bytes it read; the brain's
-// own commissioner (matter_bridge) does the work and says how far it got. Its progress reports
-// arrive on the bridge's worker task, so here they are only queued — the main loop owns the cache
-// and the clients.
-struct MatterUpdate {
+// How the last attempt to add a Matter device stands. The commissioner lives on the Matter
+// co-processor (chip 0x03); its progress reports arrive over the UART as hubproto MatterResult
+// frames, and the app asks for the state (`matter.status`) or hears about it (the `matter` push).
+struct MatterStatus {
   hubproto::MatterState state = hubproto::MatterState::Idle;
   hubproto::MatterCode code = hubproto::MatterCode::Ok;
   std::uint16_t entity = 0;
+  std::uint32_t deadline_ms = 0;  // when a silent attempt is given up on (0: nothing running)
 };
-QueueHandle_t g_matter_q = nullptr;
+MatterStatus g_matter;
 
-#ifdef KEYSTONE_HAVE_MATTER
-// The Thread operational dataset the commissioner hands to the device over BLE.
-// The brain has no 802.15.4 radio, so the dataset comes from the co-processor
-// that has one (hubproto ThreadDatasetReq/ThreadDataset). It lives in a
-// static, not on a stack: CHIP keeps a pointer to the bytes for the whole
-// commissioning, and that takes minutes.
-static core::ThreadDataset g_thread_dataset;
-static SemaphoreHandle_t g_thread_dataset_sem = nullptr;
+// How long the hub waits for the co-processor to say anything before it gives up. This is an
+// inactivity limit, not the length of the attempt: every progress report (scanning, PASE,
+// adding, the Thread attach) pushes the deadline, and the BLE scan alone may run for a minute.
+constexpr std::uint32_t kMatterTimeoutMs = 180000;
 
-// matter_bridge's three hooks into the hub. They are called on the bridge's worker task,
-// which is why the sink goes through ChipRouter's fan-out (thread-safe by construction:
-// every subscriber is) and the progress only queues.
-//
-// The sink uses g_bus rather than a captured router pointer because the bridge is started
-// before app_main builds the router (the CHIP controller must be created while the internal
-// heap is still one block); anything published before then is dropped by the check.
-static void bridge_sink(void* ctx, const hubproto::Header& h, const std::uint8_t* p,
-                        std::size_t len) {
-  (void)ctx;
-  if (g_bus == nullptr) {
-    // The bridge's worker starts before the bus exists (the CHIP controller
-    // wants the heap in one piece). A frame published in that window is lost —
-    // say so once, or nobody will know why a device never showed up.
-    static bool warned = false;
-    if (!warned) {
-      warned = true;
-      ESP_LOGW(kTag, "matter: a frame was published before the bus existed and is lost");
-    }
-    return;
-  }
-  static_cast<ChipRouter*>(g_bus)->inject_inbound(h, p, len);
-}
+// Set when the co-processor reported a new state; the main loop turns it into
+// the `matter` push for the app.
+volatile bool g_matter_dirty = false;
 
-// The same frames on their way to the co-processor that carries the hub's
-// Matter bridge: the Matter devices the hub controls have to show up inside
-// the hub, next to the Zigbee ones, so a controller sees one device with
-// everything in it.
-//
-// ChipRouter::publish() goes straight into the co-processor's UART — the
-// core must not see these frames: the registry overwrites the owner of an
-// entity on every DECLARE, so a mirrored DECLARE would take the entity away
-// from the Matter pseudo-chip (and with it the routing of its commands).
-static void bridge_mirror(void* ctx, const hubproto::Header& h, const std::uint8_t* p,
-                          std::size_t len) {
-  (void)ctx;
-  if (g_bus == nullptr) return;
-  if (!static_cast<ChipRouter*>(g_bus)->publish(h, p, len)) {
-    ESP_LOGW(kTag, "matter: the mirror of a frame (type 0x%02x) did not reach the co-processor",
-             static_cast<unsigned>(static_cast<std::uint8_t>(h.type)));
-  }
-}
+// The phone reads a Matter device over Bluetooth and hands the hub the bytes it read; the
+// commissioner on the Matter co-processor (chip 0x03) does the work and says how far it got.
+// Its progress reports come back over the UART as hubproto MatterResult frames, so the brain
+// only keeps the last state — the main loop owns the cache and the clients.
 
-// Ask the co-processor that owns the 802.15.4 radio for its Thread network. Called on the
-// bridge's worker task, so it may block; the answer comes back through on_bus_forward below.
-static bool bridge_dataset(void* ctx, std::uint8_t* out, std::size_t cap, std::size_t& len,
-                           std::uint32_t timeout_ms) {
-  (void)ctx;
-  if (g_bus == nullptr || g_thread_dataset_sem == nullptr) return false;
-  // Forget an answer from an earlier attempt, so we never start with a stale dataset.
-  g_thread_dataset.clear();
-  while (xSemaphoreTake(g_thread_dataset_sem, 0) == pdTRUE) {
-  }
-  hubproto::Header q{};
-  q.version = hubproto::kProtocolVersion;
-  q.type = hubproto::MsgType::ThreadDatasetReq;
-  q.chip_id = kThreadChipId;
-  if (!g_bus->publish(q, nullptr, 0)) return false;
-  if (xSemaphoreTake(g_thread_dataset_sem, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) return false;
-  len = g_thread_dataset.size();
-  if (len == 0 || len > cap) return false;
-  std::memcpy(out, g_thread_dataset.data(), len);
-  return true;
-}
-
-static void bridge_progress(void* ctx, hubproto::MatterState state, hubproto::MatterCode code,
-                            std::uint16_t entity) {
-  (void)ctx;
-  if (g_matter_q == nullptr) return;  // before app_main creates the queue: nothing to tell yet
-  const MatterUpdate u{state, code, entity};
-  if (xQueueSend(g_matter_q, &u, 0) != pdTRUE) {
-    ESP_LOGW(kTag, "matter: the result queue is full, dropping a result");
-  }
-}
-#endif
 
 // Cross-chip forwarding (Phase 8 / matter-backlog step 1): the Matter
 // co-processor (chip 0x02) exposes endpoints that mirror registry entities
@@ -1025,13 +856,34 @@ void on_bus_forward(void* ctx, const hubproto::Header& h,
       // The Matter devices are wrapped by the co-processor's bridge too, and
       // the co-processor may have come up after we declared them: re-send
       // their declarations so it can build the endpoints.
-#ifdef KEYSTONE_HAVE_MATTER
-      matter_bridge::republish();
-#endif
       ESP_LOGI(kTag, "kick Zigbee QUERY because Matter came up");
     } else {
       ESP_LOGD(kTag, "skip Zigbee QUERY (debounce, last kick %u ms ago)",
                static_cast<unsigned>(now_ms - s_last_kick_ms));
+    }
+  } else if (h.type == hubproto::MsgType::MatterResult && h.chip_id == kMatterChipId) {
+    // How far the commissioning on the Matter co-processor got. The brain only
+    // keeps the last state — the app asks for it (`matter.status`) or hears
+    // about it (the `matter` push).
+    hubproto::MatterResult res{};
+    if (!hubproto::decode_matter_result(p, len, res)) {
+      ESP_LOGW(kTag, "matter: the co-processor sent a %u-byte result that does not parse",
+               static_cast<unsigned>(len));
+    } else {
+      g_matter.state = res.state;
+      g_matter.code = res.code;
+      g_matter.entity = res.entity_id;
+      if (res.state == hubproto::MatterState::Done || res.state == hubproto::MatterState::Failed) {
+        g_matter.deadline_ms = 0;  // it is over, one way or another
+      } else {
+        // Progress, not the end: the deadline is an inactivity limit, and a long
+        // commissioning (scan, PASE, Thread attach, CASE) keeps moving.
+        g_matter.deadline_ms = now_ms(nullptr) + kMatterTimeoutMs;
+      }
+      g_matter_dirty = true;
+      ESP_LOGI(kTag, "matter: the co-processor reports state=%u code=%u entity=0x%04x",
+               static_cast<unsigned>(res.state), static_cast<unsigned>(res.code),
+               static_cast<unsigned>(res.entity_id));
     }
   } else if (h.type == hubproto::MsgType::Command && h.chip_id == kThreadChipId) {
     // A Matter controller (Apple Home...) asked for this: the hub's intent.
@@ -1067,21 +919,11 @@ void on_bus_forward(void* ctx, const hubproto::Header& h,
       ESP_LOGW(kTag, "identify from Matter: entity 0x%04x is not in the registry",
                static_cast<unsigned>(h.entity_id));
     } else if ((h.entity_id >> 8) == kMatterChipId) {
-#ifdef KEYSTONE_HAVE_MATTER
-      if (!matter_bridge::can_identify(h.entity_id)) {
-        ESP_LOGW(kTag, "identify from Matter: entity 0x%04x has no Identify cluster",
-                 static_cast<unsigned>(h.entity_id));
-      } else if (!matter_bridge::identify(h.entity_id, seconds)) {
-        ESP_LOGW(kTag, "identify from Matter: the commissioner is busy");
-      } else {
-        ev_plain(core::EventKind::Pairing, static_cast<std::uint8_t>(core::PairingEv::Identify), 0,
-                 h.entity_id);
-        ESP_LOGI(kTag, "identify from Matter: entity 0x%04x (Matter), %u s",
-                 static_cast<unsigned>(h.entity_id), static_cast<unsigned>(seconds));
-      }
-#else
-      ESP_LOGW(kTag, "identify from Matter: this hub has no Matter commissioner");
-#endif
+      // A Matter device the hub itself commissioned: the commissioner on the
+      // Matter co-processor blinks it (it holds the node in its fabric).
+      send_chip_meta(*bus, kMatterChipId, core::app::kMetaIdentify, h.entity_id);
+      ESP_LOGI(kTag, "identify from Matter: entity 0x%04x -> the Matter co-processor",
+               static_cast<unsigned>(h.entity_id));
     } else {
       // A Zigbee device: the coordinator sends the ZCL Identify command and the
       // device blinks for its own 10 s (the requested time is a Matter notion).
@@ -1090,27 +932,6 @@ void on_bus_forward(void* ctx, const hubproto::Header& h,
                static_cast<unsigned>(h.entity_id));
     }
   }
-#ifdef KEYSTONE_HAVE_MATTER
-  else if (h.type == hubproto::MsgType::ThreadDataset && h.chip_id == kThreadChipId) {
-    // The co-processor's Thread network, for the Matter commissioner: the brain has no
-    // 802.15.4 radio, so this is where the dataset the device needs comes from.
-    hubproto::ThreadDatasetView view{};
-    if (!hubproto::decode_thread_dataset(p, len, view)) {
-      ESP_LOGW(kTag, "matter: the chip sent a Thread dataset of %u bytes that makes no sense",
-               static_cast<unsigned>(len));
-    } else if (!g_thread_dataset.set(view.bytes, view.len)) {
-      ESP_LOGW(kTag, "matter: the Thread dataset of the chip is not one we can use (%u bytes)",
-               static_cast<unsigned>(view.len));
-    } else {
-      ESP_LOGI(kTag, "matter: got the Thread dataset (%u bytes, channel %u, name '%s', ext pan id %s)",
-               static_cast<unsigned>(g_thread_dataset.size()),
-               static_cast<unsigned>(g_thread_dataset.channel()),
-               g_thread_dataset.network_name(),
-               g_thread_dataset.ext_pan_id());
-      if (g_thread_dataset_sem != nullptr) xSemaphoreGive(g_thread_dataset_sem);
-    }
-  }
-#endif
 }
 
 // ---- Console <-> main-loop request channel --------------------------------
@@ -2345,6 +2166,7 @@ int cmd_heap(int /*argc*/, char** /*argv*/) {
   return 0;
 }
 
+#ifndef KEYSTONE_NO_PLUGINS
 // The plugin runtime's state: the plugin's lifecycle state and the engine's
 // counters. Reads only the engine's own counters (never the registry), so it
 // does not need the main loop's request queue.
@@ -2392,6 +2214,7 @@ int cmd_plugin(int argc, char** argv) {
   printf("%s", out);
   return 0;
 }
+#endif  // KEYSTONE_NO_PLUGINS
 
 int cmd_schedules(int /*argc*/, char** /*argv*/) {
   char buf[640];
@@ -2826,143 +2649,6 @@ int cmd_wifi_scan(int /*argc*/, char** /*argv*/) {
   return 0;
 }
 
-#ifdef KEYSTONE_HAVE_MATTER
-// IPv6 diagnostics for the Matter path.
-//
-// The commissioner lives on the brain, but the Thread network lives on the C6
-// co-processor, which is a border router. A packet to a Matter device goes:
-// brain -> Wi-Fi -> C6 -> 802.15.4. The brain learns the route to the mesh
-// from the C6's router advertisement (a RIO), which the Matter stack's route
-// hook keeps. Three things decide whether the operational session (CASE) can
-// reach a device, and this command shows all of them: the addresses the hub
-// owns (the source address of that traffic), the route lwIP would take, and
-// whether a datagram actually leaves.
-//
-// From the Matter stack's route hook (platform/ESP32/route_hook/ESP32RouteTable.h):
-// the RIOs from the Thread border router, and how lwIP asks it for the route
-// and the next hop.
-extern "C" struct netif* lwip_hook_ip6_route(const ip6_addr_t* src, const ip6_addr_t* dest);
-extern "C" const ip6_addr_t* lwip_hook_nd6_get_gw(struct netif* netif, const ip6_addr_t* dest);
-
-static void ip6_print_addrs() {
-  esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-  if (netif == nullptr) {
-    printf("no Wi-Fi netif\n");
-    return;
-  }
-  esp_ip6_addr_t addrs[6]{};
-  const int n = esp_netif_get_all_ip6(netif, addrs);
-  printf("Wi-Fi IPv6: %d address(es)\n", n);
-  for (int i = 0; i < n && i < 6; i++) {
-    ip6_addr_t a{};
-    memcpy(a.addr, addrs[i].addr, 16);
-    printf("  %s%s\n", ip6addr_ntoa(&a), ip6_addr_islinklocal(&a) ? " (link-local)" : "");
-  }
-  esp_ip6_addr_t global{};
-  if (esp_netif_get_ip6_global(netif, &global) == ESP_OK) {
-    ip6_addr_t a{};
-    memcpy(a.addr, global.addr, 16);
-    printf("  global: %s\n", ip6addr_ntoa(&a));
-  }
-}
-
-static void ip6_print_route(const char* text) {
-  ip6_addr_t dest{};
-  if (!ip6addr_aton(text, &dest)) {
-    printf("not an IPv6 address: %s\n", text);
-    return;
-  }
-  struct netif* nif = nullptr;
-  ip6_addr_t gw{};
-  bool have_gw = false;
-  // The route table is touched by the router-advertisement callback, which runs
-  // in the TCP/IP thread; the core lock keeps the two apart.
-  LOCK_TCPIP_CORE();
-  nif = lwip_hook_ip6_route(nullptr, &dest);
-  if (nif != nullptr) {
-    const ip6_addr_t* g = lwip_hook_nd6_get_gw(nif, &dest);
-    if (g != nullptr) {
-      gw = *g;
-      have_gw = true;
-    }
-  }
-  UNLOCK_TCPIP_CORE();
-  // ip6addr_ntoa() hands out one static buffer, so each address needs its own copy.
-  char dest_text[INET6_ADDRSTRLEN], gw_text[INET6_ADDRSTRLEN];
-  strncpy(dest_text, ip6addr_ntoa(&dest), sizeof(dest_text) - 1);
-  dest_text[sizeof(dest_text) - 1] = '\0';
-  if (nif == nullptr) {
-    printf("route to %s: none\n", dest_text);
-    return;
-  }
-  printf("route to %s: netif %c%c", dest_text, nif->name[0], nif->name[1]);
-  if (have_gw) {
-    strncpy(gw_text, ip6addr_ntoa(&gw), sizeof(gw_text) - 1);
-    gw_text[sizeof(gw_text) - 1] = '\0';
-    printf(" via %s", gw_text);
-  }
-  printf("\n");
-}
-
-// Send one datagram at the address and report what lwIP made of it. The reply
-// is not expected (nothing answers there): what matters is whether the packet
-// leaves the hub at all — the C6 counts what enters the mesh.
-static int ip6_probe(const char* text, int port) {
-  ip6_addr_t dest{};
-  if (!ip6addr_aton(text, &dest)) {
-    printf("not an IPv6 address: %s\n", text);
-    return 1;
-  }
-  const int fd = lwip_socket(AF_INET6, SOCK_DGRAM, 0);
-  if (fd < 0) {
-    printf("socket failed: errno=%d\n", errno);
-    return 1;
-  }
-  struct sockaddr_in6 sa{};
-  sa.sin6_family = AF_INET6;
-  sa.sin6_port = htons(static_cast<std::uint16_t>(port));
-  // The raw bytes of an IPv6 address are the same in lwIP and in the socket API.
-  memcpy(&sa.sin6_addr, dest.addr, 16);
-  const char payload[] = "keystone";
-  const int sent = lwip_sendto(fd, payload, sizeof(payload) - 1, 0,
-                               reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa));
-  if (sent < 0) {
-    printf("sendto %s failed: errno=%d (-4 no route, -6 no source address)\n", text, errno);
-  } else {
-    // lwIP binds the socket on the first send, so this is the source address
-    // it chose for the traffic — the one the device would have to answer.
-    struct sockaddr_in6 local{};
-    socklen_t local_len = sizeof(local);
-    if (lwip_getsockname(fd, reinterpret_cast<struct sockaddr*>(&local), &local_len) == 0) {
-      ip6_addr_t from{};
-      memcpy(from.addr, &local.sin6_addr, 16);
-      printf("sent %d bytes to [%s]:%d from %s\n", sent, text, port, ip6addr_ntoa(&from));
-    } else {
-      printf("sent %d bytes to [%s]:%d\n", sent, text, port);
-    }
-  }
-  lwip_close(fd);
-  return sent < 0 ? 1 : 0;
-}
-
-int cmd_ip6(int argc, char** argv) {
-  if (argc >= 2 && strcmp(argv[1], "probe") == 0) {
-    if (argc < 3) {
-      printf("usage: ip6 probe <address> [port]\n");
-      return 1;
-    }
-    const int port = argc >= 4 ? atoi(argv[3]) : 5540;
-    return ip6_probe(argv[2], port);
-  }
-  ip6_print_addrs();
-  if (argc >= 2) {
-    ip6_print_route(argv[1]);
-  } else {
-    printf("usage: ip6 [<address> | probe <address> [port]]\n");
-  }
-  return 0;
-}
-#endif  // KEYSTONE_HAVE_MATTER
 
 int cmd_time(int /*argc*/, char** /*argv*/) {
   char buf[160];
@@ -3330,183 +3016,6 @@ int cmd_led(int argc, char** argv) {
   return 1;
 }
 
-#ifdef KEYSTONE_HAVE_MATTER
-// The stack of the task that creates the CHIP controller. The controller's own
-// init (client.init + setup_commissioner) runs the CHIP stack's bring-up,
-// which is a deep call chain — the same reason the commissioning has a task
-// of its own (matter_bridge's worker).
-static constexpr std::uint32_t kMatterCtrlTaskStackBytes = 8192;
-
-// How long the controller task waits for the Wi-Fi interface to have a usable
-// IPv6 link-local address. The interface comes up with the Wi-Fi driver (the
-// Matter stack starts it on its own event loop), and the address needs the
-// duplicate address detection to finish — about a second in total.
-static constexpr std::uint32_t kMatterIpv6WaitMs = 10000;
-
-// The commissioning itself runs on matter_bridge's worker task: the CHIP call chain is deep
-// and used to overflow the console task's 8 KB and panic the brain. These commands only check
-// their arguments and hand the request over; the bridge logs the progress and pushes it to the
-// app.
-static bool matter_commissioner_up() {
-  if (matter_bridge::ready()) return true;
-  printf("matter: the commissioner is not up yet: %s\n", g_matter_status);
-  return false;
-}
-
-static void matter_attempt_busy() {
-  printf("matter: another attempt is already running (matter_pair_cancel stops it)\n");
-}
-
-// `matter_pair <node_id> <setup-code>`: a manual pairing code or the MT: QR text. It carries no
-// Thread network, so it can only bring up a device that is already on a network (a Wi-Fi Matter
-// device); a Thread device needs matter_pair_thread.
-int cmd_matter_pair(int argc, char** argv) {
-  if (argc != 3) {
-    printf("usage: matter_pair <node_id> <setup-code>\n"
-           "  node_id:    decimal, the id you assign in our fabric (any >1)\n"
-           "  setup-code: 11-digit manual code (\"12345678901\") or QR payload (\"MT:...\")\n"
-           "  no Thread network is handed over: use matter_pair_thread for a Thread device\n");
-    return 1;
-  }
-  const std::uint64_t node_id = std::strtoull(argv[1], nullptr, 10);
-  if (node_id < 2) {
-    printf("node_id must be >= 2 (1 is reserved for the commissioner itself)\n");
-    return 1;
-  }
-  if (!matter_commissioner_up()) return 1;
-  if (!matter_bridge::commission_code(argv[2], /*with_dataset=*/false, node_id)) {
-    matter_attempt_busy();
-    return 1;
-  }
-  printf("matter: pairing node 0x%016llx with code '%s' queued\n",
-         static_cast<unsigned long long>(node_id), argv[2]);
-  printf("matter: watch the log for PASE/CASE progress\n");
-  return 0;
-}
-
-// The pure BLE path: scan for a device that advertises `discriminator`, connect and run PASE
-// (SPAKE2+) with `pincode`. Without a Thread dataset a Thread device stops after PASE; this form
-// is for a device that needs no network hand-over.
-int cmd_matter_pair_ble(int argc, char** argv) {
-  if (argc != 4) {
-    printf("usage: matter_pair_ble <node_id> <pincode> <discriminator>\n"
-           "  node_id:      decimal, the id you assign in our fabric (any >1)\n"
-           "  pincode:      the setup PIN of the device, decimal (1..99999998,\n"
-           "                chip::kSetupPINCodeMaximumValue — a Matter manual code\n"
-           "                packs it in bits, so it is not the digits you read)\n"
-           "  discriminator: the 12-bit setup discriminator (0..4095)\n");
-    return 1;
-  }
-  const std::uint64_t node_id = std::strtoull(argv[1], nullptr, 10);
-  const std::uint32_t pincode = static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10));
-  const std::uint16_t disc = static_cast<std::uint16_t>(std::strtoul(argv[3], nullptr, 10));
-  if (node_id < 2 || pincode == 0 || pincode > 99999998 || disc > 0xFFF) {
-    printf("bad arguments: node_id >= 2, pincode 1..99999998, discriminator 0..4095\n");
-    return 1;
-  }
-  if (!matter_commissioner_up()) return 1;
-  if (!matter_bridge::commission_pin(node_id, pincode, disc, /*with_dataset=*/false)) {
-    matter_attempt_busy();
-    return 1;
-  }
-  printf("matter: BLE commissioning node 0x%016llx, pin %u, discriminator %u queued\n",
-         static_cast<unsigned long long>(node_id), pincode, disc);
-  printf("matter: watch the log for PASE/CASE progress\n");
-  return 0;
-}
-
-// Abort an attempt that is still running (the BLE scan waits ~60 s for the device).
-int cmd_matter_pair_cancel(int argc, char** argv) {
-  (void)argc;
-  (void)argv;
-  matter_bridge::cancel();
-  printf("matter: cancelling the commissioning attempt\n");
-  return 0;
-}
-
-// Multi-admin: open a fresh commissioning window on a device the hub owns so a second
-// admin (Apple Home, Google Home) can add the same device. The SDK generates a fresh
-// setup passcode and the bridge hands it back here; type it into the other admin.
-void on_console_share_result(void* /*ctx*/, std::uint16_t entity_id,
-                             const char* manual_code, const char* error) {
-  if (error != nullptr) {
-    printf("matter: sharing entity 0x%04x failed: %s\n",
-           static_cast<unsigned>(entity_id), error);
-    return;
-  }
-  printf("\nmatter: entity 0x%04x is open for commissioning\n",
-         static_cast<unsigned>(entity_id));
-  printf("matter: enter this setup code in Apple Home / Google Home:\n\n    %s\n\n",
-         manual_code);
-}
-
-int cmd_matter_share(int argc, char** argv) {
-  if (argc < 2 || argc > 3) {
-    printf("usage: matter_share <entity_id> [timeout_s]\n"
-           "  entity_id:  a Matter entity on this hub (0x0300..; see `home`)\n"
-           "  timeout_s:  how long the window stays open (60..900, default 180)\n");
-    return 1;
-  }
-  const std::uint16_t entity_id = static_cast<std::uint16_t>(std::strtoul(argv[1], nullptr, 0));
-  std::uint16_t timeout_s = (argc == 3)
-                                ? static_cast<std::uint16_t>(std::strtoul(argv[2], nullptr, 10))
-                                : 180;
-  if (timeout_s < 60 || timeout_s > 900) {
-    printf("timeout must be 60..900 seconds\n");
-    return 1;
-  }
-  if (!matter_commissioner_up()) return 1;
-  matter_bridge::set_share_handler(nullptr, &on_console_share_result);
-  switch (matter_bridge::share(entity_id, timeout_s)) {
-    case matter_bridge::ShareResult::kStarted:
-      printf("matter: opening a commissioning window on 0x%04x for %u s; the code will print\n",
-             static_cast<unsigned>(entity_id), static_cast<unsigned>(timeout_s));
-      return 0;
-    case matter_bridge::ShareResult::kNotReady:
-      printf("matter: the commissioner is not up yet\n");
-      return 1;
-    case matter_bridge::ShareResult::kBusy:
-      printf("matter: another Matter operation is in progress\n");
-      return 1;
-    case matter_bridge::ShareResult::kUnknownEntity:
-      printf("matter: no Matter entity 0x%04x (expect 0x0300..)\n",
-             static_cast<unsigned>(entity_id));
-      return 1;
-  }
-  return 1;
-}
-
-// The same as matter_pair_ble, but with the co-processor's Thread network: the bridge borrows the
-// dataset (hubproto ThreadDatasetReq) and hands it to the device over BLE. Without it the device
-// refuses the network (networkingStatus=1) and the commissioning dies at the Thread step.
-int cmd_matter_pair_thread(int argc, char** argv) {
-  if (argc != 4) {
-    printf("usage: matter_pair_thread <node_id> <pincode> <discriminator>\n"
-           "  node_id:      decimal, the id you assign in our fabric (any >1)\n"
-           "  pincode:      the setup PIN of the device, decimal (1..99999998)\n"
-           "  discriminator: the 12-bit setup discriminator (0..4095)\n"
-           "  the Thread dataset is borrowed from the co-processor (chip 0x02)\n");
-    return 1;
-  }
-  const std::uint64_t node_id = std::strtoull(argv[1], nullptr, 10);
-  const std::uint32_t pincode = static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10));
-  const std::uint16_t disc = static_cast<std::uint16_t>(std::strtoul(argv[3], nullptr, 10));
-  if (node_id < 2 || pincode == 0 || pincode > 99999998 || disc > 0xFFF) {
-    printf("bad arguments: node_id >= 2, pincode 1..99999998, discriminator 0..4095\n");
-    return 1;
-  }
-  if (!matter_commissioner_up()) return 1;
-  if (!matter_bridge::commission_pin(node_id, pincode, disc, /*with_dataset=*/true)) {
-    matter_attempt_busy();
-    return 1;
-  }
-  printf("matter: BLE commissioning node 0x%016llx, pin %u, discriminator %u queued\n",
-         static_cast<unsigned long long>(node_id), pincode, disc);
-  printf("matter: the bridge asks chip 0x%02x for the Thread dataset; watch the log for PASE/CASE\n",
-         kThreadChipId);
-  return 0;
-}
-#endif  // KEYSTONE_HAVE_MATTER
 
 void reg_cmd(const char* name, const char* help, esp_console_cmd_func_t fn) {
   esp_console_cmd_t c{};
@@ -3542,8 +3051,10 @@ void start_console() {
   reg_cmd("inject", "dev: pretend a device of a type exists (Matter chip only); inject <kind>|set|clear", &cmd_inject);
   reg_cmd("events", "events [<n>] - the newest hub events (what the app's history shows), newest first", &cmd_events);
   reg_cmd("heap", "show free heap (now / lowest since boot / largest block)", &cmd_heap);
+#ifndef KEYSTONE_NO_PLUGINS
   reg_cmd("plugins", "show the plugin runtime's state and the engine's counters", &cmd_plugins);
   reg_cmd("plugin", "plugin [<name>] - list the bundled plugins, or install and start one", &cmd_plugin);
+#endif
   reg_cmd("webtoken", "webtoken [<token>|clear] - app protocol secret (shows status without args)", &cmd_webtoken);
   reg_cmd("webplain", "webplain [on|off] - allow plain ws:// next to TLS (development only)", &cmd_webplain);
   reg_cmd("unschedule", "unschedule <n> - delete a schedule", &cmd_unschedule);
@@ -3566,23 +3077,6 @@ void start_console() {
   reg_cmd("room", "room [<id> <room> | clear <id_or_name>] - where a device lives", &cmd_room);
   reg_cmd("relay", "relay [<secret> | <host> <secret> | clear] - remote access tunnel", &cmd_relay);
   reg_cmd("led", "led [on|off] - status LED (green=healthy, amber=degraded, red=offline)", &cmd_led);
-#ifdef KEYSTONE_HAVE_MATTER
-  reg_cmd("matter_pair",
-          "matter_pair <node_id> <setup-code> - try to commission a Matter device from the hub",
-          &cmd_matter_pair);
-  reg_cmd("matter_pair_ble",
-          "matter_pair_ble <node_id> <pincode> <discriminator> - commission a Matter device over BLE",
-          &cmd_matter_pair_ble);
-  reg_cmd("matter_pair_cancel", "matter_pair_cancel - abort a running Matter commissioning attempt", &cmd_matter_pair_cancel);
-  reg_cmd("matter_pair_thread",
-          "matter_pair_thread <node_id> <pincode> <discriminator> - commission a Matter device with the Thread dataset of the co-processor",
-          &cmd_matter_pair_thread);
-  reg_cmd("matter_share",
-          "matter_share <entity_id> [timeout_s] - open a commissioning window on a Matter device so Apple Home / Google Home can add it (multi-admin)",
-          &cmd_matter_share);
-  reg_cmd("ip6", "ip6 [<address> | probe <address> [port]] - the hub's IPv6 addresses, the route to the Thread mesh, a probe datagram",
-          &cmd_ip6);
-#endif
 
   ESP_ERROR_CHECK(esp_console_start_repl(repl));
 }
@@ -3647,21 +3141,6 @@ void app_on_entity_gone(void* /*ctx*/, std::uint16_t entity) noexcept {
   }
 }
 
-// How the last attempt to add a Matter device stands. The main loop owns it: matter_bridge's
-// progress reports arrive on the bridge's worker task (queued) and the app asks for it
-// (`matter.status`) or hears about it (the `matter` push).
-struct MatterStatus {
-  hubproto::MatterState state = hubproto::MatterState::Idle;
-  hubproto::MatterCode code = hubproto::MatterCode::Ok;
-  std::uint16_t entity = 0;
-  std::uint32_t deadline_ms = 0;  // when a silent attempt is given up on (0: nothing running)
-};
-MatterStatus g_matter;
-
-// How long the hub waits for the commissioner to say anything before it gives up. This is an
-// inactivity limit, not the length of the attempt: every progress report (scanning, PASE,
-// adding, the Thread attach) pushes the deadline, and the BLE scan alone may run for a minute.
-constexpr std::uint32_t kMatterTimeoutMs = 180000;
 
 // Commands in flight on behalf of a client: CMD_ACK (any task) -> `ack` frame.
 struct AppPending {
@@ -4017,31 +3496,6 @@ void forget_matter_entities(const std::uint16_t* ids, std::size_t n) {
   if (rooms_changed) persist_rooms(g_reg->rooms());
 }
 
-#ifdef KEYSTONE_HAVE_MATTER
-// The app's and the console's `unpair` for a Matter device: the bridge takes the node out
-// of the fabric and undeclares its entities; the hub's own memory of them is cleaned here,
-// synchronously — the app's next snapshot must not show a device that is already gone.
-core::app::Outcome matter_unpair(std::uint16_t entity) {
-  std::uint16_t ids[8] = {};
-  std::size_t count = 0;
-  switch (matter_bridge::unpair(entity, ids, sizeof(ids) / sizeof(ids[0]), count)) {
-    case matter_bridge::RemoveResult::kQueued:
-      break;
-    case matter_bridge::RemoveResult::kNotReady:
-      return core::app::Outcome::fail(core::app::Err::Unsupported, "no Matter commissioner");
-    case matter_bridge::RemoveResult::kBusy:
-      return core::app::Outcome::fail(core::app::Err::Busy, "the Matter commissioner is busy");
-    case matter_bridge::RemoveResult::kUnknownEntity:
-      return core::app::Outcome::fail(core::app::Err::NotFound, "no such entity");
-  }
-  forget_matter_entities(ids, count);
-  // The Zigbee path writes this event from send_chip_meta; the Matter one would otherwise
-  // be invisible in the History tab.
-  ev_plain(core::EventKind::Pairing, static_cast<std::uint8_t>(core::PairingEv::Unpair), 0,
-           entity);
-  return core::app::Outcome::done();
-}
-#endif  // KEYSTONE_HAVE_MATTER
 
 // A chip-meta COMMAND: entity = the chip's self entity, attr = the op (core::app::kMeta*), the
 // u16 value its argument. Mirrored in zigbee-c6 handle_meta.
@@ -4461,80 +3915,53 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
                                      identify ? core::app::kMetaIdentify : core::app::kMetaUnpair,
                                      kZigbeeChipId, kMatterChipId);
     o = cm.out;
-    if (o.ok && identify && cm.chip == kMatterChipId) {
-#ifdef KEYSTONE_HAVE_MATTER
-      if (!matter_bridge::can_identify(cm.arg)) {
-        o = Outcome::fail(Err::Unsupported, "this device has no Identify cluster");
-      } else if (!matter_bridge::identify(cm.arg, 10)) {
-        o = Outcome::fail(Err::Busy, "the Matter commissioner is busy");
-      } else {
-        // The Zigbee path writes this event from send_chip_meta; the Matter one
-        // would otherwise be invisible in the History tab.
-        ev_plain(core::EventKind::Pairing, static_cast<std::uint8_t>(core::PairingEv::Identify), 0,
-                 cm.arg);
-      }
-#else
-      o = Outcome::fail(Err::Unsupported, "this hub has no Matter commissioner");
-#endif
-    } else if (o.ok && !identify && cm.chip == kMatterChipId) {
-      // Remove a Matter device: the hub's own commissioner takes it out of the fabric and
-      // the bridge undeclares its entities, so Apple Home does not keep a ghost accessory.
-#ifdef KEYSTONE_HAVE_MATTER
-      o = matter_unpair(cm.arg);
-#else
-      o = Outcome::fail(Err::Unsupported, "this hub has no Matter commissioner");
-#endif
-    } else if (o.ok) {
+    if (o.ok) {
+      // A Matter device (chip 0x03) is handled by the commissioner on the
+      // Matter co-processor: it holds the node in its fabric, so it is the one
+      // that can blink it or take it out.
       send_chip_meta(bus, cm.chip, cm.attr, cm.arg);
     }
   } else if (!std::strcmp(op, "matter.commission")) {
     // The bytes the phone read from a Matter device over Bluetooth. Only the QR payload (kind 2)
     // carries the setup passcode PASE needs; the service data and the enhanced advertisement
     // identify the device but cannot start commissioning, so they are refused with a reason the
-    // app can show. Everything that talks to CHIP happens in matter_bridge.
+    // app can show. The commissioning itself happens on the Matter co-processor (chip 0x03) —
+    // the brain has no radio and no CHIP stack.
     const core::app::MatterRequest mreq = core::app::matter_commission_parse(reader, m.args);
     o = mreq.out;
     if (o.ok) {
-#ifdef KEYSTONE_HAVE_MATTER
-      switch (matter_bridge::commission_payload(mreq.kind, mreq.bytes, mreq.len)) {
-        case matter_bridge::Start::kStarted:
-          break;
-        case matter_bridge::Start::kNotReady:
-          o = Outcome::fail(Err::Unsupported, "the Matter commissioner is not up yet");
-          break;
-        case matter_bridge::Start::kBusy:
-          o = Outcome::fail(Err::Busy, "another Matter device is being added");
-          break;
-        case matter_bridge::Start::kNoSetupHash:
-          o = Outcome::fail(Err::Unsupported,
-                            "this payload carries no setup passcode: scan the QR code or type its code");
-          break;
-        case matter_bridge::Start::kBadPayload:
-          o = Outcome::fail(Err::BadArgs, "the payload is not a Matter setup payload");
-          break;
+      std::uint8_t frame[hubproto::kMatterPairHeader + hubproto::kMatterMaxPayload];
+      const hubproto::EncodeResult enc = hubproto::encode_matter_pair(
+          mreq.kind, mreq.bytes, mreq.len, frame, sizeof(frame));
+      if (!enc.ok) {
+        o = Outcome::fail(Err::BadArgs, "the Matter payload does not fit a frame");
+      } else {
+        hubproto::Header ph{};
+        ph.type = hubproto::MsgType::MatterPair;
+        ph.chip_id = kMatterChipId;
+        ph.seq = 0;
+        if (!bus.publish(ph, frame, enc.len)) {
+          o = Outcome::fail(Err::Internal, "the Matter co-processor is not reachable");
+        } else {
+          g_matter.state = hubproto::MatterState::Scanning;
+          g_matter.code = hubproto::MatterCode::Ok;
+          g_matter.entity = 0;
+          g_matter.deadline_ms = now + kMatterTimeoutMs;
+          ESP_LOGI(kTag, "app: matter.commission kind=%u %u byte(s) -> the Matter co-processor",
+                   static_cast<unsigned>(mreq.kind), static_cast<unsigned>(mreq.len));
+          // The answer says the attempt was accepted — how it goes is reported by the `matter`
+          // push, not here.
+          static char mb[64];
+          core::JsonWriter mw(mb, sizeof(mb));
+          mw.begin_object().kv("type", "res").kv("id", static_cast<std::int64_t>(in.id)).kv("ok", true)
+              .key("result").begin_object().kv("state", "started").end_object().end_object();
+          if (mw.ok()) {
+            hub_send(in.fd, mb, mw.size());
+            return;
+          }
+          o = Outcome::fail(Err::Internal, "matter reply too large");
+        }
       }
-#else
-      o = Outcome::fail(Err::Unsupported, "the hub has no Matter commissioner");
-#endif
-    }
-    if (o.ok) {
-      g_matter.state = hubproto::MatterState::Scanning;
-      g_matter.code = hubproto::MatterCode::Ok;
-      g_matter.entity = 0;
-      g_matter.deadline_ms = now + kMatterTimeoutMs;
-      ESP_LOGI(kTag, "app: matter.commission kind=%u %u byte(s) -> the brain's own commissioner",
-               static_cast<unsigned>(mreq.kind), static_cast<unsigned>(mreq.len));
-      // The answer says the attempt was accepted — how it goes is reported by the `matter`
-      // push, not here.
-      static char mb[64];
-      core::JsonWriter mw(mb, sizeof(mb));
-      mw.begin_object().kv("type", "res").kv("id", static_cast<std::int64_t>(in.id)).kv("ok", true)
-          .key("result").begin_object().kv("state", "started").end_object().end_object();
-      if (mw.ok()) {
-        hub_send(in.fd, mb, mw.size());
-        return;
-      }
-      o = Outcome::fail(Err::Internal, "matter reply too large");
     }
   } else if (!std::strcmp(op, "matter.status")) {
     // A result of its own shape: sent right away.
@@ -5101,223 +4528,19 @@ const char* reset_reason_text(esp_reset_reason_t r) {
   }
 }
 
-#ifdef KEYSTONE_HAVE_MATTER
-// Minimal event callback — same shape as the vendor controller example
-// (ChipDeviceEvent + intptr_t). We don't act on events yet; the hook exists so
-// esp_matter::start() has something to call.
-static void matter_event_cb(const chip::DeviceLayer::ChipDeviceEvent *event,
-                            intptr_t /*arg*/) {
-  (void)event;
-}
-
-// Bring up the Matter stack. Called once from app_main() before the Wi-Fi
-// driver is started.
-//
-// Only the CHIP *stack* comes up here. The controller/commissioner is created
-// later, when the Wi-Fi link is up — see matter_controller_start().
-//
-// Fabric 1 / node 112233 are placeholder admin credentials (test DAC); the
-// production path will mint per-hub credentials later, see docs/matter-backlog.md §6.
-static void matter_bringup() {
-  const std::size_t heap_before =
-      heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  const std::size_t largest_before =
-      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  ESP_LOGI("matter", "heap before bringup: %u B internal, largest block %u B",
-           static_cast<unsigned>(heap_before),
-           static_cast<unsigned>(largest_before));
-
-  esp_err_t err = esp_matter::start(&matter_event_cb);
-  if (err != ESP_OK) {
-    ESP_LOGE("matter", "esp_matter::start failed: %d", err);
-    return;
-  }
-  ESP_LOGI("matter",
-           "after esp_matter::start: heap %u B internal, largest block %u B, psram free %u B",
-           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
-
-  // The task that runs the commissioning calls, reads descriptors, subscribes and sends
-  // invoke/write. It is created here, while the internal heap is still one big block — the
-  // CHIP stack needs a large contiguous chunk later on. The bridge only stores its hooks
-  // now; its first message waits for the controller (and for app_main to build the router).
-  if (!matter_bridge::start(nullptr, &bridge_sink, &bridge_dataset, &bridge_progress)) {
-    ESP_LOGE("matter", "the Matter bridge did not start: this hub cannot add Matter devices");
-  }
-  // The Matter frames also go to the co-processor that carries the hub's
-  // Matter bridge, so the Matter devices end up inside the hub (see
-  // bridge_mirror). The hook may be set before the router exists: the mirror
-  // drops the frames until then, like the sink does.
-  matter_bridge::set_mirror(nullptr, &bridge_mirror);
-
-  // The task that creates the controller. It waits for the Wi-Fi interface and
-  // for a usable IPv6 address on it — see matter_controller_task.
-  g_matter_ctrl_done = xSemaphoreCreateBinary();
-  if (g_matter_ctrl_done == nullptr) {
-    ESP_LOGE("matter", "no memory for the controller queue");
-  } else if (xTaskCreate(matter_controller_task, "matter_ctrl",
-                         kMatterCtrlTaskStackBytes / sizeof(StackType_t), nullptr,
-                         5, nullptr) != pdPASS) {
-    ESP_LOGE("matter", "could not create the controller task");
-    vSemaphoreDelete(g_matter_ctrl_done);
-    g_matter_ctrl_done = nullptr;
-  }
-
-  // The queue the co-processor's Thread dataset arrives on. The brain has no
-  // 802.15.4 radio, so the dataset has to come from the chip that has one.
-  g_thread_dataset_sem = xSemaphoreCreateBinary();
-  if (g_thread_dataset_sem == nullptr) {
-    ESP_LOGE("matter", "no memory for the Thread dataset queue");
-  }
-
-  const std::size_t heap_after =
-      heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  ESP_LOGI("matter",
-           "stack up: heap %u B (-%d B), largest block %u B, psram free %u B",
-           static_cast<unsigned>(heap_after),
-           static_cast<int>(heap_before) - static_cast<int>(heap_after),
-           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
-}
-
-// Create the CHIP controller/commissioner.
-//
-// This is deliberately NOT done at the very beginning of the boot: it happens
-// when the Wi-Fi interface comes up and has a usable IPv6 link-local address
-// (matter_controller_task takes care of that) — but it happens BEFORE the
-// hub's own tables are allocated, because the controller wants one contiguous
-// block of internal RAM.
-//
-// The reason for the address is CHIP's own mDNS (DNS-SD) server. It binds one
-// UDP endpoint per interface that is up AND has an IPv6 address, and it binds
-// them ONCE — when the controller is created. Created before Wi-Fi, it binds
-// nothing at all, and the operational discovery of the accessory then fails
-// with CHIP_ERROR_NO_ENDPOINT (0x46): "Device connection failed. Error 46".
-//
-// The commissioning itself (BLE, PASE, the crypto) does not care about the
-// network, but the last step — finding the accessory's IPv6 address over
-// DNS-SD — does, and that step is the one that has to work.
-//
-// UDP listen port 5580 is Matter's default secure-session port.
-static void matter_controller_start() {
-  if (g_matter_controller_ready) {
-    return;
-  }
-  matter_set_status("creating the controller");
-  const std::size_t heap_before =
-      heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  {
-    esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
-    auto &client = esp_matter::controller::matter_controller_client::get_instance();
-    const esp_err_t err = client.init(/*node_id=*/112233, /*fabric_id=*/1, /*udp_port=*/5580);
-    if (err != ESP_OK) {
-      ESP_LOGE("matter", "client.init failed: %d", err);
-      matter_set_status("client.init failed");
-      return;
-    }
-    // The trust store for the accessory's attestation chain — esp-matter reads
-    // it inside setup_commissioner(), so it has to be in place before that.
-    matter_install_paa_trust_store();
-    const esp_err_t comm_err = client.setup_commissioner();
-    if (comm_err != ESP_OK) {
-      ESP_LOGE("matter", "setup_commissioner failed: %d", comm_err);
-      matter_set_status("setup_commissioner failed");
-      return;
-    }
-  }
-  g_matter_controller_ready = true;
-  matter_bridge::controller_ready();  // the worker may now talk to CHIP
-  matter_set_status("up");
-  ESP_LOGI("matter",
-           "controller up (node 112233, fabric 1, UDP 5580): heap %u B (-%d B), "
-           "largest block %u B",
-           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-           static_cast<int>(heap_before) -
-               static_cast<int>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
-}
-
-// The task that creates the controller.
-//
-// It waits for the Wi-Fi interface to be up and to have a *usable* IPv6
-// link-local address on it: a fresh lwIP address is tentative until the
-// duplicate address detection has finished, and CHIP's mDNS skips a tentative
-// address — it would bind no endpoint again, which is exactly the failure
-// this whole dance is about ("Device connection failed. Error 46").
-//
-// It runs on a task of its own (the CHIP init is a deep call chain, and
-// app_main's stack is small) and it is started right after the Matter stack —
-// the Wi-Fi driver, and with it the interface, comes up a moment later. The
-// hub's own tables are allocated only after this task is done, because the
-// controller wants one contiguous block of internal RAM and the tables would
-// fragment it away.
-static void matter_controller_task(void* arg) {
-  (void)arg;
-  matter_set_status("waiting for IPv6");
-  if (!wait_wifi_ipv6_linklocal(kMatterIpv6WaitMs)) {
-    ESP_LOGE("matter", "no usable IPv6 on the Wi-Fi interface; the commissioner stays down");
-    matter_set_status("no usable IPv6");
-  } else {
-    matter_controller_start();
-  }
-  if (g_matter_ctrl_done != nullptr) xSemaphoreGive(g_matter_ctrl_done);
-  vTaskDelete(nullptr);
-}
-#endif  // KEYSTONE_HAVE_MATTER
 
 }  // namespace
 
 extern "C" void app_main(void) {
-#ifdef KEYSTONE_HAVE_MATTER
-  ESP_LOGI("matter", "app_main entry: heap %u B internal, largest block %u B",
-           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
-#endif
   status_led::init();
 
   // NVS + netif + default event loop + default STA/AP netifs (cheap).
   wifi_bootstrap();
-#ifdef KEYSTONE_HAVE_MATTER
-  ESP_LOGI("matter", "after bootstrap: heap %u B internal, largest block %u B",
-           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
-#endif
 
-#ifdef KEYSTONE_HAVE_MATTER
-  // experiment/commissioner-on-s3: bring up Matter + BLE BEFORE the Wi-Fi
-  // driver init, so the BLE controller gets to take its ~30 KB contiguous
-  // internal-RAM allocation from the fattest pool (the Wi-Fi driver's own
-  // ~20 KB had been fragmenting it into chunks too small for BLE to fit).
-  // Step 1a of docs/matter-backlog.md §3's R3 path; the hardware log from
-  // the previous commit (BLE_INIT: Malloc failed) is what justifies this
-  // reordering.
-  matter_bringup();
-#endif
 
   // Heavy Wi-Fi driver init + config + start.
   wifi_start_driver();
 
-#ifdef KEYSTONE_HAVE_MATTER
-  // The CHIP controller is created HERE — between the Matter stack and the
-  // hub's own tables, and that is the whole point of the ordering:
-  //
-  //   * it wants one contiguous block of internal RAM (the CHIP stack's
-  //     bring-up asks for tens of KB at once), and the hub's own tables —
-  //     the UART links, the NVS buffers, the app server — would fragment the
-  //     heap away before it runs. That is exactly how the controller died
-  //     with "client.init failed" when it was created at the end of the boot;
-  //   * and it binds CHIP's DNS-SD endpoints on the interfaces that have an
-  //     IPv6 address, so the Wi-Fi interface has to be up with a link-local
-  //     address first — the Wi-Fi driver above is what brings it up.
-  //
-  // The task does the work (its own stack: the CHIP init is a deep call
-  // chain); app_main waits for it, so the heap is still one big block when it
-  // runs.
-  if (g_matter_ctrl_done != nullptr) {
-    xSemaphoreTake(g_matter_ctrl_done, portMAX_DELAY);
-  }
-#endif
 
   // Event history first: everything below may emit.
   g_ev_mu = xSemaphoreCreateMutex();
@@ -5400,12 +4623,6 @@ extern "C" void app_main(void) {
   static EXT_RAM_BSS_ATTR core::UartTransport bus_zb(link_zb);
   static EXT_RAM_BSS_ATTR core::UartTransport bus_th(link_th);
 
-#ifdef KEYSTONE_HAVE_MATTER
-  // Deliberately NOT in PSRAM: MatterLink is polymorphic, and a constant-initialised vtable
-  // pointer in .ext_ram.bss (a NOLOAD section) never reaches RAM — the first virtual call
-  // would fault. It is one pointer wide, so internal DRAM is the right place.
-  static MatterLink matter_link;
-#endif
 
   static EXT_RAM_BSS_ATTR Registry reg;
   restore_names(reg.names());
@@ -5428,11 +4645,6 @@ extern "C" void app_main(void) {
   if (!bus.bind(kThreadChipId, bus_th)) {
     ESP_LOGE(kTag, "no room for the Thread link");
   }
-#ifdef KEYSTONE_HAVE_MATTER
-  if (!bus.bind(matter_bridge::kChipId, matter_link)) {
-    ESP_LOGE(kTag, "no room for the Matter link");
-  }
-#endif
   g_bus = &bus;
 
   static EXT_RAM_BSS_ATTR core::RadioCoordinator<Registry> coord(bus, reg);
@@ -5529,18 +4741,28 @@ extern "C" void app_main(void) {
   // server itself (only when a token has been set with `webtoken`).
   g_app_ev_q = xQueueCreate(32, sizeof(AppEvent));
   g_dev_ota_q = xQueueCreate(16, sizeof(DevOtaEvent));
-  g_matter_q = xQueueCreate(8, sizeof(MatterUpdate));
   // The entities that went away: the coordinator drops them on the UART RX task.
   g_gone_q = xQueueCreate(32, sizeof(std::uint16_t));
   g_app_pending_mu = xSemaphoreCreateMutex();
   {
     char tok[core::app::kMaxToken + 1] = {};
     bool have = restore_webtoken(tok, sizeof(tok));
+    // The heap is printed at each step: the Matter commissioner takes most of
+    // the internal RAM, and what is left has to fit the app server's TLS
+    // session — when it does not, the TLS handshake fails with
+    // MBEDTLS_ERR_SSL_ALLOC_FAILED and the app cannot connect. The numbers
+    // are the only way to see which step is the expensive one.
+    ESP_LOGI(kTag, "heap before the app server: %u B free, largest %u B",
+             static_cast<unsigned>(esp_get_free_heap_size()),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
     if (have) {
       if (!appsrv::start(tok, &app_hub_info, restore_webplain())) ESP_LOGE(kTag, "app server failed to start");
     } else {
       ESP_LOGI(kTag, "app server off: no token (set one with `webtoken <token>`)");
     }
+    ESP_LOGI(kTag, "heap after the app server: %u B free, largest %u B",
+             static_cast<unsigned>(esp_get_free_heap_size()),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
     relay::start(have ? tok : nullptr, &app_hub_info);
   }
   std::uint32_t app_last_check_ms = 0;
@@ -5557,6 +4779,7 @@ extern "C" void app_main(void) {
   start_console();
   ESP_LOGI(kTag, "brain up; console ready (type 'help'), awaiting HELLO from chips");
 
+#ifndef KEYSTONE_NO_PLUGINS
   // Plan 1b: plugin runtime. WAMR engine + PluginManager, one bundled test
   // plugin (Switch(on_off) that echoes COMMANDs back as STATEs). The plugin's
   // entity appears in the registry on plugin pseudo-chip 0xC0 and is
@@ -5564,11 +4787,14 @@ extern "C" void app_main(void) {
   if (!wasm_host::start(bus, reg)) {
     ESP_LOGE(kTag, "plugin runtime did not start; hub continues without plugins");
   }
-#ifdef KEYSTONE_HAVE_MATTER
-  // Every Matter node that joined our fabric earlier comes back here: the bridge re-reads
-  // its descriptor and re-declares its entities, so a hub reboot does not lose the devices
-  // it added (the nodes live in the CHIP fabric, not in the core's tables).
-  matter_bridge::restore();
+  ESP_LOGI(kTag, "heap after the plugin runtime: %u B free, largest %u B",
+           static_cast<unsigned>(esp_get_free_heap_size()),
+           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+#else
+  ESP_LOGI(kTag, "plugin runtime is disabled in this build (KEYSTONE_NO_PLUGINS)");
+  ESP_LOGI(kTag, "heap before the main loop: %u B free, largest %u B",
+           static_cast<unsigned>(esp_get_free_heap_size()),
+           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
 #endif
   // Why did we come up? A watchdog or a panic shows up here even when the log around it
   // is lost (the USB console is the only place we can read).
@@ -5732,11 +4958,13 @@ extern "C" void app_main(void) {
       }
     }
 
+#ifndef KEYSTONE_NO_PLUGINS
     // The plugins' own timers (design §6: ks_timer_set(ms, id) -> on_timer(id)).
     // The hub's clock is the main loop's, so the timers are fired here; the
     // delivery to the plugin goes through the engine's job queue and under
     // the same callback budget as every other plugin callback.
     wasm_host::poll_timers(t);
+#endif
 
     // Fire due timers.
     struct TimerFireContext {
@@ -5803,6 +5031,14 @@ extern "C" void app_main(void) {
       // The client drops them from its list.
       std::uint16_t gone = 0;
       while (g_gone_q != nullptr && xQueueReceive(g_gone_q, &gone, 0) == pdTRUE) {
+        // A Matter device that left the hub must not keep its name, its room
+        // or its desired state: its id is handed to the next node that joins,
+        // so a stale entry would attach itself to a different device. (Zigbee
+        // names are kept on purpose: a re-paired device gets its id back and
+        // should get its name back too.)
+        if ((gone >> 8) == kMatterChipId) {
+          forget_matter_entities(&gone, 1);
+        }
         if (hub_client_count() == 0) continue;
         char b[64];
         core::JsonWriter w(b, sizeof(b));
@@ -5824,19 +5060,12 @@ extern "C" void app_main(void) {
       }
       // What the clock says about the attempt to add a device — and what the app hears.
       {
-        MatterUpdate mu;
         bool moved = false;
-        while (g_matter_q != nullptr && xQueueReceive(g_matter_q, &mu, 0) == pdTRUE) {
-          g_matter.state = mu.state;
-          g_matter.code = mu.code;
-          g_matter.entity = mu.entity;
-          if (mu.state == hubproto::MatterState::Done || mu.state == hubproto::MatterState::Failed) {
-            g_matter.deadline_ms = 0;  // it is over, one way or another
-          } else {
-            // Progress, not the end: the deadline is an inactivity limit, and a long
-            // commissioning (scan, PASE, Thread attach, CASE) keeps moving.
-            g_matter.deadline_ms = t + kMatterTimeoutMs;
-          }
+        // The state itself comes from the co-processor (over the UART); this
+        // loop only gives up on an attempt that went quiet and pushes what
+        // changed to the app.
+        if (g_matter_dirty) {
+          g_matter_dirty = false;
           moved = true;
         }
         // The commissioner went quiet: the attempt is given up on, so the app is not left
@@ -5844,16 +5073,11 @@ extern "C" void app_main(void) {
         if (!moved && g_matter.deadline_ms != 0 &&
             static_cast<std::int32_t>(t - g_matter.deadline_ms) >= 0) {
           g_matter.state = hubproto::MatterState::Failed;
-#ifdef KEYSTONE_HAVE_MATTER
-          g_matter.code = matter_bridge::ready() ? hubproto::MatterCode::Timeout
-                                                 : hubproto::MatterCode::Unsupported;
-#else
           g_matter.code = hubproto::MatterCode::Unsupported;
-#endif
           g_matter.entity = 0;
           g_matter.deadline_ms = 0;
           moved = true;
-          ESP_LOGW(kTag, "matter: the commissioner said nothing for %u s, giving the attempt up",
+          ESP_LOGW(kTag, "matter: the co-processor said nothing for %u s, giving the attempt up",
                    static_cast<unsigned>(kMatterTimeoutMs / 1000));
         }
         if (moved) {
@@ -6313,49 +5537,16 @@ extern "C" void app_main(void) {
           // device gets the ZCL Identify command from the coordinator, a Matter
           // device the Identify cluster from the commissioner.
           if (r->kind == REQ_IDENTIFY && e->chip_id == kMatterChipId) {
-#ifdef KEYSTONE_HAVE_MATTER
-            if (!matter_bridge::can_identify(id)) {
-              std::snprintf(r->out, r->out_cap,
-                            "identify 0x%04x: this device has no Identify cluster\n",
-                            static_cast<unsigned>(id));
-              break;
-            }
-            if (!matter_bridge::identify(id, 10)) {
-              std::snprintf(r->out, r->out_cap, "identify 0x%04x: the Matter bridge refused\n",
-                            static_cast<unsigned>(id));
-              break;
-            }
-            const char* name = reg.name_of(id);
-            if (name != nullptr) {
-              std::snprintf(r->out, r->out_cap, "identify 0x%04x (%s) -> Matter (sent)\n",
-                            static_cast<unsigned>(id), name);
-            } else {
-              std::snprintf(r->out, r->out_cap, "identify 0x%04x -> Matter (sent)\n",
-                            static_cast<unsigned>(id));
-            }
-#else
             std::snprintf(r->out, r->out_cap,
                           "identify 0x%04x: this hub has no Matter commissioner\n",
                           static_cast<unsigned>(id));
-#endif
             break;
           }
           // Remove a Matter device: the hub's own commissioner takes it out of the fabric
           // and the bridge undeclares its entities (Apple Home must not keep a ghost).
           if (r->kind == REQ_UNPAIR && e->chip_id == kMatterChipId) {
-#ifdef KEYSTONE_HAVE_MATTER
-            const core::app::Outcome o = matter_unpair(id);
-            if (!o.ok) {
-              std::snprintf(r->out, r->out_cap, "unpair 0x%04x: %s\n", static_cast<unsigned>(id),
-                            o.msg);
-            } else {
-              std::snprintf(r->out, r->out_cap, "unpair 0x%04x -> Matter (removed)\n",
-                            static_cast<unsigned>(id));
-            }
-#else
             std::snprintf(r->out, r->out_cap, "unpair 0x%04x: no Matter commissioner\n",
                           static_cast<unsigned>(id));
-#endif
             break;
           }
           send_chip_meta(bus, e->chip_id, r->kind == REQ_UNPAIR ? core::app::kMetaUnpair : core::app::kMetaIdentify, id);
@@ -6736,6 +5927,7 @@ extern "C" void app_main(void) {
           break;
         }
         case REQ_PLUGIN: {
+#ifndef KEYSTONE_NO_PLUGINS
           // Installing a plugin declares entities, so it must happen here,
           // on the main loop (the core is single-threaded).
           //
@@ -6763,6 +5955,10 @@ extern "C" void app_main(void) {
                             "plugin '%s' REFUSED (see the log)\n", r->target);
               break;
           }
+#else
+          std::snprintf(r->out, r->out_cap,
+                        "plugin runtime is disabled in this build\n");
+#endif
           break;
         }
       }

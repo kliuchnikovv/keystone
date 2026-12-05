@@ -141,6 +141,15 @@ elif [[ "${APP}" == "thread-c6" ]]; then
   if [[ "${KS_CLEAN:-1}" != "0" ]]; then
     BUILD_CMD="rm -rf build && ${BUILD_CMD}"
   fi
+elif [[ "${APP}" == "commissioner-c6" ]]; then
+  # Stage 0 of the commissioner-on-C6 experiment (docs/commissioner-swap.md,
+  # docs/matter-backlog.md §10 fork F2). Same patch set as brain-s3 (it is a
+  # controller build); C6-specific sdkconfig.defaults (USB-Serial-JTAG console,
+  # 4 MB flash, no PSRAM). BLE and Thread come later in Stage 1/2, not now.
+  BUILD_CMD="rm -f sdkconfig sdkconfig.old && python3 /project/scripts/matter-patches.py --app commissioner-c6 && idf.py -DSDKCONFIG_DEFAULTS='sdkconfig.defaults;sdkconfig.defaults.matter' build -- -j${MATTER_JOBS}"
+  if [[ "${KS_CLEAN:-1}" != "0" ]]; then
+    BUILD_CMD="rm -rf build && ${BUILD_CMD}"
+  fi
 fi
 
 echo "==> Building ${APP} in ${IMAGE}"
@@ -198,8 +207,11 @@ fi
 
 exec docker run --rm \
   ${KS_TEST_CRASH:+-e KS_TEST_CRASH=1} \
+  ${KS_NO_PLUGINS:+-e KS_NO_PLUGINS=1} \
   "${DOCKER_MEM_ARGS[@]}" \
   --cpus "${MATTER_CPUS:-2}" \
   -v "${REPO_ROOT}:/project" \
+  --user "$(id -u):$(id -g)" \
+  -e HOME=/tmp/ks-build-home \
   "${IMAGE}" \
-  bash -lc "cd /project/${APP_DIR} && ${BUILD_CMD}"
+  bash -lc "mkdir -p /tmp/ks-build-home && cd /project/${APP_DIR} && ${BUILD_CMD}"

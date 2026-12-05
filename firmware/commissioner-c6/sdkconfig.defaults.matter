@@ -1,0 +1,98 @@
+# Matter controller-only overlay for the commissioner-c6 test harness.
+# Applied on top of sdkconfig.defaults when scripts/matter-build.sh runs.
+
+# --- Size: fit the image into the 1.875 MB OTA slot ---
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE=y
+
+# --- Watchdog with words ---
+CONFIG_ESP_TASK_WDT_PANIC=y
+
+# --- Binary coredump in flash (same reason as thread-c6) ---
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_BIN=y
+CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
+
+# --- Matter: controller and commissioner, no server ---
+# CHIP library is built by GN, not by IDF; ENABLE_CHIP_CONTROLLER_BUILD maps to
+# chip_build_controller=true so libCHIP.a actually includes DeviceCommissioner /
+# DeviceControllerFactory / AutoCommissioner / SetUpCodePairer etc.
+CONFIG_ENABLE_CHIP_CONTROLLER_BUILD=y
+CONFIG_ESP_MATTER_CONTROLLER_ENABLE=y
+CONFIG_ESP_MATTER_COMMISSIONER_ENABLE=y
+CONFIG_ESP_MATTER_ENABLE_MATTER_SERVER=n
+
+# --- Attestation: our PAA trust store (matter_paa.cpp) ---
+CONFIG_CUSTOM_ATTESTATION_TRUST_STORE=y
+
+# --- Crypto: P-256 ---
+#
+# The C6 has an ECC accelerator and mbedTLS uses it by default. The
+# boot-time self-test (firmware/components/crypto_selftest) checks SHA-256,
+# HMAC, PBKDF2 and P-256 against known answers — including the two cases
+# that Matter's ECDH/SPAKE2P actually uses: a scalar times a point that is
+# NOT the generator, and a muladd of two computed points.
+#
+# On thread-c6 (the Matter server) all of them pass with the accelerator on.
+# Whether the same holds on this board is what the commissioning experiment
+# is about, so the accelerator is left at its default here and the self-test
+# decides.
+#
+# Software P-256 (CONFIG_MBEDTLS_HARDWARE_ECC=n) is the fallback: it works
+# (the whole commissioning chain passes with it), it is slower and it needs
+# a bigger task stack — the commissioning task wants 12 KB instead of 8.
+# The C6 has a BLE 5.0 radio, so unlike the S3 (whose controller is the
+# original ESP32 one, "lib_esp32", and cannot do LE Extended Advertising at
+# all) this chip CAN in principle scan the Matter 1.4 enhanced-commissioning
+# advertisement (service data 0xFFF1).
+#
+# It stays OFF anyway — exactly as in brain-s3's overlay. With it ON, the
+# PASE handshake on this chip reaches PAKE2 and then fails the MAC check
+# ("Failed to verify peer's MAC") while the same device, code and CHIP build
+# pass on the S3. The crypto on this chip is verified correct (SHA-256,
+# PBKDF2, HMAC — see the self-test in main.cpp), so the suspicion falls on
+# the BLE controller's data path once the extended-advertising feature
+# changes its memory layout. The legacy Matter advertisement (0xFFF6) is
+# what the sensor sends anyway.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_ENABLE_ESP32_BLE_CONTROLLER=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_LE_MAX_CONNECTIONS=1
+CONFIG_BT_LE_LL_ISO=n
+CONFIG_BT_LE_FEAT_LL_PRIVACY=n
+CONFIG_BT_LE_FEAT_LL_EXT_ADV=n
+CONFIG_BT_LE_FEAT_LL_PERIODIC_ADV=n
+CONFIG_BT_LE_FEAT_LL_PERIODIC_ADV_SYNC=n
+CONFIG_BT_LE_ERROR_SIM_ENABLED=n
+CONFIG_BT_LE_ACL_BUF_COUNT=3
+CONFIG_BT_LE_HCI_EVT_HI_BUF_COUNT=8
+CONFIG_BT_LE_HCI_EVT_LO_BUF_COUNT=4
+CONFIG_BT_LE_MSYS_1_BLOCK_COUNT=5
+CONFIG_BT_LE_MSYS_2_BLOCK_COUNT=5
+CONFIG_BT_LE_LL_RESOLV_LIST_SIZE=1
+CONFIG_BT_LE_WHITELIST_SIZE=1
+
+# No PSRAM on the C6: NimBLE and the Matter objects stay in internal RAM.
+# (On brain-s3 these are EXTERNAL because it has 8 MB of octal PSRAM.)
+# CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL is not set
+# CONFIG_ESP_MATTER_MEM_ALLOC_MODE_EXTERNAL is not set
+
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+
+# --- No Thread stack on this chip (Stage 0). Adds back for Stage 2. ---
+# (The chip boots as a plain C6 — no 802.15.4 radio comes up.)
+
+# --- Shell / test triggers / OTA requestor OFF ---
+CONFIG_ENABLE_CHIP_SHELL=n
+CONFIG_ENABLE_TEST_EVENT_TRIGGER=n
+CONFIG_ENABLE_OTA_REQUESTOR=n
+
+# --- mDNS: the platform one (same reason as thread-c6) ---
+CONFIG_USE_MINIMAL_MDNS=n
+
+# --- CHIP crypto needs HKDF ---
+CONFIG_MBEDTLS_HKDF_C=y
+
+# --- CHIP task stack: the controller does deep call chains ---
+CONFIG_CHIP_TASK_STACK_SIZE=15360

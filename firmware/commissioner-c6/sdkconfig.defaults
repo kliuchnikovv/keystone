@@ -1,0 +1,22 @@
+# ESP32-C6 base config for the commissioner-only test app.
+
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# USB-Serial-JTAG is the only console wire on the C6-DevKitC.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Custom partition table (same two 1.875 MB OTA slots as thread-c6).
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_OFFSET=0xC000
+
+# The test task bootstraps the controller; keep room for the CHIP deep call
+# chain when we add pairing in Stage 1.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# No brownout — same reason as thread-c6, the DevKitC dips on radio bursts.
+# CONFIG_ESP_BROWNOUT_DET is not set
+
+# Nothing else is enabled in the base config: Thread, Wi-Fi, BLE and mDNS are
+# controlled by sdkconfig.defaults.matter per stage.

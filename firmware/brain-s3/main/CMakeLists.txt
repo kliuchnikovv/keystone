@@ -9,29 +9,28 @@ if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/hub_identity.cpp")
 endif()
 
 set(KS_REQUIRES core esp_uart_link hubproto esp_timer esp_http_client esp_http_server esp_https_server esp-tls mdns esp_websocket_client
-                # Plugin runtime (Plan 1b): the engine + manager live in wasm_host,
-                # the interpreter in the vendored `wamr` component. `main` only
-                # calls `wasm_host::start(bus, reg)`.
-                wasm_host
                 # PlatformIO adds the components of the headers a source includes; with
                 # plain idf.py they have to be named here.
                 esp_wifi esp_event esp_netif console esp_app_format nvs_flash)
 
-# experiment/commissioner-on-s3: when the Matter SDK is on the path (Docker build),
-# link against esp_matter + the controller/commissioner library, and tell main.cpp
-# the Matter hooks (esp_matter::start, controller_client::init/setup_commissioner)
-# are available via KEYSTONE_HAVE_MATTER. PlatformIO builds without the env var
-# and compiles exactly the same main.cpp with the Matter hooks #ifdef-ed out.
-if(DEFINED ENV{ESP_MATTER_PATH})
-    list(APPEND KS_REQUIRES esp_matter esp_matter_controller)
-    list(APPEND KS_DEFS KEYSTONE_HAVE_MATTER=1)
-    # The PAA trust store for the commissioner's attestation verification
-    # (it includes CHIP headers, so it only builds with the Matter SDK).
-    list(APPEND KS_SRCS matter_paa.cpp)
-    # The hub's own commissioner and the bridge from a commissioned node to hub
-    # entities (chip 0x03). Firmware-only: the core never sees CHIP.
-    list(APPEND KS_SRCS matter_bridge.cpp)
+# Plugin runtime (Plan 1b): the engine + manager live in wasm_host, the
+# interpreter in the vendored `wamr` component. Set KS_NO_PLUGINS=1 in the env
+# to leave both OUT of the image (frees ~9 KB of internal DRAM — the engine's
+# static tare — and ~2 KB of RAM-reserved WAMR heap). It is a way out for a
+# board with very little RAM; the N16R8 has plenty now that the hub does not
+# carry Matter.
+if(DEFINED ENV{KS_NO_PLUGINS} AND NOT "$ENV{KS_NO_PLUGINS}" STREQUAL "0")
+  list(APPEND KS_DEFS KEYSTONE_NO_PLUGINS=1)
+else()
+  list(APPEND KS_REQUIRES wasm_host)
 endif()
+
+# The hub does NOT carry Matter: no CHIP stack, no commissioner, no bridge.
+# The Matter co-processor (chip 0x03) holds the commissioner and the fabric; the
+# brain only speaks hubproto with it — it forwards the app's commissioning
+# request (MatterPair) and keeps the last state it reports (MatterResult).
+# That is what gives the plugins (WAMR) the internal DRAM they need.
+# See docs/commissioner-swap.md and docs/matter-backlog.md §10.
 
 idf_component_register(SRCS ${KS_SRCS}
                        INCLUDE_DIRS "."
