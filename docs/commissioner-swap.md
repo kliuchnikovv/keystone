@@ -409,6 +409,35 @@ commissioning node 4660 (passcode 39441506, discriminator 569) started
 TIMMERFLOTTE) в этот момент не рекламировало BLE — ему нужен физический
 сброс кнопкой, поэтому цепочка PASE не проверена.
 
+**Тот же путь через приложение — тоже работает.** Приложение шлёт
+`matter.commission {kind: 2, payload}` (payload — 11 байт QR-кода), мозг
+публикует `MatterPair` в chip 0x03, комиссионер поднимает BLE-скан, а
+состояние возвращается в приложение push'ем `matter`:
+
+```
+# приложение (app protocol, wss)
+matter.status -> {"state":"idle","entity":0,"code":"ok"}
+matter.commission -> {"state":"started"}
+push matter: {"type":"matter","state":"scanning","entity":0,"code":"ok"}
+
+# чип (образ комиссионера)
+I cmsr-mode: the commissioning started (kind 2, 11 bytes)
+I matter_bridge: commissioning: QR payload
+I matter_bridge: matter: scanning (ok), entity 0x0000
+I chip[CTL]: Commission called for node ID 0x00414B5300000001
+```
+
+Для стенда добавлен инструмент `app/tools/matter-commission.ts`
+(`npm run matter-commission -- --url wss://… --token … --payload <hex>`) —
+он шлёт команду и печатает ответ хаба и push'и `matter`.
+
+**Ловушка стенда: не трогай токен хаба.** `webtoken <token>` меняет секрет,
+которым телефон подключается, и прежнее значение не читается командой без
+аргументов — но оно остаётся в NVS (старая запись на другой странице), и его
+можно вернуть: дамп NVS покажет и старый, и новый (ключ `webtoken` в
+`keystone`). Для стенда правильнее выпустить отдельный токен и не выключать
+TLS (`webplain off` — по умолчанию).
+
 **Ошибки, которые остаются и которые безобидны:** `Failed to advertise
 operational node: 3` — CHIP не может опубликовать себя в DNS-SD, потому что
 mDNS в этом образе нет. Для комиссионера это не важно: он не должен быть

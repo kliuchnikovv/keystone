@@ -19,6 +19,7 @@
     "discover": "tsx tools/discover.ts",
     "setup-check": "tsx tools/setup-check.ts",
     "console": "tsx tools/console.ts",
+    "matter-commission": "tsx tools/matter-commission.ts",
     "cloud-relay": "tsx tools/cloud-relay.ts",
     "relay-tunnel": "tsx tools/relay-tunnel.ts",
     "start": "expo start",
