@@ -888,8 +888,6 @@ void wifi_event(void* /*arg*/, esp_event_base_t base, int32_t id, void* data) {
 }
 
 void wifi_bringup_init() {
-  ESP_ERROR_CHECK(esp_netif_init());
-  ESP_ERROR_CHECK(esp_event_loop_create_default());
   g_wifi_netif = esp_netif_create_default_wifi_sta();
   if (g_wifi_netif == nullptr) {
     ESP_LOGE(kTag, "could not create the default Wi-Fi STA netif");
@@ -1443,6 +1441,16 @@ extern "C" void app_main() {
   // The commissioner image has no Wi-Fi and no BR, so it goes straight to the
   // OpenThread stack: steps 1 and 3 belong to the backbone, and step 4's BR
   // call is skipped there.
+  //
+  // But lwIP and the event loop are needed by BOTH images: OpenThread posts
+  // its own events into the default event loop ("Role disabled -> detached",
+  // "dataset changed", "got ip6 address"), and without it every one of those
+  // posts fails ("Failed to post OpenThread got ip6 address event") — the
+  // Thread role then never finishes coming up and the CHIP controller cannot
+  // initialise ("Failed to initialize DeviceControllerFactory"). So they are
+  // started here, before anything else, and not inside the Wi-Fi bringup.
+  ESP_ERROR_CHECK(esp_netif_init());
+  ESP_ERROR_CHECK(esp_event_loop_create_default());
 #ifndef KS_COMMISSIONER
   wifi_bringup_init();
 #endif

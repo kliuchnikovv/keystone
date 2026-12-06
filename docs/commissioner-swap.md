@@ -253,12 +253,13 @@ Router вместе с Wi-Fi-backbone**; это и было предсказан
    lwip_hook_ip6_input`. Комиссионер берёт слабую реализацию самого lwIP:
    для узла это правильно (пакеты, которые ему нужны, приходят по «ot»-netif'у).
 
-**Итог (проверено сборкой в Docker-образе `esp-matter:release-v1.6_idf_v5.5.5`):**
+**Итог (проверено сборкой в Docker-образе `esp-matter:release-v1.6_idf_v5.5.5`
+и на железе):**
 
 | | до | после |
 |---|---:|---:|
-| образ комиссионера | 2 189 936 Б (**не влезал**) | **1 873 104 Б** |
-| свободно в слоте | −223 856 Б | **+93 976 Б (5 %)** |
+| образ комиссионера | 2 189 936 Б (**не влезал**) | **1 625 008 Б** |
+| свободно в слоте | −223 856 Б | **+341 072 Б (17 %)** |
 
 **Ловушка на будущее: `CONFIG_ESP_WIFI_ENABLED` нельзя выключить из
 `sdkconfig.defaults`.** В IDF 5.5 это *скрытый* символ Kconfig (`bool` без
@@ -301,11 +302,148 @@ Wi-Fi уходит из образа не этим флагом, а тем, чт
 Это только лишние минуты сборки.
 
 **Не сделано / не проверено на железе:**
-- образ **не прошит** на плату: комиссионинг через BLE на C6 с новым образом
-  не проверен, RAM (free/largest) не перемерён;
-- не проверено, что `ot`-netif в образе без BR получает адрес OMR (SLAAC) —
-  это нужно для CASE; в серверном образе этот путь работает, в комиссионерском
-  он должен работать так же, но проверить надо на железе.
+- **сам комиссионинг до конца не доведён**: BLE-скан запускается
+  («commissioning node 4660 … started»), но IKEA TIMMERFLOTTE в этот момент
+  не рекламировал BLE (ему нужен физический сброс кнопкой) — цепочка
+  PASE → NOC → CASE не проверена на новом образе;
+- **сам своп образов через мозга не проверен**: `ota thread` у мозга ходит
+  только по HTTPS (см. ловушки ниже), поэтому на стенде образ заливался по
+  USB прямо в слот, а otadata писалась руками; рабочий путь — `esp_ota_sink`
+  на самом чипе, он не тронут;
+- **`Failed to advertise operational node: 3`** — безобидная ошибка (в образе
+  нет mDNS), но она означает, что CHIP не публикует себя в DNS-SD. Для
+  комиссионера это не нужно, но если понадобится — придётся вернуть mDNS
+  (это ~58 КБ).
+
+### Проверка на железе (2026-12-06) — и две стены, которые нашлись только там
+
+Образы прошиты на плату (C6 `ac:eb:e6:da:fc:08`, порт `/dev/ttyACM2`).
+Серверный образ заработал сразу: BR поднялся, мост восстановил 20
+bridged-эндпоинтов из NVS, «filling the identities of 20 bridged endpoint(s)»
+(идентичности UniqueID/NodeLabel — то самое, из-за чего устройства возвращаются
+в «Default Room»). Heap: free 126 612 B, largest 108 544 B.
+
+С комиссионером вышло **две стены, которых не видно ни в сборке, ни в
+размере образа** — обе лечатся одной строкой конфига, но без железа их не
+найти.
+
+**Стена 1: без цикла событий OpenThread не поднимается.**
+`esp_netif_init()` и `esp_event_loop_create_default()` стояли внутри
+`wifi_bringup_init()` — а эта функция есть только в серверном образе. Без
+цикла событий OpenThread не может отправить ни одного своего события:
+
+```
+E OPENTHREAD: register_openthread_event_handlers(251): OpenThread start event register failed
+E esp_netif_lwip: Post-attach callback of driver failed with 259
+E OT_STATE: Failed to post dataset changed event
+E OT_STATE: Failed to post OpenThread got ip6 address event
+```
+
+Роль Thread так и не доходит до «лидера», а CHIP-контроллер не инициализуется.
+**Лечится:** `esp_netif_init()` и `esp_event_loop_create_default()` вынесены
+в общий старт (перед `thread_start()`) — они нужны обоим образам.
+
+**Стена 2: CHIP-контроллер хочет Wi-Fi, даже когда он не нужен.**
+Connectivity Manager выбирает транспорт по `chip_enable_wifi`, который
+esp-matter выводит из `CONFIG_ENABLE_WIFI_STATION` — а он по умолчанию `y`.
+С выключенным Wi-Fi CHIP спрашивает у платформы «включена ли станция?» и
+получает `ESP_ERR_WIFI_NOT_INIT`:
+
+```
+E chip[DL]: esp_wifi_get_mode() failed: ESP_ERR_WIFI_NOT_INIT
+E chip[DL]: Connectivity Manager initialization failed: 5003001
+E MatterController: init(92): Failed to initialize DeviceControllerFactory
+```
+
+**Лечится:** `CONFIG_ENABLE_WIFI_STATION=n` в оверлее комиссионера — CHIP
+идёт по Thread (`CONFIG_ENABLE_MATTER_OVER_THREAD=y` уже включён), а Wi-Fi в
+этом образе не нужен вовсе. **Побочный выигрыш: образ похудел на 250 КБ** —
+Wi-Fi-транспорт из CHIP ушёл вместе с настройкой:
+
+| | до | после |
+|---|---:|---:|
+| образ комиссионера | 1 874 496 Б | **1 625 008 Б** |
+| свободно в слоте | 92 928 Б (5 %) | **341 072 Б (17 %)** |
+
+### Что показал стенд (2026-12-06, железо)
+
+Оба образа на плате (C6 `ac:eb:e6:da:fc:08`), NVS не стирался ни разу.
+
+**Серверный образ** (`boot: Loaded app from partition at offset 0x20000`):
+```
+I thread-c6: Border Router is up (SRP server + DNS-SD + border routing)
+I matter_accessory: aggregator endpoint id=1
+I matter_accessory: Matter accessory up
+I matter_bridge: filling the identities of 20 bridged endpoint(s)
+I matter_bridge: endpoint 2: the unique id (0x0012) is 1:0100
+I matter_bridge: bridge up under aggregator endpoint 1
+heap: free 183 772 B, lowest since boot 183 768 B, largest block 167 936 B
+```
+20 bridged-эндпоинтов восстановлены из NVS, **UniqueID записан** (значит
+Apple Home узнаёт устройства после перезагрузки и не заносит их в «Default
+Room»).
+
+**Образ комиссионера** (`boot: Loaded app from partition at offset 0x200000`):
+```
+I matter_paa: PAA trust store installed (3 roots: IKEA PAA G1 + the two Chip-Test ones)
+I chip[FP]: NOC chain validation successful
+I chip[CTL]: Joined the fabric at index 1. Fabric ID is 0x0000000000000001
+I cmsr-mode: the Matter commissioner is up (node 112233, fabric 1)
+I thread-c6: the Thread network is f3bc70d87aae6127 (channel 26, 109 bytes of dataset)
+I OPENTHREAD: Role detached -> leader
+I OT_STATE: netif up
+heap: free 121 320 B, lowest since boot 111 148 B, largest block 98 304 B
+```
+Ни Wi-Fi, ни BR, ни mDNS — и CHIP-контроллер живой. Сеть `keystone-home`,
+датасет и fabric те же (то есть комиссионер вошёл в **нашу** ткань, а не в
+новую).
+
+**Комиссионинг по BLE запускается** (`pair 4660 39441506 569` на консоли):
+```
+I matter_bridge: commissioning: passcode + discriminator
+I cmsr-mode: commissioning: state=1 code=0 entity=0x0000
+commissioning node 4660 (passcode 39441506, discriminator 569) started
+```
+Мозг при этом видит **псевдо-чип 0x03** (`chip 0x03 (matter): seen`) — то
+есть отчёт о комиссионинге доходит по UART. Само устройство (IKEA
+TIMMERFLOTTE) в этот момент не рекламировало BLE — ему нужен физический
+сброс кнопкой, поэтому цепочка PASE не проверена.
+
+**Ошибки, которые остаются и которые безобидны:** `Failed to advertise
+operational node: 3` — CHIP не может опубликовать себя в DNS-SD, потому что
+mDNS в этом образе нет. Для комиссионера это не важно: он не должен быть
+виден в сети, он сам ходит к устройству.
+
+**Замечено попутно:** heap серверного образа **183 772 B** (largest
+167 936 B) — на 57 КБ больше, чем у старого (ноябрьского) образа: тот был
+собран с другими настройками. Для плагинов мозга это не важно (мозг —
+отдельный чип), но цифру стоит знать.
+
+### Ловушки стенда
+
+**Отладочный доступ по сети в комиссионере пропадает.**
+Для отладки есть только `pair <node_id> <passcode> <discriminator>` по
+USB-консоли — по сети в образе комиссионера не достучаться.
+
+**`esp-ota` через HTTP у мозга не работает.**
+`ota_job.cpp` прикладывает `crt_bundle_attach`, а ESP-IDF при этом **всегда**
+поднимает TLS-транспорт — даже для `http://` (`esp_http_client.c`: при
+`crt_bundle_attach != NULL` создаётся `esp_transport_ssl_init()`). То есть
+мозг умеет качать образ только по HTTPS, и сертификат должен быть в его
+bundle. Для стенда это обходится: образ можно залить по USB прямо в слот.
+
+**`ota` от мозга рвёт связь с хабом.**
+Мозг раз в несколько минут перезагружается, когда к нему подключаются по
+USB (`rst:0x15 (USB_UART_CHIP_RESET)` — USB-Serial/JTAG сбрасывает S3 при
+смене DTR/RTS). Каждая такая перезагрузка убивает начатую `ota`-задачу
+(«no update run since boot»). Обход: держать порт открытым и писать в него
+через `serial` с `dsrdtr=False` — тогда DTR не дёргается и мозг не
+перезагружается.
+
+**Про сам стенд (`firmware/commissioner-c6`):** он работает без Wi-Fi, и в
+его GN-args стоит `chip_enable_wifi = true` — то есть CHIP там собран с
+Wi-Fi-транспортом, просто приложение его не использует. Расхождение с нашим
+образом было неочевидным.
 
 **Проверено, что работает:** сборка комиссионера проходит, CHIP-патчи
 применены (иначе не компилируется), кластеры обрезаются, образ влезает в слот.

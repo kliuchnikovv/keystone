@@ -40,6 +40,25 @@
 CONFIG_OPENTHREAD_BORDER_ROUTER=n
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
 
+# --- CHIP's transport: Thread, not Wi-Fi ---
+#
+# The CHIP controller's connectivity manager picks its transport from
+# chip_enable_wifi, which the esp-matter chip component derives from
+# CONFIG_ENABLE_WIFI_STATION. With Wi-Fi on, CHIP asks the ESP32 platform
+# layer "is the station enabled?" — and the answer needs the Wi-Fi driver
+# (esp_wifi_get_mode), which this image does not have:
+#
+#   E chip[DL]: esp_wifi_get_mode() failed: ESP_ERR_WIFI_NOT_INIT
+#   E chip[DL]: Connectivity Manager initialization failed: 5003001
+#   E MatterController: init(92): Failed to initialize DeviceControllerFactory
+#
+# The commissioner does not need Wi-Fi as a transport: it is an ordinary node
+# of the Thread network, and the device it commissions is reached over Thread
+# (CASE). So CHIP is told to use the Thread transport
+# (CONFIG_ENABLE_MATTER_OVER_THREAD=y is already on) and the Wi-Fi station is
+# off.
+CONFIG_ENABLE_WIFI_STATION=n
+
 # The Border Router's glue is what implements lwIP's IPv6 *input* hook
 # (lwip_hook_ip6_input) — it is the piece that lets an IPv6 packet that
 # arrived on the backbone into the mesh. Without the BR there is no such
