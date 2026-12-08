@@ -40,6 +40,25 @@
 CONFIG_OPENTHREAD_BORDER_ROUTER=n
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
 
+# --- The SRP and DNS-SD servers, without the Border Router ---
+#
+# The CHIP commissioner resolves a device's operational address with an mDNS
+# query for "<node-id>._matter._tcp.local", sent over the Thread transport.
+# The answer has to come from a DNS-SD server in the mesh, and in Thread that
+# is part of OpenThread's SRP server — which the IDF ties to
+# CONFIG_OPENTHREAD_BORDER_ROUTER together with the border routing and the
+# backbone glue.
+#
+# Inside OpenThread the three are unrelated (the SRP server mentions the BR
+# only in its auto-enable mode; the DNS-SD server does not mention it at all),
+# so this image can have the servers without the BR. The header below is the
+# server image's one plus those two defines; it is selected here, because the
+# OpenThread library is compiled with the *resolved* sdkconfig and cannot see
+# a C++ define of ours.
+#
+# See main/esp_ot_config_commissioner.h for the whole story.
+CONFIG_OPENTHREAD_CUSTOM_HEADER_FILE_NAME="esp_ot_config_commissioner.h"
+
 # --- CHIP's transport: Thread, not Wi-Fi ---
 #
 # The CHIP controller's connectivity manager picks its transport from

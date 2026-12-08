@@ -47,6 +47,7 @@
 #include <openthread/error.h>
 #include <openthread/instance.h>
 #include <openthread/ip6.h>
+#include <openthread/srp_server.h>
 #include <openthread/thread.h>
 #include <openthread/thread_ftd.h>
 
@@ -72,7 +73,9 @@
 #include "esp_ota_sink.hpp"
 #include "esp_uart_link.hpp"
 #include "image_slots.hpp"
+#ifndef KS_COMMISSIONER
 #include "mdns_probe.hpp"
+#endif
 #include "nvs_boot_id.hpp"
 #include "pending_commission.hpp"
 #include "core/ota_receiver.hpp"
@@ -474,6 +477,16 @@ void thread_print_br(otInstance* ot) {
            static_cast<unsigned>(c->mRsTxFailure), static_cast<unsigned>(c->mRaRx));
   }
 #endif
+  // The SRP server: in the server image it is the Border Router's, in the
+  // commissioner's image it is the one that answers the CHIP commissioner's
+  // mDNS query (it holds the Thread devices' _matter._tcp records).
+  {
+    const otSrpServerState s = otSrpServerGetState(ot);
+    printf("srp server:       %s\n",
+           s == OT_SRP_SERVER_STATE_RUNNING ? "running"
+           : s == OT_SRP_SERVER_STATE_STOPPED ? "stopped"
+                                              : "disabled");
+  }
 }
 
 // The mesh-local prefix and the role — of both images.
@@ -514,6 +527,29 @@ void thread_print_status(const char* why) {
 #ifndef KS_COMMISSIONER
 void thread_bring_up_mdns();
 void thread_bring_up_border_router();
+#endif
+
+#ifdef KS_COMMISSIONER
+// Start the SRP server (and with it the DNS-SD server).
+//
+// The SRP server publishes its "DNS/SRP service" entry into the Thread network
+// data and starts only once that entry is added — and the network data of a
+// device that is not attached yet is not published at all.
+//
+// So it is enabled *before* the Thread role comes up: enabling it only marks
+// the entry "to add", and the OpenThread core adds it (and starts the
+// server) when the device attaches and the network data is registered. That
+// ordering matters: enabling it later leaves the entry waiting for a notifier
+// event that has already passed, and the server never starts.
+//
+// It must be called with the OpenThread lock held.
+void srp_server_enable() {
+  otInstance* ot = esp_openthread_get_instance();
+  if (ot == nullptr) return;
+  if (otSrpServerGetState(ot) != OT_SRP_SERVER_STATE_DISABLED) return;
+  otSrpServerSetEnabled(ot, true);
+  ESP_LOGI(kTag, "the SRP server is enabled (it starts once the network data carries our entry)");
+}
 #endif
 
 // Bring the network up: restore the dataset we know (or form a new one),
@@ -623,6 +659,12 @@ void thread_bring_up() {
   otIp6SetSlaacEnabled(ot, true);
   ESP_LOGI(kTag, "OpenThread SLAAC module: %s",
            otIp6IsSlaacEnabled(ot) ? "on" : "off");
+#ifdef KS_COMMISSIONER
+  // The SRP server — BEFORE the Thread role comes up. See srp_server_enable():
+  // it needs the network data of an attached device, and enabling it later
+  // leaves it waiting for an event that has already passed.
+  srp_server_enable();
+#endif
   if (otThreadSetEnabled(ot, true) != OT_ERROR_NONE) {
     ESP_LOGE(kTag, "could not enable the Thread role");
     return;
@@ -1305,12 +1347,35 @@ static int cmd_reboot(int, char**) {
   return 0;
 }
 
+#ifndef KS_COMMISSIONER
+// `swap` — boot into the other OTA slot (the commissioner's image) and back.
+//
+// Normally the brain does this: it sends MatterPair, the server image saves
+// the payload in NVS and swaps. On the bench the brain is often not there,
+// and the swap itself is worth being able to do by hand.
+static int cmd_swap(int, char**) {
+  printf("Switching to the other OTA slot (the commissioner's image) and rebooting...\n");
+  vTaskDelay(pdMS_TO_TICKS(200));
+  if (!image_slots::switch_to_other()) {
+    printf("There is no image in the other slot.\n");
+    return 1;
+  }
+  return 0;
+}
+#endif
+
+#ifndef KS_COMMISSIONER
 // `mdns` — the state of the two halves of the SRP→LAN reflection: the mDNS
 // responder (what the LAN sees) and the Thread SRP server (where the mesh
 // devices register). See firmware/thread-c6/main/mdns_probe.cpp.
+//
+// The server image only: the commissioner image has no mDNS component (there
+// is nothing to reflect — it only asks questions), and the probe reads the
+// responder's tables.
 static int cmd_mdns(int, char**) {
   return mdns_probe::print();
 }
+#endif
 
 // `heap` — how much RAM is free right now, the smallest largest-free-block we have
 // seen since boot, and the biggest chunk the allocator can still hand out. The
@@ -1427,8 +1492,12 @@ static void start_console() {
                                                         nullptr, cmd_heap, nullptr, nullptr},
       {"status",       "Show uptime, boot_id and why the last boot ended",
                                                         nullptr, cmd_status, nullptr, nullptr},
+#ifndef KS_COMMISSIONER
       {"mdns",         "Show the mDNS responder and the Thread SRP server", nullptr, cmd_mdns,
        nullptr, nullptr},
+      {"swap",         "Boot into the other OTA slot (the commissioner's image)", nullptr, cmd_swap,
+       nullptr, nullptr},
+#endif
   };
   for (const auto& c : cmds) esp_console_cmd_register(&c);
 #if defined(CHIP_HAVE_CONFIG_H) && !defined(KS_COMMISSIONER)

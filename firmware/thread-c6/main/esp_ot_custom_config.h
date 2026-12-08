@@ -19,6 +19,11 @@
  * Upstream builds the Border Router the same way:
  * openthread/examples/config/ot-core-config-check-size-br.h has
  * OPENTHREAD_CONFIG_IP6_SLAAC_ENABLE 1.
+ *
+ * The rest of the configuration is per image: the server image is a Border
+ * Router (the IDF's own header brings the SRP and DNS-SD servers with it),
+ * the commissioner's image is a plain node that still needs the SRP and DNS-SD
+ * servers — see esp_ot_config_commissioner.h.
  */
 #pragma once
 

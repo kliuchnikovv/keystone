@@ -2447,6 +2447,84 @@ ANSWER from 192.168.0.201 len=106   ← PTR _matter._tcp.local
 маршрутизировать в mesh ⇒ **CASE-сессия от мозга к устройству не дойдёт**, даже
 когда адрес найден. Отдельная работа.
 
+### Почему CASE не поднимается: адрес ищет тот, кого в сети нет (08.12.2026)
+
+Разбор по исходникам CHIP и OpenThread (не по догадкам) дал **полную** картину
+того, почему `FindOperationalForStayActive` падает с `CHIP_ERROR_NO_CONNECTION`.
+
+**Как CHIP ищет операционный адрес.**
+
+```
+AutoCommissioner: CommissioningStage::kFindOperationalForStayActive
+  → CHIPDeviceController.cpp:3910
+      CASESessionMgr()->FindOrEstablishSession(scopedPeerId, ...)
+  → AddressResolve_DefaultImpl.cpp:201  Resolver::LookupNode()
+      Dnssd::Resolver::Instance().ResolveNodeId(peerId)
+  → Resolver_ImplMinimalMdns.cpp
+      имя: <node-id>._matter._tcp.local   (kOperationalServiceName + kLocalDomain)
+      GlobalMinimalMdnsServer::Server().BroadcastUnicastQuery(packet, 5353)
+```
+
+Последняя строка — ключевая: запрос уходит **в сеть, через UDP-транспорт
+CHIP'а**, а не в LAN. В образе комиссионера этот транспорт — **Thread**.
+
+**Кто должен ответить.** Ответить может только **DNS-SD сервер в сети**, а в
+Thread он — часть **SRP-сервера** OpenThread. То есть:
+
+```
+комиссионер (узел Thread)  ──mDNS: "<node-id>._matter._tcp.local"?──►  сеть
+                                                              │
+                                            нужен SRP/DNS-SD сервер
+```
+
+**А SRP-сервера в сети нет.** `CONFIG_OPENTHREAD_BORDER_ROUTER=y` включает
+три разные вещи сразу (`openthread-core-esp32x-ftd-config.h`):
+
+```c
+#if CONFIG_OPENTHREAD_BORDER_ROUTER
+  #define OPENTHREAD_CONFIG_BORDER_ROUTING_ENABLE 1
+  #define OPENTHREAD_CONFIG_SRP_SERVER_ENABLE       1
+  #define OPENTHREAD_CONFIG_DNSSD_SERVER_ENABLE      1
+#endif
+```
+
+В образе комиссионера флаг снят (BR требует backbone, а Wi-Fi-стек ~0.7 МБ в
+слот 1.875 МБ не влезает) ⇒ **нет ни SRP-сервера, ни DNS-SD-сервера** ⇒
+запрос остаётся без ответа ⇒ `CHIP_ERROR_NO_CONNECTION` мгновенно.
+
+**Внутри OpenThread эти три вещи независимы.** SRP-сервер упоминает
+border-routing ровно в одном месте — режим авто-включения
+(`core/net/srp_server.cpp`, `SetAutoEnableMode`), а DNS-SD-сервер не упоминает
+его **вообще** (`grep BORDER_ROUTING src/core/net/dnssd_server.cpp` — пусто).
+Значит SRP и DNS-SD серверы можно оставить **без BR**: без Wi-Fi, без border
+routing, без OMR-префикса.
+
+**Починка:** свой заголовок конфигурации OpenThread для образа комиссионера
+(`main/esp_ot_config_commissioner.h`):
+
+```c
+#define OPENTHREAD_CONFIG_SRP_SERVER_ENABLE  1
+#define OPENTHREAD_CONFIG_DNSSD_SERVER_ENABLE 1
+```
+
+(в серверном образе их определяет IDF — там `#ifndef`-guards, так что
+определения не конфликтуют), и SRP-сервер поднимается вручную
+(`otSrpServerSetEnabled(ot, true)`) — в образе с BR это делает
+`esp_openthread_srp_server_init()`, а здесь его нет.
+
+**Чего это не решает — и это надо понимать.** База SRP-сервера живёт **в
+RAM**: сохраняется только порт (`Settings::SrpServerInfo` в
+`core/net/srp_server.cpp`), а хосты и сервисы — нет. То есть:
+
+* устройство зарегистрировало свой `_matter._tcp` у SRP-сервера **серверного**
+  образа ⇒ запись **потеряна** при смене образа;
+* устройство должно **зарегистрироваться заново** — а sleepy-датчик делает
+  это не сразу (он просыпается, обновляет регистрацию, и до этого момента
+  ответа на mDNS-запрос не будет).
+
+Значит попытка комиссионинга должна **ждать регистрации устройства**, а не
+сразу садиться за CASE.
+
 
 **Проверить на стенде:** `pair 4660 39441506 569` в образе комиссионера, потом
 `thread` в его консоли — `children=1`; дальше в логе CHIP'а должно быть
