@@ -64,7 +64,18 @@ CONFIG_MBEDTLS_ECJPAKE_C=y
 # mDNS on the backbone: the BR publishes the SRP services reflected from
 # Thread so the CHIP commissioner on the brain can find them. Multiple instance
 # support: the OT BR registers its own records alongside anything else we add.
-CONFIG_MDNS_MAX_INTERFACES=2
+#
+# MDNS_MAX_INTERFACES counts the interfaces the responder can serve, and the
+# component's own table holds one entry per *enabled* predefined interface
+# (STA, AP, ETH). With three of them enabled and only two slots, the table's
+# initializer writes past the end of the array — the third entry lands in
+# whatever follows it in .bss, and the array's contents are nonsense. The
+# chip has no Ethernet and runs no access point, so the honest setting is one
+# interface (the Wi-Fi STA) and one slot.
+CONFIG_MDNS_MAX_INTERFACES=1
+CONFIG_MDNS_PREDEF_NETIF_STA=y
+# CONFIG_MDNS_PREDEF_NETIF_AP is not set
+# CONFIG_MDNS_PREDEF_NETIF_ETH is not set
 CONFIG_MDNS_MULTIPLE_INSTANCE=y
 
 # System event loop task needs more stack: Wi-Fi + lwIP + OT events share it.

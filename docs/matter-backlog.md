@@ -2302,6 +2302,152 @@ thread-c6: Border Router is up (SRP server + DNS-SD + border routing)
 правда: сеть есть, а операционного доступа (прочитать с датчика температуру)
 пока нет. Пока CASE не работает, хаб не сможет читать с датчика температуру.
 
+### Разбор отражения SRP→LAN: где именно оно ломается (08.12.2026)
+
+Разбор сделан по **исходникам и по железу**, а не по догадкам. Механизм
+отражения в ESP-IDF такой:
+
+```
+Thread-устройство                наш чип (thread-c6)                     LAN
+─────────────────                ────────────────────                    ───
+регистрирует _matter._tcp  ──►  SRP-сервер OpenThread
+в Thread-SRP                          │
+                                     │ otSrpServerSetServiceUpdateHandler
+                                     ▼
+                              handle_service_update()   (esp_openthread_srp_server.c)
+                                     │
+                                     │ mdns_service_add_for_host(instance,
+                                     │      "_matter", "_tcp", hostname, port, txt)
+                                     ▼
+                              espressif/mdns — отвечает на 224.0.0.251:5353
+```
+
+То есть **код отражения в IDF есть и он наш** — от нас зависит, чтобы он
+сработал. Что показал стенд:
+
+**1. Ответчика mDNS в LAN нет вообще.** Мультикаст-запрос с LAN
+(`_matter._tcp.local`, `_meshcop._tcp.local`, `keystone-br.local`) не даёт от
+нашего BR (`192.168.0.201`) **ни одного ответа**. На этом же чипе работает и
+Matter-аксессуар CHIP, он тоже публикует `_matter._tcp` — и его в LAN тоже
+нет. Два независимых публикатора, оба не видны ⇒ дело **не** в SRP, а в самом
+ответчике mDNS.
+
+**2. Счётчики Border Router'а показывают, что RS не уходит.**
+
+```
+br ra: tx_ok=0 tx_fail=0  rs: rx=0 tx_ok=0 tx_fail=1  ra_rx=1
+omr in netdata:    NO (the LAN cannot route into the mesh)
+```
+
+`Failed to send ND6 message` ⇒ `Failed to send RS 1/3`. Разбор исходников
+показывает путь: `RxRaTracker::RsSender::SendRs()` → `InfraIf::Send()` →
+`esp_openthread_nd6.c` → `icmp6_raw_send()` → `infra_if_raw_send_task()` →
+`raw_sendto()` **на backbone-netif'е**. `raw_sendto()` возвращает ошибку, когда
+lwIP не может выбрать адрес источника для `ff02::2`.
+
+**3. Найден дефект в конфиге mDNS — `CONFIG_MDNS_MAX_INTERFACES=2` при трёх
+включённых `CONFIG_MDNS_PREDEF_NETIF_{STA,AP,ETH}=y`.** Таблица компонента
+объявлена так:
+
+```c
+static mdns_interfaces_t s_esp_netifs[MDNS_MAX_INTERFACES] = {
+    { .predefined = true, .netif = NULL, .predef_if = MDNS_IF_STA, ... },
+    { .predefined = true, .netif = NULL, .predef_if = MDNS_IF_AP,  ... },
+    { .predefined = true, .netif = NULL, .predef_if = MDNS_IF_ETH, ... },
+};
+```
+
+Три инициализатора в массив из **двух** элементов ⇒ запись за пределы массива,
+и содержимое таблицы — мусор. У чипа нет Ethernet и нет точки доступа, так
+что честная настройка — одна подынтерфейсная запись (Wi-Fi STA) и один слот.
+**Починено:** `CONFIG_MDNS_MAX_INTERFACES=1`, `PREDEF_NETIF_AP` и
+`PREDEF_NETIF_ETH` выключены.
+
+**4. Ошибка, которую я выдвинул и снял: «второй `mdns_init()` ломает CHIP».**
+`mdns_init()` **идемпотентен** (`if (mdns_priv_is_server_init()) return ESP_OK;`),
+так что CHIP's `EspDnssdInit()` получает `ESP_OK` и его DNS-SD в порядке.
+Гипотеза была неверной — проверено по исходнику, а не оставлено на веру.
+
+**5. Порядок событий тоже подозрителен, но не доказан.** `IP_EVENT_STA_GOT_IP`
+приходит на 1.2 с **раньше** `mdns_init()` (на 1.3 с), а обработчик
+`handle_system_event_for_preset()` начинает с
+`if (!mdns_priv_is_server_init()) return;` — то есть событие, случившееся до
+`mdns_init()`, теряется. Спасает только то, что `mdns_priv_netif_init()` сам
+находит STA-netif с готовым адресом и включает PCB.
+
+**Диагностика на стенде.** Чтобы отличить «ответчик не поднят» от «устройство
+не зарегистрировалось», добавлена консольная команда `mdns`
+(`firmware/thread-c6/main/mdns_probe.cpp`): она печатает состояние ответчика
+(поднят ли, какие сервисы в нём, и разрешается ли собственное имя — это
+проверка «ответчик вообще в эфире») и состояние SRP-сервера OpenThread
+(зарегистрировал ли кто-нибудь хост и сервисы). Плюс включён
+`CONFIG_MDNS_ENABLE_DEBUG_PRINTS`, чтобы сами mDNS-пакеты были видны в логе.
+
+### Проблема B: ответчик mDNS не отвечает — причина и починка (08.12.2026)
+
+**Коротко:** `CONFIG_MDNS_MAX_INTERFACES=2` при трёх включённых
+`CONFIG_MDNS_PREDEF_NETIF_{STA,AP,ETH}` ⇒ инициализатор таблицы интерфейсов
+писал **три** записи в массив из **двух** элементов. Ответчик в эфир не выходил
+вовсе. После починки (`CONFIG_MDNS_MAX_INTERFACES=1`, `PREDEF_NETIF_AP` и
+`PREDEF_NETIF_ETH` выключены) **BR отвечает на mDNS-запросы из LAN** — и
+`_matter._tcp.local` в том числе, а это ровно то, что ищет CHIP-комиссионер.
+
+**Доказательство на стенде** (запрос с ноутбука в LAN, `192.168.0.201` — наш
+BR):
+
+```
+ANSWER from 192.168.0.201 len=358   ← PTR _meshcop._udp.local
+ANSWER from 192.168.0.201 len=343   ← PTR _matterc._udp.local
+ANSWER from 192.168.0.201 len=106   ← PTR _matter._tcp.local
+```
+
+**Как это было найдено.** Три грабли, на которые стоит потратить время:
+
+1. **Мой первый тестовый запрос был неправильным.** Я собрал mDNS-пакет с
+   14-байтовым заголовком (id + flags + пять счётчиков), а заголовок DNS —
+   **12 байт** (`MDNS_HEAD_LEN` в `mdns_private.h`). Чип принимал такой пакет
+   и печатал `Q: ... 0000 0008` — «имя не разобралось». **Выглядело как дефект
+   чипа, а это был дефект теста.** Правильный заголовок:
+   `struct.pack(">HHHHHH", 0, 0, 1, 0, 0, 0)` — 12 байт, qdcount=1.
+
+2. **Ответчик mDNS отвечает только на *сервисные* запросы.** Запрос на
+   собственное имя (`BA8A72D295ED0668.local`, тип A/AAAA) он **не отвечает
+   никогда**. Причина — **баг в самом компоненте `espressif/mdns`**
+   (`mdns_receive.c`, функция `is_ours()`):
+
+   ```c
+   if (mdns_utils_str_null_or_empty(name->service) && mdns_utils_str_null_or_empty(name->proto)) {
+       if (!mdns_utils_str_null_or_empty(name->host)
+               && !mdns_utils_str_null_or_empty(mdns_priv_get_global_hostname())   // ← !!
+               && mdns_utils_hostname_is_ours(name->host)) {
+           return true;
+       }
+   ```
+
+   Условие требует, чтобы **глобальное имя хоста было пустым**, тогда как
+   `mdns_utils_hostname_is_ours()` внутри проверяет ровно обратное — что оно
+   **задано** и совпадает. Два взаимоисключающих требования ⇒ запрос на имя
+   хоста не «наш» ⇒ ответа нет. Проверено и на **текущем** master
+   `espressif/esp-protocols` — баг там до сих пор.
+
+   **На задачу это не влияет:** CHIP ищет `<node-id>._matter._tcp.local`, а это
+   *сервисный* запрос (PTR), и он проходит по другой ветке. Но «разрешить
+   собственное имя» нельзя — отсюда и сообщение диагностики «own name does
+   NOT resolve».
+
+3. **Второй `mdns_init()` CHIP'а — не проблема.** Гипотеза «CHIP ломает mDNS
+   вторым вызовом `mdns_init()`» **снята по исходнику**: `mdns_init()`
+   идемпотентен (`if (mdns_priv_is_server_init()) return ESP_OK;`), так что
+   CHIP's `EspDnssdInit()` получает `ESP_OK` и его DNS-SD в порядке. Выдвигать
+   гипотезу — дёшево, проверять по исходнику — обязательно.
+
+**Что осталось.** `Failed to send RS 1/3` / `Failed to send ND6 message` — это
+отдельная вещь: BR не отправляет Router Solicitation, и **OMR-префикс не
+попадает в network data** (`omr in netdata: NO`). Следствие: LAN не умеет
+маршрутизировать в mesh ⇒ **CASE-сессия от мозга к устройству не дойдёт**, даже
+когда адрес найден. Отдельная работа.
+
+
 **Проверить на стенде:** `pair 4660 39441506 569` в образе комиссионера, потом
 `thread` в его консоли — `children=1`; дальше в логе CHIP'а должно быть
 `FindOperationalForStayActive` → `Success`, а не `Device connection failed`.

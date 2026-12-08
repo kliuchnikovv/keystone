@@ -74,6 +74,21 @@ else()
     # radio for both, so the server image has to tell the arbiter about the
     # 802.15.4 radio before the Thread role comes up.
     list(APPEND KS_REQUIRES esp_wifi esp_coex)
+    # The mDNS component: the responder that publishes the reflected SRP
+    # records onto the LAN. The diagnostic (mdns_probe.cpp) also reads the
+    # component's private headers — the service list and the responder's
+    # state are not reachable through the public API, and they are exactly
+    # what has to be seen to tell "the responder is down" from "the device
+    # never registered".
+    list(APPEND KS_REQUIRES mdns)
+    list(APPEND KS_SRCS "mdns_probe.cpp")
+    # The mDNS component's private headers (the service list, the responder's
+    # state). idf_component_get_property() cannot be used here: it is called
+    # while the requirements are being computed, and the component is not
+    # registered yet. The path is the component's own directory, which the
+    # component manager resolves from the managed_components folder.
+    list(APPEND KS_PRIV_INCLUDES
+         "${CMAKE_CURRENT_LIST_DIR}/../managed_components/espressif__mdns/private_include")
 endif()
 
 idf_component_register(SRCS ${KS_SRCS}

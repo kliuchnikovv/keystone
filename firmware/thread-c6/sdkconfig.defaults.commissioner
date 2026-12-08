@@ -81,7 +81,16 @@ CONFIG_LWIP_HOOK_IP6_INPUT_DEFAULT=y
 # mDNS is the Border Router's reflector ("_meshcop", the SRP records of the
 # Thread devices). Without the BR there is nothing to reflect, so the mdns
 # component has no business in the image.
+#
+# The interface count matters even here: the component's table holds one entry
+# per *enabled* predefined interface, so a count smaller than the number of
+# enabled ones makes the initializer write past the end of the array (that is
+# what kept the server image's responder off the wire — see
+# sdkconfig.defaults.esp32c6).
 CONFIG_MDNS_MAX_INTERFACES=1
+CONFIG_MDNS_PREDEF_NETIF_STA=y
+# CONFIG_MDNS_PREDEF_NETIF_AP is not set
+# CONFIG_MDNS_PREDEF_NETIF_ETH is not set
 
 # --- Matter: the controller, not the server ---
 CONFIG_ENABLE_CHIP_CONTROLLER_BUILD=y

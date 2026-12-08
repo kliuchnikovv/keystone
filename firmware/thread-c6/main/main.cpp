@@ -72,6 +72,7 @@
 #include "esp_ota_sink.hpp"
 #include "esp_uart_link.hpp"
 #include "image_slots.hpp"
+#include "mdns_probe.hpp"
 #include "nvs_boot_id.hpp"
 #include "pending_commission.hpp"
 #include "core/ota_receiver.hpp"
@@ -1304,6 +1305,13 @@ static int cmd_reboot(int, char**) {
   return 0;
 }
 
+// `mdns` — the state of the two halves of the SRP→LAN reflection: the mDNS
+// responder (what the LAN sees) and the Thread SRP server (where the mesh
+// devices register). See firmware/thread-c6/main/mdns_probe.cpp.
+static int cmd_mdns(int, char**) {
+  return mdns_probe::print();
+}
+
 // `heap` — how much RAM is free right now, the smallest largest-free-block we have
 // seen since boot, and the biggest chunk the allocator can still hand out. The
 // C6 has no PSRAM, so one number set is enough. Used to answer "can Matter
@@ -1419,6 +1427,8 @@ static void start_console() {
                                                         nullptr, cmd_heap, nullptr, nullptr},
       {"status",       "Show uptime, boot_id and why the last boot ended",
                                                         nullptr, cmd_status, nullptr, nullptr},
+      {"mdns",         "Show the mDNS responder and the Thread SRP server", nullptr, cmd_mdns,
+       nullptr, nullptr},
   };
   for (const auto& c : cmds) esp_console_cmd_register(&c);
 #if defined(CHIP_HAVE_CONFIG_H) && !defined(KS_COMMISSIONER)
