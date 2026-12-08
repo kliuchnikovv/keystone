@@ -11,7 +11,8 @@ using namespace hubproto;
 TEST_CASE("IDENTIFY sits at its documented code") {
   CHECK(static_cast<std::uint8_t>(MsgType::Identify) == 0x64);
   CHECK(is_known_type(0x64));
-  CHECK_FALSE(is_known_type(0x65));
+  // 0x65 is MatterCancel, so the first truly unknown code above Identify is 0x66.
+  CHECK_FALSE(is_known_type(0x66));
 }
 
 TEST_CASE("IDENTIFY carries the IdentifyTime and round-trips") {

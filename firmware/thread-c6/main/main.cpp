@@ -73,6 +73,7 @@
 #include "esp_uart_link.hpp"
 #include "image_slots.hpp"
 #include "nvs_boot_id.hpp"
+#include "pending_commission.hpp"
 #include "core/ota_receiver.hpp"
 #include "crypto_selftest.hpp"
 #include "core/uart_transport.hpp"
@@ -103,7 +104,10 @@ const char* kTag = "thread-c6";
 
 constexpr int kUartTxGpio = 5;
 constexpr int kUartRxGpio = 4;
-constexpr std::uint8_t kOwnChipId = 0x02;
+// This co-processor's own id, from the shared protocol layer: the brain
+// routes the frames it sends by it, and the Matter pseudo-chip (0x03) lives
+// on this same link.
+constexpr std::uint8_t kOwnChipId = hubproto::kChipIdThread;
 
 // UartTransport::publish uses one shared encode buffer, but we publish from the
 // main loop and from the UART RX task (OTA acks) — serialize it.
@@ -1026,6 +1030,20 @@ void on_bus_message(void* /*ctx*/, const hubproto::Header& h,
         g_bus->publish(header(hubproto::MsgType::Declare, kOwnChipId), sbuf, sr.len);
       }
       g_bus->publish(header(hubproto::MsgType::DeclareEnd), nullptr, 0);
+#ifdef KS_COMMISSIONER
+      // A QUERY for the Matter pseudo-chip (0x03) is the core asking the
+      // commissioner to declare its nodes again — it happens whenever the core
+      // starts a fresh declaration cycle (a reboot of the chip, a QUERY from
+      // the heartbeat). The commissioner is the only one that knows the
+      // entities, so it has to answer.
+      //
+      // This was missing: the pseudo-chip never answered, so every Matter
+      // device the hub had commissioned vanished from the app as soon as the
+      // core cleared the chip's entities — and never came back.
+      if (h.chip_id == commissioner::kChipId) {
+        commissioner::republish();
+      }
+#endif
       return;
     }
     case hubproto::MsgType::ThreadDatasetReq: {
@@ -1080,22 +1098,130 @@ void on_bus_message(void* /*ctx*/, const hubproto::Header& h,
       }
       commissioner::mode_commission(view.kind, view.bytes, view.len);
 #else
-      // We do not commission Matter devices in this image — the CHIP stack is
-      // gone from it. Say so at once instead of letting the brain wait a
-      // minute for an answer that will never come. The commissioner image
-      // (the other OTA slot) does this job.
-      hubproto::MatterResult res{};
-      res.state = hubproto::MatterState::Failed;
-      res.code = hubproto::MatterCode::Unsupported;
-      res.entity_id = 0;
-      std::uint8_t buf[16];
-      auto r = hubproto::encode_matter_result(res, buf, sizeof(buf));
-      if (r.ok) {
-        g_bus->publish(header(hubproto::MsgType::MatterResult), buf, r.len);
+      // The server image has no CHIP controller — the commissioner image
+      // (the other OTA slot) does. Save the payload the brain just handed us
+      // in NVS, so the commissioner picks it up after the swap, and switch
+      // to that slot. Both actions can fail, in which case we tell the brain
+      // what happened instead of letting it wait for an answer that will
+      // never come.
+      hubproto::MatterPairView view{};
+      if (!hubproto::decode_matter_pair(payload, len, view)) {
+        ESP_LOGW(kTag, "the brain sent a %u-byte commissioning request that does not parse",
+                 static_cast<unsigned>(len));
+        return;
       }
-      ESP_LOGW(kTag, "the brain asked us to commission a Matter device — this image cannot");
+      auto send_result = [&](hubproto::MatterState state, hubproto::MatterCode code) {
+        hubproto::MatterResult res{};
+        res.state = state;
+        res.code = code;
+        res.entity_id = 0;
+        std::uint8_t rbuf[16];
+        const auto r = hubproto::encode_matter_result(res, rbuf, sizeof(rbuf));
+        // The frame must carry the Matter pseudo-chip's id (0x03), NOT this
+        // chip's own id (0x02): the brain routes the commissioning to the
+        // pseudo-chip and accepts its progress reports from exactly that id
+        // (firmware/brain-s3/main/main.cpp: "MatterResult && h.chip_id ==
+        // kMatterChipId"). A report sent as 0x02 is dropped without a word,
+        // and the app sits on "Looking for the device..." until the brain's
+        // own 3-minute deadline expires.
+        //
+        // The commissioner image sends its reports the same way
+        // (commissioner_mode.cpp: matter_header() uses commissioner::kChipId),
+        // so both halves of the attempt speak with one voice.
+        if (r.ok) {
+          hubproto::Header h = header(hubproto::MsgType::MatterResult);
+          h.chip_id = commissioner::kChipId;
+          // The same boot id the pseudo-chip's own frames carry. The core uses
+          // it as its resync primitive: a frame with a different id clears the
+          // chip's entities, so a report that said "boot 0" next to the
+          // commissioner's HELLO ("boot 1") would wipe the entities that were
+          // just declared.
+          h.boot_id = commissioner::kBootId;
+          g_bus->publish(h, rbuf, r.len);
+        }
+      };
+      if (!pending_commission::put(view.kind, view.bytes, view.len)) {
+        ESP_LOGW(kTag, "could not queue the payload — reporting Unsupported to the brain");
+        send_result(hubproto::MatterState::Failed, hubproto::MatterCode::Unsupported);
+        return;
+      }
+      // Tell the brain "I am getting ready" BEFORE the reboot: the brain's
+      // inactivity deadline (3 min) is pushed forward, and the app shows
+      // "scanning" rather than guessing. A reboot that follows this is a
+      // normal part of the attempt.
+      send_result(hubproto::MatterState::Scanning, hubproto::MatterCode::Ok);
+      ESP_LOGI(kTag, "the brain asked us to add a Matter device — swapping to the commissioner image");
+      // Give the frame a moment to drain onto the UART before the reboot.
+      vTaskDelay(pdMS_TO_TICKS(100));
+      if (!image_slots::switch_to_other()) {
+        // The commissioner image is not flashed into the other slot: nothing
+        // to swap to. Drop the queued payload (otherwise a later successful
+        // swap would pick up a stale one) and tell the brain exactly what
+        // happened — which is the same message the old code sent, and the
+        // app already shows "cannot add Matter devices" for it.
+        pending_commission::clear();
+        send_result(hubproto::MatterState::Failed, hubproto::MatterCode::Unsupported);
+        ESP_LOGW(kTag, "no commissioner image in the other OTA slot — this hub cannot add Matter devices");
+      }
+      // esp_restart() does not return. If we get here, it is the failure
+      // branch above and we have already answered.
       return;
 #endif
+    }
+    case hubproto::MsgType::MatterCancel: {
+      // The user left the "Find devices" screen (or the hub gave the attempt
+      // up on its own): the commissioner should stop and swap back to the
+      // server image, so Apple Home does not lose the bridge for longer than
+      // necessary. The server image has nothing to stop — if there is a
+      // payload queued for the next boot, drop it, so a swap triggered by
+      // some earlier action does not kick off a stale commissioning.
+#ifdef KS_COMMISSIONER
+      commissioner::mode_cancel();
+#else
+      pending_commission::clear();
+      ESP_LOGI(kTag, "matter cancel: dropped the queued payload (if any)");
+#endif
+      return;
+    }
+    case hubproto::MsgType::Command: {
+      // A COMMAND from the brain. Two kinds travel this way:
+      //
+      //  * a chip-meta command — the console's `unpair`/`identify` and the
+      //    app's "Remove device": entity_id 0 (the chip itself) and the body
+      //    {0, 0, attr(u8), arg_lo(u8), arg_hi(u8)}. The commissioner is the
+      //    Matter side of the hub, so it takes the device out of the fabric.
+      //  * a command for a Matter entity — entity_id is the entity and the
+      //    body starts with the same id (encode_command()).
+      //
+      // The first kind used to fall into `default:` and vanish: the person
+      // pressed "Remove device" in the app and nothing happened.
+      const bool is_meta = hubproto::is_chip_meta(h.entity_id, payload, len);
+      if (is_meta) {
+        std::uint8_t attr = 0;
+        std::uint16_t arg = 0;
+        if (!hubproto::decode_chip_meta(payload, len, attr, arg)) {
+          ESP_LOGW(kTag, "the brain sent a chip-meta command of %u byte(s) that does not parse",
+                   static_cast<unsigned>(len));
+          return;
+        }
+#ifdef KS_COMMISSIONER
+        commissioner::meta(attr, arg);
+#else
+        // This image is the Thread border router: it has no CHIP controller,
+        // so it cannot take a device out of a fabric. Say so instead of
+        // letting the request disappear.
+        ESP_LOGW(kTag, "the brain asked for a Matter meta op (%u) — this image has no commissioner",
+                 static_cast<unsigned>(attr));
+#endif
+        return;
+      }
+#ifdef KS_COMMISSIONER
+      if (!commissioner::command(h.seq, payload, len)) {
+        ESP_LOGW(kTag, "the command for entity 0x%04x did not reach the commissioner",
+                 static_cast<unsigned>(h.entity_id));
+      }
+#endif
+      return;
     }
     case hubproto::MsgType::Declare:
     case hubproto::MsgType::State:

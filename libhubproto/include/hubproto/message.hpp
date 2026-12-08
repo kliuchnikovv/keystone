@@ -49,6 +49,13 @@ enum class MsgType : std::uint8_t {
   // but cannot reach the device; the brain can — Zigbee through the
   // coordinator, Matter through its own commissioner. See payload.hpp.
   Identify = 0x64,  // chip→brain   header.entity_id = the entity; payload = IdentifyTime, seconds
+  // The user left the "Find devices" screen (or the hub gives the attempt up):
+  // the commissioner has to stop whatever it is doing and switch back to the
+  // server image, so Apple Home does not lose the bridge for longer than
+  // necessary. The server image ignores the message (there is nothing to stop),
+  // the commissioner marks the attempt as over, which triggers the usual
+  // 8-second return to the server image (see commissioner_mode.cpp).
+  MatterCancel = 0x65,  // brain→chip   empty payload
 };
 
 // Reserved identities (SPEC §4.2).

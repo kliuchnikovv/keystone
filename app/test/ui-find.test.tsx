@@ -228,7 +228,12 @@ describe('Find devices', () => {
     await openSearch();
     expect(await screen.findByText(/Put the device in pairing mode/)).toBeTruthy();
     expect(hub.pairCalls).toEqual([120]);
-    expect(secondsLeft()).toBe(120);
+    // The window is two minutes long. The countdown is rounded down, so the
+    // first reading is 120 or 121 seconds depending on where in the second the
+    // screen happened to be rendered — asking for the exact value made this
+    // test fail now and then for no reason at all.
+    expect(secondsLeft()).toBeGreaterThanOrEqual(120);
+    expect(secondsLeft()).toBeLessThanOrEqual(121);
     // The clock runs.
     await waitFor(() => expect(secondsLeft()).toBeLessThan(120), { timeout: 4000 });
     // A device joins: it shows up with the way to make sure it is the right one.
@@ -284,6 +289,29 @@ describe('Find devices', () => {
     fireEvent.click(screen.getByLabelText('Back'));
     await waitFor(() => expect(screen.queryByText('Find devices')).toBeNull());
     expect(screen.getByLabelText('Add a device')).toBeTruthy();
+  });
+
+  it('cancels an attempt that was still running when the person leaves', async () => {
+    // Walking away during the attempt tells the hub to drop it, so the Matter
+    // chip can swap back to the server image and Apple Home regains the bridge
+    // right away.
+    radio.push(matterDevice('close', -50, 2222, 'manufacturer'));
+    await openSearch();
+    fireEvent.click(await screen.findByLabelText('Add to the hub'));
+    await screen.findByText('The hub is adding the device');
+    expect(hub.matterCancelCalls).toBe(0);
+    fireEvent.click(screen.getByLabelText('Back'));
+    await waitFor(() => expect(screen.queryByText('Find devices')).toBeNull());
+    await waitFor(() => expect(hub.matterCancelCalls).toBe(1));
+  });
+
+  it('does not cancel when there is nothing running', async () => {
+    // Just looking around and leaving must not hit the Matter chip — a swap
+    // for nothing would cost Apple Home the bridge for no good reason.
+    await openSearch();
+    fireEvent.click(screen.getByLabelText('Back'));
+    await waitFor(() => expect(screen.queryByText('Find devices')).toBeNull());
+    expect(hub.matterCancelCalls).toBe(0);
   });
 });
 

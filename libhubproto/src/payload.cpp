@@ -642,4 +642,37 @@ bool decode_identify(const std::uint8_t* in, std::size_t len,
   return true;
 }
 
+// ---- chip meta --------------------------------------------------------------
+
+EncodeResult encode_chip_meta(std::uint8_t attr, std::uint16_t arg, std::uint8_t* out,
+                               std::size_t cap) noexcept {
+  if (out == nullptr || cap < kChipMetaPayloadSize) return {false, 0};
+  // The first two bytes are the entity id of the body — zero, because a
+  // chip-meta command is about the chip, not about an entity.
+  out[0] = 0;
+  out[1] = 0;
+  out[2] = attr;
+  out[3] = static_cast<std::uint8_t>(arg & 0xFF);
+  out[4] = static_cast<std::uint8_t>((arg >> 8) & 0xFF);
+  return {true, kChipMetaPayloadSize};
+}
+
+bool is_chip_meta(std::uint16_t entity_id, const std::uint8_t* payload,
+                  std::size_t len) noexcept {
+  if (entity_id != kSelfEntityId) return false;
+  if (payload == nullptr || len < 3) return false;
+  // The body's own entity id must be zero as well: a command for a real
+  // entity carries that entity's id there.
+  return payload[0] == 0 && payload[1] == 0;
+}
+
+bool decode_chip_meta(const std::uint8_t* in, std::size_t len, std::uint8_t& attr,
+                      std::uint16_t& arg) noexcept {
+  if (!is_chip_meta(kSelfEntityId, in, len)) return false;
+  if (len < kChipMetaPayloadSize) return false;
+  attr = in[2];
+  arg = static_cast<std::uint16_t>(in[3] | (in[4] << 8));
+  return true;
+}
+
 }  // namespace hubproto

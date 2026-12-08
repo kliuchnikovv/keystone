@@ -52,6 +52,15 @@ COMMISSIONER = "commissioner-c6"
 CTRL_APPS = (BRAIN, COMMISSIONER)
 ALL = (BRAIN, BRIDGE, COMMISSIONER)
 
+# The apps that link the CHIP controller *in this build*. The co-processor's
+# commissioner image is the thread-c6 app built with --commissioner: it runs the
+# very same controller as the brain, so it wants the very same controller
+# patches (the PSRAM move is a no-op on the C6, but the nimble backend fixes
+# are not — they are what keeps the BLE connection alive long enough for
+# PASE to happen).
+if COMMISSIONER_MODE and APP == BRIDGE:
+    CTRL_APPS = CTRL_APPS + (BRIDGE,)
+
 # --- 1) missing using-declaration in the pairing command -------------------
 #
 # esp_matter_controller_pairing_command.cpp in release/v1.6 uses the bare name
@@ -114,6 +123,99 @@ MTU_NEW = """    rc = ble_gattc_exchange_mtu(gapEvent->connect.conn_handle, NULL
         // tore the connection down before the commissioner could start PASE.
         ESP_LOGW(TAG, "ble_gattc_exchange_mtu failed: %d (keeping the connection)", rc);
     }
+"""
+
+# --- 9) the BLE scan must say what it saw (and that it ended) ----------------
+#
+# Two things are invisible in the log, and both of them are exactly what a
+# commissioning attempt hangs on:
+#
+#  a) The advertisement the scanner received. Upstream logs it with
+#     ESP_LOG_BUFFER_HEX (DEBUG level), so on a build with the default log
+#     level the scanner is silent — there is no way to tell "the radio heard
+#     nothing" from "the radio heard something the filter threw away". The
+#     filter itself is strict (it wants the 0xFFF6 service data with at
+#     least 11 bytes of it), so "threw it away" is a real possibility.
+#
+#  b) The end of the scan window. `BLE_GAP_EVENT_DISC_COMPLETE` clears the
+#     scanning flag but does NOT tell the delegate that the scan is over —
+#     only StopScan() does that. So when the 60-second window expires with
+#     no device in sight, the commissioner never hears about it: no
+#     OnConnectionError, no OnPairingComplete, and the attempt stays
+#     "running" forever. The next attempt then fails with "busy", and the
+#     app sits on "Looking for the device..." until the hub's own timeout.
+#
+# So: log the advertisement at INFO, and report the end of the window.
+#
+# The scan's end is reported the way a failed connection is reported, so
+# that the pairing delegate's own error path runs (that is the path that
+# ends the attempt and tells the hub why).
+SCANNER_CPP = (ROOT / "connectedhomeip/connectedhomeip/src/platform/ESP32/nimble/"
+               "ChipDeviceScanner.cpp")
+SCAN_ADV_OLD = """    case BLE_GAP_EVENT_DISC: {
+        /* Try to connect to the advertiser if it looks interesting. */
+        ESP_LOG_BUFFER_HEX("BLE Scanner", event->disc.data, event->disc.length_data);
+        scanner->ReportDevice(event->disc.data, event->disc.length_data, event->disc.addr);
+        return 0;
+    }
+"""
+SCAN_ADV_NEW = """    case BLE_GAP_EVENT_DISC: {
+        /* Try to connect to the advertiser if it looks interesting. */
+        // keystone: at INFO, not DEBUG — this is the only way to tell
+        // "the radio heard nothing" from "the radio heard something the
+        // filter dropped", and on the commissioning path those two look
+        // exactly the same from the outside.
+        ESP_LOGI("BLE Scanner", "advertisement (%u bytes):", (unsigned) event->disc.length_data);
+        ESP_LOG_BUFFER_HEX("BLE Scanner", event->disc.data, event->disc.length_data);
+        scanner->ReportDevice(event->disc.data, event->disc.length_data, event->disc.addr);
+        return 0;
+    }
+"""
+SCAN_DONE_OLD = """    case BLE_GAP_EVENT_DISC_COMPLETE: {
+        scanner->mIsScanning = false;
+        return 0;
+    }
+"""
+SCAN_DONE_NEW = """    case BLE_GAP_EVENT_DISC_COMPLETE: {
+        scanner->mIsScanning = false;
+        // keystone: the scan window is over and the delegate was not told.
+        // Without this the attempt never ends: the pairing delegate only
+        // hears about a failed connection, and the window expiring is not
+        // one. Report it the same way a failed connection is reported, so
+        // the attempt fails with a reason instead of hanging.
+        ESP_LOGI("BLE Scanner", "the scan window is over");
+        scanner->mDelegate->OnScanComplete();
+        return 0;
+    }
+"""
+
+# --- 10) the BLE layer must say whether it came up ---------------------------
+#
+# The commissioner on the C6 scans for the device over BLE, and the scan
+# produces nothing at all: not even the "Discriminator did not match" that
+# would at least prove the radio heard something. From the outside, "the
+# radio heard nothing" and "the radio was never switched on" look exactly
+# the same.
+#
+# So say what happens: whether the NimBLE host came up, and what the scan
+# itself returned. Without it, the only way to tell is to read the upstream
+# source and guess.
+BLE_INIT_OLD = """    ble_store_config_init();
+    nimble_port_freertos_init(bleprph_host_task);
+"""
+BLE_INIT_NEW = """    ble_store_config_init();
+    nimble_port_freertos_init(bleprph_host_task);
+    // keystone: say that the BLE layer is up — without this a scan that
+    // finds nothing is indistinguishable from a radio that never started.
+    ESP_LOGI("BLE Manager", "the BLE layer is up (NimBLE host started)");
+"""
+SCAN_START_OLD = """    rc = ble_gap_disc(ownAddrType, (timeout * 1000), &discParams, OnBleCentralEvent, this);
+    if (rc != 0)
+"""
+SCAN_START_NEW = """    ESP_LOGI("BLE Scanner", "starting the BLE scan for %u s", (unsigned) timeout);
+    rc = ble_gap_disc(ownAddrType, (timeout * 1000), &discParams, OnBleCentralEvent, this);
+    ESP_LOGI("BLE Scanner", "ble_gap_disc returned %d", rc);
+    if (rc != 0)
 """
 
 # --- 4) cancelling a connect must not panic on a dead host -----------------
@@ -301,6 +403,10 @@ def main():
     patch(CLIENT_HDR, SINGLE_OLD, SINGLE_NEW, "controller header: singleton in PSRAM", CTRL_APPS)
     patch(NIMBLE_CPP, MTU_OLD, MTU_NEW, "nimble backend: survive a failed MTU exchange", CTRL_APPS + (BRIDGE,))
     patch(NIMBLE_CPP, CANCEL_OLD, CANCEL_NEW, "nimble backend: no ble_gap_conn_cancel on a dead host", CTRL_APPS + (BRIDGE,))
+    patch(SCANNER_CPP, SCAN_ADV_OLD, SCAN_ADV_NEW, "BLE scanner: log the advertisement at INFO", CTRL_APPS + (BRIDGE,))
+    patch(SCANNER_CPP, SCAN_DONE_OLD, SCAN_DONE_NEW, "BLE scanner: report the end of the scan window", CTRL_APPS + (BRIDGE,))
+    patch(SCANNER_CPP, SCAN_START_OLD, SCAN_START_NEW, "BLE scanner: log the start of the scan", CTRL_APPS + (BRIDGE,))
+    patch(NIMBLE_CPP, BLE_INIT_OLD, BLE_INIT_NEW, "nimble backend: say that the BLE layer came up", CTRL_APPS + (BRIDGE,))
     patch(PLATFORM_EVENT_H, PACKETBUF_OLD, PACKETBUF_NEW, "platform event header: include system/SystemPacketBuffer.h")
     patch(READ_CMD, DML_INCLUDE_OLD, DML_INCLUDE_NEW, "read command: no DataModelLogger include", CTRL_APPS + (BRIDGE,))
     patch(READ_CMD, DML_ATTR_OLD, DML_ATTR_NEW, "read command: no DataModelLogger::LogAttribute", CTRL_APPS + (BRIDGE,))

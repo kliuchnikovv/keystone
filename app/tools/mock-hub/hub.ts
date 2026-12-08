@@ -265,6 +265,8 @@ export class MockHub {
   readonly deviceOtaCalls: number[] = [];
   private deviceOtaRunning = false;
   readonly matterCalls: { kind: number; payload: string }[] = [];
+  /** How many times `matter.commission.cancel` arrived. */
+  matterCancelCalls = 0;
   matter: { state: MatterState; code: MatterCode; entity: number; message: string } | null = null;
 
   simulateMatter(state: MatterState, code: MatterCode = 'ok', entity = 0, message = ''): void {
@@ -841,12 +843,26 @@ export class MockHub {
         this.matterCalls.push({ kind, payload });
         // The hub starts the attempt; the Matter chip reports how far it got (a `matter` push).
         this.matter = { state: 'scanning', code: 'ok', entity: 0, message: 'the hub is working on it' };
+        // The real hub pushes the initial state right away (it is what the Matter
+        // co-processor reports once the server image has queued the payload and
+        // kicked the swap — a MatterResult{Scanning,Ok} frame). Without it, the
+        // app never sees matterBusy = true and never cancels on unmount.
+        this.broadcast({ type: 'matter', state: 'scanning', code: 'ok', entity: 0, message: this.matter.message });
         return ok({ state: 'started' });
       }
       case 'matter.status': {
         const m = this.matter;
         if (!m) return ok({ state: 'idle', entity: 0, code: 'ok', message: '' });
         return ok({ state: m.state, entity: m.entity, code: m.code, message: m.message });
+      }
+      case 'matter.commission.cancel': {
+        // The app says the person left the "Find devices" screen. The hub resets
+        // the status on its side (so the next client sees a clean slate) and
+        // tells the Matter chip to stop. The mock counts the calls, as it does
+        // for the other side of the attempt, so a test can assert it.
+        this.matterCancelCalls += 1;
+        this.matter = null;
+        return ok();
       }
       case 'ota.start': {
         const { chip, url, sha256 } = args;

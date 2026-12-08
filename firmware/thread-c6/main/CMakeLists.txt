@@ -15,7 +15,7 @@
 #     hub can add Matter devices. The brain pushes this image into the other
 #     slot and the chip boots into it when a device has to be added; afterwards
 #     it switches back to the server image.
-set(KS_SRCS "main.cpp" "status_led.cpp" "image_slots.cpp")
+set(KS_SRCS "main.cpp" "status_led.cpp" "image_slots.cpp" "pending_commission.cpp")
 set(KS_REQUIRES core esp_uart_link esp_ota_sink hubproto nvs_boot_id
                 nvs_flash esp_timer esp_netif esp_event
                 openthread vfs console
@@ -55,7 +55,14 @@ if(DEFINED ENV{KS_COMMISSIONER})
          "${ESP_MATTER_PATH}/components/esp_matter"
          "${ESP_MATTER_PATH}/components/esp_matter/data_model/private"
          "${ESP_MATTER_PATH}/components/esp_matter_controller/core"
-         "${ESP_MATTER_PATH}/components/esp_matter_controller/commands")
+         "${ESP_MATTER_PATH}/components/esp_matter_controller/commands"
+         # The commissioner's own mode brings the CHIP stack up by hand (see
+         # commissioner_mode.cpp: mode_start), because esp_matter::start() would
+         # also start a Thread stack of its own and this image runs its own
+         # OpenThread. So the CHIP platform headers are needed here — the
+         # controller's public header does not pull them in.
+         "${ESP_MATTER_PATH}/connectedhomeip/connectedhomeip/src/include"
+         "${ESP_MATTER_PATH}/connectedhomeip/connectedhomeip/src/platform")
 else()
     # The server image: the Border Router and its Wi-Fi backbone. The Wi-Fi
     # stack is ~0.7 MB of the image (net80211 + mesh + pp + wpa_supplicant),

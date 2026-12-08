@@ -39,6 +39,7 @@
 #include <lib/core/TLVReader.h>
 
 #include "core/app_protocol.hpp"
+#include "core/app_requests.hpp"
 #include "core/matter_entity.hpp"
 #include "core/matter_onboarding.hpp"
 #include "hubproto/version.hpp"
@@ -49,8 +50,10 @@ namespace {
 constexpr const char* kTag = "matter_bridge";
 
 // The pseudo-chip's boot id. It never changes inside one brain boot, so the core never
-// invalidates the declarations behind our back.
-constexpr std::uint8_t kBootId = 1;
+// invalidates the declarations behind our back. It is shared with the MatterResult
+// reports (commissioner_mode.cpp) — they have to carry the same value, or the core
+// would see a "new boot" and wipe the entities it just declared.
+constexpr std::uint8_t kBootId = commissioner::kBootId;
 
 // Four nodes, four entities each (matter_entity.hpp's kNodeEntities); entity ids live in
 // the 0x0300 range, mirroring the Zigbee chip's 0x0100 one.
@@ -155,6 +158,8 @@ enum class Op : std::uint8_t {
   kPowerSourceDone,      // the Power Source feature maps were read; the data is in g_build
   kCommissioned,         // CHIP finished the commissioning of a node
   kCommissionFailed,     // ... and it failed
+  kPaseFailed,           // PASE never came up (the BLE scan found nothing, or the
+                         // handshake was refused)
   kRestoreNext,          // read the descriptor of the next saved node
   kRepublish,            // re-send every DECLARE (the core asked with QUERY)
   kShareOpen,            // open a commissioning window on a commissioned node (multi-admin)
@@ -1398,8 +1403,25 @@ void abort_pairing_locked() {
 void on_pase_complete(CHIP_ERROR error) {
   if (error == CHIP_NO_ERROR) {
     report(hubproto::MatterState::Commissioning, hubproto::MatterCode::Ok, 0);
-  } else {
-    ESP_LOGW(kTag, "PASE failed: %s", chip::ErrorStr(error));
+    return;
+  }
+  // The handshake failed. This has to be reported, not just logged: CHIP calls
+  // OnPairingComplete() for *every* way the PASE session can end without one,
+  // and the most common one here is the BLE scan running out of time without
+  // the device ever answering (the scan window is 60 s, and the device only
+  // advertises while it is in its commissioning mode).
+  //
+  // Without this the brain never hears that the attempt is over: it keeps
+  // the state "scanning" and the app sits on "Looking for the device..." until
+  // the brain's own inactivity limit expires — three minutes of silence for
+  // something that was decided in one.
+  ESP_LOGW(kTag, "PASE failed: %s", chip::ErrorStr(error));
+  Request req;
+  req.op = Op::kPaseFailed;
+  req.code = (error == CHIP_ERROR_TIMEOUT) ? static_cast<std::uint8_t>(hubproto::MatterCode::Timeout)
+                                           : static_cast<std::uint8_t>(hubproto::MatterCode::NoDevice);
+  if (xQueueSend(g_queue, &req, pdMS_TO_TICKS(50)) != pdTRUE) {
+    ESP_LOGE(kTag, "the request queue is full: cannot report the failed PASE");
   }
 }
 
@@ -1558,12 +1580,22 @@ void start_attempt(Request& req) {
   if (req.op == Op::kCommissionCode) want_dataset = (req.kind != 0);
   bool have_dataset = false;
   if (g_dataset != nullptr && want_dataset) {
-    // For the QR path the dataset is best effort: a Wi-Fi Matter device does not need it.
+    // The dataset is waited for (the co-processor's Thread network comes up a
+    // moment after the boot), so a "no" here means the network really is not
+    // there.
+    //
+    // And then it is fatal: pairing_ble_thread() hands the dataset to the
+    // device, and a device that gets an empty one accepts the handshake and
+    // refuses the network at the ThreadNetworkSetup step. That is a
+    // three-minute BLE scan ending in "the device did not answer" — for a
+    // device that answered perfectly well. Better to stop here, where the
+    // reason is still visible.
     have_dataset = g_dataset(g_ctx, dataset, sizeof(dataset), dataset_len, kDatasetWaitMs);
     if (have_dataset) {
       ESP_LOGI(kTag, "using the co-processor's Thread dataset (%u bytes)",
                static_cast<unsigned>(dataset_len));
-    } else if (req.op != Op::kCommissionQr) {
+    } else {
+      ESP_LOGE(kTag, "no Thread dataset: the device would refuse the network — not starting");
       fail_attempt(hubproto::MatterCode::Failed);
       return;
     }
@@ -1687,6 +1719,19 @@ void worker(void*) {
         break;
       }
 
+      case Op::kPaseFailed: {
+        // The attempt never got past the handshake. The slot is freed and the
+        // app is told, so the next attempt is not blocked by a stale one and
+        // the person is not left looking at a spinner.
+        const auto code = static_cast<hubproto::MatterCode>(req.code);
+        if (g_attempt_active.load()) {
+          fail_attempt(code);
+        } else {
+          report(hubproto::MatterState::Failed, code, 0);
+        }
+        break;
+      }
+
       case Op::kRestoreNext:
         if (!g_slots_loaded) {
           g_slots_loaded = true;
@@ -1782,6 +1827,8 @@ void controller_ready() {
 }
 
 bool ready() { return g_started && g_controller_ready.load(); }
+
+bool attempt_running() { return g_attempt_active.load(); }
 
 void restore() {
   if (!g_started) return;
@@ -1974,6 +2021,57 @@ bool can_identify(std::uint16_t entity_id) {
     }
   }
   return false;
+}
+
+// A chip-meta COMMAND from the brain (the console's `unpair`/`identify` and the
+// app's "Remove device" reach us this way — see send_chip_meta() in the brain).
+//
+// The commissioner is the Matter side of the hub: it holds the node in its
+// fabric, so it is the one that can take a device out of it. Only the
+// commissioner image runs it — the server image (the Thread border router) has
+// no CHIP controller, so it must say so rather than swallow the request: the
+// person pressed "Remove device" and nothing happened.
+bool meta(std::uint8_t attr, std::uint16_t arg) {
+  switch (attr) {
+    case hubproto::kChipMetaUnpair: {
+      std::uint16_t ids[8] = {};
+      std::size_t count = 0;
+      const RemoveResult r = unpair(arg, ids, sizeof(ids) / sizeof(ids[0]), count);
+      switch (r) {
+        case RemoveResult::kQueued:
+          ESP_LOGI(kTag, "meta: unpair entity 0x%04x — the worker takes it out of the fabric",
+                   static_cast<unsigned>(arg));
+          break;
+        case RemoveResult::kNotReady:
+          ESP_LOGW(kTag, "meta: unpair entity 0x%04x — the commissioner is not up yet",
+                   static_cast<unsigned>(arg));
+          break;
+        case RemoveResult::kBusy:
+          ESP_LOGW(kTag, "meta: unpair entity 0x%04x — the commissioner is busy",
+                   static_cast<unsigned>(arg));
+          break;
+        case RemoveResult::kUnknownEntity:
+          ESP_LOGW(kTag, "meta: unpair entity 0x%04x — no such Matter device",
+                   static_cast<unsigned>(arg));
+          break;
+      }
+      return r == RemoveResult::kQueued;
+    }
+    case hubproto::kChipMetaIdentify: {
+      const bool ok = identify(arg, 10);
+      ESP_LOGI(kTag, "meta: identify entity 0x%04x — %s", static_cast<unsigned>(arg),
+               ok ? "sent" : "not sent");
+      return ok;
+    }
+    case hubproto::kChipMetaPair:
+      // Pairing is the Zigbee coordinator's business; the Matter side pairs
+      // through the phone (the QR code), not through the network.
+      ESP_LOGW(kTag, "meta: pair is not a Matter operation");
+      return false;
+    default:
+      ESP_LOGW(kTag, "meta: unknown op %u", static_cast<unsigned>(attr));
+      return false;
+  }
 }
 
 }  // namespace commissioner

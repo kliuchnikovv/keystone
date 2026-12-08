@@ -37,4 +37,16 @@ void switch_to_slot(int slot);
 // when there is no home slot to go back to.
 void go_home();
 
+// The OTA slot that is not the running one (0 or 1). Returns -1 when the chip
+// does not have two OTA slots (dev builds) or the running partition is not an
+// OTA one.
+int other_slot();
+
+// Switch to the OTHER slot and restart. The server image calls this when the
+// app asks to commission a Matter device — the commissioner lives in the
+// other slot. Returns only when there is no other slot to switch to, or when
+// esp_ota_set_boot_partition refuses the target (so the caller can report the
+// failure instead of waiting for a reboot that never happens).
+bool switch_to_other();
+
 }  // namespace image_slots

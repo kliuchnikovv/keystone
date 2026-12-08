@@ -39,7 +39,25 @@ namespace commissioner {
 // The pseudo-chip id of "the Matter nodes the brain itself commissioned". 0x01 and 0x02
 // are the two UART co-processors; a commissioned node lands here, so every entity keeps
 // one owner and the core's routing needs no special case.
-inline constexpr std::uint8_t kChipId = 0x03;
+//
+// It comes from the shared protocol layer: the brain routes the commissioning to
+// the pseudo-chip and accepts its progress reports from exactly that id. A
+// report under any other id is dropped without a word, and the app is left
+// waiting for a timeout that says nothing.
+inline constexpr std::uint8_t kChipId = hubproto::kChipIdMatter;
+
+// The pseudo-chip's boot id.
+//
+// It is a constant, and it must stay one across every frame the pseudo-chip
+// sends — including the MatterResult reports. The core uses the boot_id as
+// its resync primitive (core/radio_coordinator.hpp): a frame whose boot_id
+// differs from the one the chip was registered with clears the chip's
+// entities and asks it to declare again.
+//
+// So a report that says "boot 0" next to a HELLO that says "boot 1" makes the
+// core wipe the entities that were just declared — right after the device
+// was added, the device would vanish from the app.
+inline constexpr std::uint8_t kBootId = hubproto::kMatterBootId;
 
 // First entity id of the Matter pseudo-chip (0x0300..), mirroring the Zigbee chip's
 // 0x0100 range. Four entities per node, four nodes: enough for a home's Matter devices
@@ -89,12 +107,24 @@ bool mode_start(core::Bus* bus);
 // The brain asked for a commissioning (MatterPair).
 void mode_commission(std::uint8_t kind, const std::uint8_t* bytes, std::size_t len);
 
+// The app (or the hub) asked to stop whatever is running: schedule the usual
+// return to the server image. If an attempt is in flight, the CHIP controller
+// is told to drop it; if the commissioner is just waiting (no attempt yet),
+// the watchdog still brings the server image back after the home-delay.
+void mode_cancel();
+
 // Switch back to the server image and reboot.
 void mode_go_home();
 
 // The CHIP controller/commissioner exists (set after setup_commissioner()).
 void controller_ready();
 bool ready();
+
+// Is an attempt running (or queued)? The caller uses it to decide whether the
+// queued payload may be forgotten: it is the only copy of the bytes the phone
+// read from the device's QR code, and it must survive an attempt that did not
+// start.
+bool attempt_running();
 
 // Re-read the descriptors of the nodes saved in NVS (called once, after the hub's own
 // tables exist: the DECLARE/STATE messages need the registry and the app queue). A node
@@ -187,5 +217,19 @@ RemoveResult unpair(std::uint16_t entity_id, std::uint16_t* entities, std::size_
 // blinks), so the hub can tell the person "this device cannot blink" instead
 // of pretending.
 bool can_identify(std::uint16_t entity_id);
+
+// A chip-meta COMMAND from the brain: the payload is
+// {0, 0, attr(u8), arg_lo(u8), arg_hi(u8)} — the same shape the console and
+// the app's "Remove device" use (see send_chip_meta() in the brain).
+//
+// attr is kMetaPair (0x01), kMetaUnpair (0x02) or kMetaIdentify (0x03); arg
+// carries the entity id (for identify) or the number of seconds (for pair).
+// The commissioner is the Matter side of the hub, so it is the one that takes
+// a device out of the fabric — but only the commissioner image runs it, so
+// the server image must say so instead of dropping the request silently.
+//
+// Returns false when the request cannot be served (not the commissioner image,
+// the queue is full, or the op is not ours).
+bool meta(std::uint8_t attr, std::uint16_t arg);
 
 }  // namespace commissioner

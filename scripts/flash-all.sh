@@ -20,6 +20,13 @@
 #      never erased.
 #   3. **The order.** The brain first (it is the one that talks to the other
 #      two), then the Zigbee coordinator, then the Thread/Matter chip.
+#   4. **Which app a board carries.** The two C6s are the same hardware, so
+#      only the app on the flash tells them apart — and putting the wrong
+#      one there is not cosmetic: the Matter commissioner's image speaks as
+#      chip 0x02, so writing it over the Zigbee coordinator makes the
+#      coordinator vanish from the hub and the app shows no Zigbee devices
+#      at all. So the project name is read off the board before anything is
+#      written, and a mismatch is refused (--force overrides).
 #
 # Usage:
 #   scripts/flash-all.sh                    # build what is missing, flash all three
@@ -27,6 +34,7 @@
 #   scripts/flash-all.sh --only brain       # one board: brain | zigbee | thread
 #   scripts/flash-all.sh --dry-run          # print what would be done
 #   scripts/flash-all.sh --erase            # also erase the flash (loses NVS!)
+#   scripts/flash-all.sh --force            # write even if the board carries another app
 #
 # Environment:
 #   ESPTOOL=...        the esptool.py to use
@@ -54,6 +62,7 @@ DRY_RUN=0
 ERASE=0
 ONLY=""
 LIST=0
+FORCE=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -61,11 +70,12 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=1 ;;
     --erase) ERASE=1 ;;
     --list) LIST=1 ;;
+    --force) FORCE=1 ;;
     --only) ONLY="${2:-}"; shift ;;
     --brain-mac) BRAIN_MAC="${2:-}"; shift ;;
     --zigbee-mac) ZIGBEE_MAC="${2:-}"; shift ;;
     --thread-mac) THREAD_MAC="${2:-}"; shift ;;
-    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -162,6 +172,36 @@ run() {
   "$@"
 }
 
+# The app's project name, read out of the flash.
+#
+# The ESP-IDF image starts with an 8-byte image header, and the
+# esp_app_desc_t sits right behind it: the magic word, then the version, the
+# project name and the build time. Reading the first 0x100 bytes of the app
+# partition is enough, and it is far cheaper than pulling the whole image
+# down.
+read_project_name() {
+  local port="$1" chip="$2" app_off="$3" tmp
+  tmp="$(mktemp -d)" || return 1
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" RETURN
+  python3 "$ESPTOOL" --chip "$chip" -p "$port" -b 460800 --after no_reset \
+    read_flash "$app_off" 0x100 "$tmp/head.bin" >/dev/null 2>&1 || return 1
+  python3 - "$tmp/head.bin" <<'PY' || return 1
+import sys
+data = open(sys.argv[1], 'rb').read()
+# esp_app_desc_t: magic_word(4) secure_version(4) reserv1[2](8) version[32]
+#                  project_name[32] time[16] date[16] idf_ver[32]
+magic = data.find(b'\x32\x54\xcd\xab')
+if magic < 0:
+    sys.exit(1)
+off = magic + 16 + 32          # skip the header words and the version string
+name = data[off:off + 32].split(b'\x00')[0].decode('utf-8', 'replace')
+if not name:
+    sys.exit(1)
+print(name)
+PY
+}
+
 if [ "$LIST" = "1" ]; then
   log "the boards that are plugged in:"
   list_boards
@@ -189,8 +229,9 @@ flash_board() {
   # $1 name, $2 mac, $3 chip (esptool's name), $4 build dir, $5 image file,
   # $6 partition-table file (the CSV), $7 bootloader file, $8 ota_data file,
   # $9 app offset, ${10} partition offset, ${11} the flag that names this board
+  # ${12} the project name the board is supposed to carry ("" = do not check)
   local name="$1" mac="$2" chip="$3" build="$4" image="$5" parts="$6" boot="$7" \
-        otadata="$8" app_off="$9" part_off="${10}" slug="${11}"
+        otadata="$8" app_off="$9" part_off="${10}" slug="${11}" want_project="${12}"
 
   step "$name"
 
@@ -208,6 +249,31 @@ flash_board() {
     fi
   else
     log "$name = $port ($mac)"
+  fi
+
+  # What is on the board right now? The two C6s look the same from the
+  # outside, so the only thing that tells them apart is the app they carry —
+  # and getting that wrong is not a cosmetic mistake: flashing the Matter
+  # commissioner's image over the Zigbee coordinator makes the coordinator
+  # vanish from the hub (it never speaks as chip 0x01), and the hub then
+  # shows no Zigbee devices at all. (2026-12-06: exactly that happened.)
+  #
+  # So read the project name out of the flash before writing anything, and
+  # refuse when the board carries a *different* app — unless the human says
+  # so with --force.
+  if [ -n "$want_project" ] && [ "$DRY_RUN" != "1" ] && [ "$FORCE" != "1" ]; then
+    local have_project
+    have_project="$(read_project_name "$port" "$chip" "$app_off" || true)"
+    if [ -n "$have_project" ] && [ "$have_project" != "$want_project" ]; then
+      die "$name ($port, $mac) carries '$have_project', but this board should carry
+     '$want_project'. Refusing to write — that is how the Zigbee coordinator
+     got overwritten with the commissioner's image.
+     If you really mean it: --force"
+    elif [ -n "$have_project" ]; then
+      log "  the board already carries '$have_project'"
+    else
+      log "  note: could not read the project name off the board (continuing)"
+    fi
   fi
 
   # The table that goes into the flash is the *built* binary, not the CSV:
@@ -332,7 +398,7 @@ flash_brain() {
     "$image" "$parts" \
     "$build/bootloader.bin" \
     "$build/ota_data_initial.bin" \
-    0x20000 0x8000 brain
+    0x20000 0x8000 brain keystone_brain_s3
 }
 
 # --------------------------------------------------------------------- zigbee
@@ -340,13 +406,26 @@ build_zigbee() {
   step "build: the Zigbee coordinator (ESP-IDF 5.5)"
   if [ "$DRY_RUN" = "1" ]; then
     log "  would run: docker run --rm -v \$PWD:/project espressif/esp-matter:release-v1.6_idf_v5.5.5 \\"
-    log "               bash -lc 'cd /project/firmware/zigbee-c6 && idf.py -B build-docker build'"
+    log "               bash -lc 'cd /project/firmware/zigbee-c6 && rm -f sdkconfig sdkconfig.old && \\"
+    log "                         idf.py -B build-docker set-target esp32c6 && idf.py -B build-docker build'"
     return 0
   fi
   # The Zigbee SDK needs ESP-IDF 5.5; the esp-matter image has it.
-  docker run --rm -v "$ROOT:/project" -w /project/firmware/zigbee-c6 \
+  #
+  # Two traps, both hit while bringing the coordinator back (2026-12-06):
+  #
+  # 1. The image's entrypoint is a *login* shell, so it `cd`s to its own
+  #    /opt/espressif/esp-matter and ignores docker's `-w`. The `cd` has to
+  #    be inside the command, like scripts/matter-build.sh does it.
+  # 2. A stale `sdkconfig` from another target makes IDF build for the wrong
+  #    chip: the Zigbee SDK ships libzboss_port.native.a for esp32c6 but not
+  #    for esp32, and the link fails with a confusing "missing and no known
+  #    rule to make it". `sdkconfig` is generated and gitignored, so the fix
+  #    is to throw it away and set the target again.
+  docker run --rm -v "$ROOT:/project" \
     espressif/esp-matter:release-v1.6_idf_v5.5.5 \
-    bash -lc "idf.py -B build-docker build"
+    bash -lc "cd /project/firmware/zigbee-c6 && rm -f sdkconfig sdkconfig.old && \
+      idf.py -B build-docker set-target esp32c6 && idf.py -B build-docker build"
 }
 
 flash_zigbee() {
@@ -366,7 +445,7 @@ flash_zigbee() {
     "$build/keystone_zigbee_c6.bin" "$ROOT/firmware/zigbee-c6/partitions.csv" \
     "$build/bootloader/bootloader.bin" \
     "$build/ota_data_initial.bin" \
-    0x20000 0x8000 zigbee
+    0x20000 0x8000 zigbee keystone_zigbee_c6
 }
 
 # --------------------------------------------------------------------- thread
@@ -387,7 +466,7 @@ flash_thread() {
     "$build/keystone_thread_c6.bin" "$ROOT/firmware/thread-c6/partitions.csv" \
     "$build/bootloader/bootloader.bin" \
     "$build/ota_data_initial.bin" \
-    0x20000 0xc000 thread
+    0x20000 0xc000 thread keystone_thread_c6
 }
 
 # --------------------------------------------------------------------------

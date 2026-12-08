@@ -731,9 +731,11 @@ Outcome setup_parse(const Reader& r, int args, char* ssid, std::size_t ssid_cap,
 // console does. Fire-and-forget: the answer says "sent", the result shows up as an entity
 // appearing (pair) or going away (unpair), or a device blinking (identify).
 
-inline constexpr std::uint8_t kMetaPair = 0x01;
-inline constexpr std::uint8_t kMetaUnpair = 0x02;
-inline constexpr std::uint8_t kMetaIdentify = 0x03;
+// The op codes are the wire ones (hubproto::kChipMeta*): one definition, so the
+// brain and the co-processor cannot drift apart.
+inline constexpr std::uint8_t kMetaPair     = hubproto::kChipMetaPair;
+inline constexpr std::uint8_t kMetaUnpair   = hubproto::kChipMetaUnpair;
+inline constexpr std::uint8_t kMetaIdentify = hubproto::kChipMetaIdentify;
 inline constexpr std::int64_t kDefaultPairSeconds = 180;
 inline constexpr std::int64_t kMaxPairSeconds = 254;  // ZigBee permit-join is one byte, 255 = forever
 

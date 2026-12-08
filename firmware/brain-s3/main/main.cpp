@@ -403,11 +403,16 @@ constexpr int kZbRxGpio = 6;
 constexpr int kThTxGpio = 8;
 constexpr int kThRxGpio = 9;
 
-constexpr std::uint8_t kZigbeeChipId = 0x01;
-constexpr std::uint8_t kThreadChipId = 0x02;
-// The Matter pseudo-chip: the Matter devices the hub itself commissioned
-// (no UART of their own — their messages come from matter_bridge).
-constexpr std::uint8_t kMatterChipId = 0x03;
+// The chip ids of the hub. They come from the shared protocol layer: the
+// co-processor sends its Matter reports under the same ids, and a mismatch
+// there is silently dropped by the brain (the app then waits for a timeout
+// that says nothing).
+constexpr std::uint8_t kZigbeeChipId = hubproto::kChipIdZigbee;
+constexpr std::uint8_t kThreadChipId = hubproto::kChipIdThread;
+// The Matter pseudo-chip: the Matter devices the hub itself commissioned.
+// It has no UART of its own — it lives on the Thread co-processor, which runs
+// the commissioner that holds the nodes in its fabric.
+constexpr std::uint8_t kMatterChipId = hubproto::kChipIdMatter;
 
 constexpr std::uint8_t  kOnOffAttr = 0x01;
 
@@ -3513,14 +3518,15 @@ void send_chip_meta(core::Bus& bus, std::uint8_t chip, std::uint8_t attr, std::u
              static_cast<std::uint8_t>(attr == core::app::kMetaUnpair ? core::PairingEv::Unpair : core::PairingEv::Identify),
              0, arg);
   }
-  const std::uint8_t payload[5] = {0, 0, attr, static_cast<std::uint8_t>(arg & 0xFF),
-                                   static_cast<std::uint8_t>((arg >> 8) & 0xFF)};
+  std::uint8_t payload[hubproto::kChipMetaPayloadSize] = {};
+  const auto enc = hubproto::encode_chip_meta(attr, arg, payload, sizeof(payload));
+  if (!enc.ok) return;
   hubproto::Header h{};
   h.version = hubproto::kProtocolVersion;
   h.type = hubproto::MsgType::Command;
   h.chip_id = chip;
   h.entity_id = hubproto::kSelfEntityId;
-  bus.publish(h, payload, sizeof(payload));
+  bus.publish(h, payload, enc.len);
 }
 
 void persist_webtoken(const char* token);
@@ -3952,6 +3958,11 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
           g_matter.code = hubproto::MatterCode::Ok;
           g_matter.entity = 0;
           g_matter.deadline_ms = now + kMatterTimeoutMs;
+          // Push the state right away: the app shows "Looking for the device…"
+          // from it, and without this the person would see nothing at all
+          // until the co-processor's first report — which is a reboot and a
+          // BLE scan away (tens of seconds).
+          g_matter_dirty = true;
           ESP_LOGI(kTag, "app: matter.commission kind=%u %u byte(s) -> the Matter co-processor",
                    static_cast<unsigned>(mreq.kind), static_cast<unsigned>(mreq.len));
           // The answer says the attempt was accepted — how it goes is reported by the `matter`
@@ -3979,6 +3990,26 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
       return;
     }
     o = Outcome::fail(Err::Internal, "matter status too large");
+  } else if (!std::strcmp(op, "matter.commission.cancel")) {
+    // The user left the "Find devices" screen (or the app wants to stop):
+    // tell the Matter co-processor to drop whatever it is doing. The brain
+    // owns the app-visible status, so it also wipes the Scanning/Adding
+    // state it has been pushing — otherwise the next client to open the
+    // app would see a stale attempt in flight.
+    hubproto::Header ch{};
+    ch.version = hubproto::kProtocolVersion;
+    ch.type = hubproto::MsgType::MatterCancel;
+    ch.chip_id = kMatterChipId;  // the pseudo-chip id; the forwarder re-maps it to thread-c6
+    ch.seq = 0;
+    bus.publish(ch, nullptr, 0);
+    if (g_matter.state != hubproto::MatterState::Idle || g_matter.entity != 0) {
+      g_matter.state = hubproto::MatterState::Idle;
+      g_matter.code = hubproto::MatterCode::Ok;
+      g_matter.entity = 0;
+      g_matter.deadline_ms = 0;
+      g_matter_dirty = true;  // the main loop pushes the fresh status to every client
+    }
+    ESP_LOGI(kTag, "app: matter.commission.cancel -> the Matter co-processor");
   } else if (!std::strcmp(op, "ota.start")) {
     // Update a co-processor over the UART link, exactly as the `ota` console command does.
     core::app::OtaRequest ota_req;
@@ -5083,10 +5114,17 @@ extern "C" void app_main(void) {
         }
         // The commissioner went quiet: the attempt is given up on, so the app is not left
         // waiting forever.
+        //
+        // The code is Timeout, NOT Unsupported: "unsupported" means "this hub has
+        // no Matter chip at all", and the app reads it as exactly that — it then
+        // tells the person that the hub cannot add Matter devices and points
+        // them at Home. But the commissioner IS there (it just said nothing for
+        // a minute), so that message was a lie. Timeout says "the device did
+        // not answer in time", which is what happened.
         if (!moved && g_matter.deadline_ms != 0 &&
             static_cast<std::int32_t>(t - g_matter.deadline_ms) >= 0) {
           g_matter.state = hubproto::MatterState::Failed;
-          g_matter.code = hubproto::MatterCode::Unsupported;
+          g_matter.code = hubproto::MatterCode::Timeout;
           g_matter.entity = 0;
           g_matter.deadline_ms = 0;
           moved = true;
@@ -5546,22 +5584,12 @@ extern "C" void app_main(void) {
                           static_cast<unsigned>(id));
             break;
           }
-          // Where the device lives decides how it is told to blink: a Zigbee
-          // device gets the ZCL Identify command from the coordinator, a Matter
-          // device the Identify cluster from the commissioner.
-          if (r->kind == REQ_IDENTIFY && e->chip_id == kMatterChipId) {
-            std::snprintf(r->out, r->out_cap,
-                          "identify 0x%04x: this hub has no Matter commissioner\n",
-                          static_cast<unsigned>(id));
-            break;
-          }
-          // Remove a Matter device: the hub's own commissioner takes it out of the fabric
-          // and the bridge undeclares its entities (Apple Home must not keep a ghost).
-          if (r->kind == REQ_UNPAIR && e->chip_id == kMatterChipId) {
-            std::snprintf(r->out, r->out_cap, "unpair 0x%04x: no Matter commissioner\n",
-                          static_cast<unsigned>(id));
-            break;
-          }
+          // Where the device lives decides who does the job: a Zigbee device
+          // gets the ZCL Identify command from the coordinator, a Matter
+          // device the Identify cluster from the commissioner — and the
+          // commissioner now lives on the Matter co-processor (chip 0x03),
+          // which holds the node in its fabric. So the meta command goes to
+          // the chip the device belongs to, exactly like the app's path does.
           send_chip_meta(bus, e->chip_id, r->kind == REQ_UNPAIR ? core::app::kMetaUnpair : core::app::kMetaIdentify, id);
           const char* name = reg.name_of(id);
           if (name != nullptr) {

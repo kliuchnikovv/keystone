@@ -159,6 +159,13 @@ It finds each board by its **MAC** (the port names swap on every re-plug) and
 (`zb_storage`), the Thread dataset, the Matter fabric, the Wi-Fi credentials
 and the rules all survive. `--erase` is available and destructive.
 
+**It also checks *what* is on the board.** The two C6s are the same hardware,
+so only the app on the flash tells them apart — and the wrong image there is
+not a cosmetic mistake: the Matter commissioner's image speaks as chip 0x02,
+so writing it over the Zigbee coordinator makes the coordinator vanish and the
+app shows no Zigbee devices at all. So the project name is read off the board
+before anything is written, and a mismatch is refused (`--force` overrides).
+
 **The Matter build is resource-bounded on purpose.** It compiles ~1700 translation units of
 CHIP and links ~400 KB of objects, and it is memory hungry: measured on a Raspberry Pi 5 (4 GB),
 **one** compile job already peaks at ~3.6 GB of the host's memory, and every extra job adds

@@ -50,6 +50,11 @@ export function FindDevicesScreen({
   const [refused, setRefused] = useState(false);
   const commandsRef = useRef(commands);
   commandsRef.current = commands;
+  // The attempt state is read inside a cleanup that does not re-run — capture
+  // the latest value in a ref so "is it still running when we leave?" is
+  // answered against now, not against mount time.
+  const attemptRef = useRef(attempt);
+  attemptRef.current = attempt;
   useEffect(() => {
     // The last attempt is worth asking about: after a restart of the app the hub still
     // knows that its Matter chip cannot commission anything.
@@ -59,6 +64,15 @@ export function FindDevicesScreen({
     });
     return () => {
       alive = false;
+      // Leaving "Find devices" with an attempt still in flight means the
+      // user changed their mind: tell the hub, so the Matter co-processor
+      // can stop whatever it is doing and swap back to the server image —
+      // Apple Home then regains the bridge within ~8 s instead of after
+      // the 3-minute commissioning window the hub would otherwise wait.
+      const a = attemptRef.current;
+      if (a !== null && matterBusy(a)) {
+        void commandsRef.current.request('matter.commission.cancel');
+      }
     };
   }, []);
   const hubCannot = refused || (attempt !== null && attempt.code === 'unsupported');

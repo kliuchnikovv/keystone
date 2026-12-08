@@ -427,6 +427,34 @@ bool decode_dev_ota_status(const std::uint8_t* in, std::size_t len,
 
 // ---- Matter commissioning (the hub adds a Matter device to the home) ----------
 
+// The chip ids of the hub.
+//
+// They live here, in the shared protocol layer, because both halves of the
+// Matter path have to agree on them: the brain routes a MatterPair to the
+// Matter chip and accepts its progress reports from exactly that id, and the
+// co-processor sends its reports under it. A report that carries the wrong id
+// is dropped without a word — the app then sits on "Looking for the device…"
+// until the brain's own three-minute deadline expires.
+inline constexpr std::uint8_t kChipIdZigbee = 0x01;  // the Zigbee coordinator
+inline constexpr std::uint8_t kChipIdThread = 0x02;  // the Thread co-processor
+// The Matter pseudo-chip: the Matter devices the hub itself commissioned.
+// It has no UART of its own — it lives on the Thread co-processor, which runs
+// the commissioner that holds the nodes in its fabric.
+inline constexpr std::uint8_t kChipIdMatter = 0x03;
+
+// The Matter pseudo-chip's boot id.
+//
+// The core uses the boot_id as its resync primitive: a frame whose boot_id
+// differs from the one the chip was registered with clears that chip's
+// entities and asks it to declare again.
+//
+// The pseudo-chip has no real boot counter — it is the same co-processor
+// wearing another hat — so it uses a constant. What matters is that EVERY
+// frame it sends carries the SAME value: a report that says "boot 0" next to
+// a HELLO that says "boot 1" makes the core wipe the entities that were just
+// declared, and the device vanishes from the app right after it appeared.
+inline constexpr std::uint8_t kMatterBootId = 1;
+
 inline constexpr std::uint8_t kMatterKindService      = 0;
 inline constexpr std::uint8_t kMatterKindManufacturer = 1;
 inline constexpr std::uint8_t kMatterKindQr           = 2;
@@ -512,5 +540,37 @@ EncodeResult encode_identify(std::uint16_t seconds, std::uint8_t* out,
                              std::size_t cap) noexcept;
 bool decode_identify(const std::uint8_t* in, std::size_t len,
                      std::uint16_t& seconds) noexcept;
+
+// ---- chip meta --------------------------------------------------------------
+// A chip-meta COMMAND: the operations a hub asks of a co-processor *about a
+// device*, not about the chip itself — "open the network for joining", "drop
+// this device", "make this device blink". The console's `pair`/`unpair`/
+// `identify` and the app's "Remove device" all travel this way.
+//
+// It is a COMMAND whose entity_id is the chip itself (0) and whose body is
+// {0, 0, attr(u8), arg_lo(u8), arg_hi(u8)} — the two zero bytes are the
+// entity id of the body, so a chip-meta COMMAND is told apart from a command
+// for a real entity by them being zero.
+//
+// The attr values are the same in both directions (the brain sends them, the
+// co-processor reads them):
+//   0x01 pair     — open the network for joining, arg = seconds
+//   0x02 unpair   — drop the device, arg = the entity id
+//   0x03 identify — make the device blink, arg = the entity id
+inline constexpr std::size_t   kChipMetaPayloadSize = 5;
+inline constexpr std::uint8_t  kChipMetaPair     = 0x01;
+inline constexpr std::uint8_t  kChipMetaUnpair   = 0x02;
+inline constexpr std::uint8_t  kChipMetaIdentify = 0x03;
+
+EncodeResult encode_chip_meta(std::uint8_t attr, std::uint16_t arg, std::uint8_t* out,
+                               std::size_t cap) noexcept;
+
+// Is this COMMAND a chip-meta one? `entity_id` is the header's, `payload` the
+// body's first bytes. A body that is too short is not a chip-meta command.
+bool is_chip_meta(std::uint16_t entity_id, const std::uint8_t* payload,
+                  std::size_t len) noexcept;
+
+bool decode_chip_meta(const std::uint8_t* in, std::size_t len, std::uint8_t& attr,
+                      std::uint16_t& arg) noexcept;
 
 }  // namespace hubproto

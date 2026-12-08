@@ -1816,6 +1816,45 @@ Home." — true for both kinds of device.
 
 Still missing: a run on real hardware (the TIMMERFLOTTE in the fabric).
 
+### Удаление устройства перестало работать (06.12.2026; три дефекта, все на проводе)
+
+Симптом: «Remove device» в приложении и `unpair` в консоли ничего не делают.
+Zigbee-устройство удаляется (проверено на железе), Matter — нет. Причина не в
+том, что «удаление не сделано», а в трёх местах, где путь к комиссионеру
+разъехался с прошивкой:
+
+1. **Консоль отказывалась.** `REQ_UNPAIR`/`REQ_IDENTIFY` отвечали «no Matter
+   commissioner» / «this hub has no Matter commissioner» для сущности Matter-чипа
+   (0x03). Это было верно, пока комиссионер жил в мозге; после переезда
+   комиссионера на сопроцессор (`bece4b4`) отказ остался, хотя комиссионер
+   есть — он на сопроцессоре, чип 0x03, и держит узел в фабрике. **Правка:**
+   консоль маршрутизирует по chip-у сущности, ровно как путь приложения.
+
+2. **Команда не доходила до комиссионера.** Мозг шлёт «unpair» как hubproto
+   COMMAND (chip-meta: entity_id 0, тело `{0, 0, attr, arg_lo, arg_hi}`), но в
+   `on_bus_message` сопроцессора **не было случая `MsgType::Command`** — кадр
+   попадал в `default:` и молча исчезал. Комиссионер получал только
+   `MatterPair` и `Declare`/`State`/`Undeclare`. **Правка:** добавлен случай
+   `Command`: chip-meta → `commissioner::meta(attr, arg)`, обычная команда для
+   сущности → `commissioner::command()`. В серверном образе (там нет CHIP-контроллера)
+   вместо тишины — понятное сообщение в лог.
+
+3. **Формат chip-meta был продублирован в двух местах** — мозг писал тело
+   руками, сопроцессор читал руками, и «это chip-meta, а не команда для
+   сущности» определялось по-разному. **Правка:** формат живёт в hubproto
+   (`encode_chip_meta` / `is_chip_meta` / `decode_chip_meta`, 3 хост-теста), и
+   `core::app::kMeta*` — это теперь те же числа, а не копия.
+
+**Что осталось (не сделано):** комиссионер живёт во **втором OTA-слоте**
+сопроцессора, а серверный образ (тот, что работает) — в первом. Пока
+сопроцессор не переключится в образ комиссионера, Matter-удаление не
+заработает: в серверном образе нет CHIP-контроллера, который держит узел в
+фабрике. Механизм слота есть (`image_slots::switch_to_slot`), но **никто его не
+вызывает** — раздел «Своп двух образов» в
+[commissioner-swap.md](commissioner-swap.md) описывает задуманное, кода нет.
+Это и есть причина, почему удаление Matter-устройства не работает «в принципе»,
+а не из-за маршрутизации.
+
 ### A Matter sensor that vanished from the app (01.12.2026, built — not yet on hardware)
 
 A temperature sensor was in the hub and in the app, and then it was gone — with
@@ -2192,6 +2231,82 @@ BLE + our UART bridge**. `managed_component_light`'s partition table is two
 have to drop `ota_1` (lose Matter OTA rollback) and possibly ratchet the
 factory partition. Something to size once one of the above routes is
 unblocked.
+
+### The last step of the commissioning: the CASE session (07.12.2026)
+
+**Комиссионинг на C6 доходит до конца — кроме последнего шага.** Проверено на
+железе с IKEA TIMMERFLOTTE: `Device Discriminator match` → `PASE session
+establishment success` → `AttestationVerification` ✓ → `GenerateNOCChain` ✓ →
+`SendNOC` ✓ → `ThreadNetworkSetup` ✓ → `ThreadNetworkEnable` ✓, и датчик
+**вступает в Thread-сеть** (`children=1` у лидера).
+
+Последний шаг CHIP'а — `FindOperationalForStayActive` — падает **мгновенно**
+(без ожидания) с `CHIP:0x00000003` (`CHIP_ERROR_NO_CONNECTION`): CHIP даже не
+начинает handshake.
+
+**Где CHIP ищет адрес.** В CHIP операционный адрес узла резолвится через
+**обычный mDNS** в домене `.local`:
+`Resolver_ImplMinimalMdns.cpp` собирает имя
+`<node-id>._matter._tcp.local` (`kLocalDomain` = `.local`). Это **не** Thread-SRP
+внутри mesh — это LAN-mDNS.
+
+**Кто публикует запись устройства.** Запись `<node-id>._matter._tcp.local`
+появляется в `.local` только если её опубликовал **SRP-сервер**, а SRP-сервер
+в Thread — это **Border Router** (он же держит OMR-домен). В образе
+комиссионера **BR вырезан** (`CONFIG_OPENTHREAD_BORDER_ROUTER=n`, Wi-Fi тоже
+нет — BR без backbone не поднять) ⇒
+- SRP-сервера в сети нет ⇒ устройство не публикует себя;
+- у комиссионера нет Wi-Fi-интерфейса ⇒ нечем резолвить даже если бы запись была.
+
+Проверка на стенде:
+```
+# в образе комиссионера у чипа только mesh-local и link-local, SRP/OMR-адреса нет:
+ot netif:         2 address(es)
+  fe80:0:0:0:80c2:8eb:ada9:4032
+  fda6:447:3582:7fd3:e25f:ee52:da1b:abf0
+```
+
+**И вторая половина проблемы — даже в серверном образе BR не отвечает на mDNS.**
+Проверено с LAN multicast-запросом: `keystone-br._meshcop._tcp.local` не
+получает ответа от `192.168.0.201` (наш BR), а `_matter._tcp.local` нашего
+аксессуара и датчика в LAN нет вообще. При этом сам чип mDNS поднимает и
+hostname ставит:
+```
+thread-c6: mDNS is up
+thread-c6: mDNS hostname is 'keystone-br'
+thread-c6: Border Router is up (SRP server + DNS-SD + border routing)
+```
+То есть **отражение SRP-записей Thread-устройств в LAN не работает** — а
+именно оно и нужно, чтобы CHIP-комиссионер нашёл устройство. Это отдельный
+дефект (или следствие того, что BR не смог отправить RS: `Failed to send RS
+1/3` — «Failed to send ND6 message»).
+
+**Что нужно (варианты).**
+- **Починить отражение SRP→LAN в BR.** Это нужно в любом случае: без него
+  CHIP-комиссионер не найдёт устройство, даже если у него будет Wi-Fi. Точка
+  отказа видна в логе BR (`Failed to send RS 1/3`, `Failed to send ND6
+  message`) — сначала это, потом остальное.
+- **Дать комиссионеру резолвить адрес через Thread-SRP напрямую** (вместо
+  `.local` по LAN): для этого нужен **SRP-клиент** в образе комиссионера
+  (`CONFIG_OPENTHREAD_SRP_CLIENT=y` — сейчас `n`) **и** запрос к SRP-серверу в
+  сети. Но SRP-сервер — это BR, а он в момент комиссионинга выключен ⇒ нужен
+  **второй** SRP-сервер в сети (внешний BR) либо оставить BR включённым.
+- **Передать адрес заранее.** `pairing_ble_thread()` принимает только PIN и
+  дискриминатор — адреса он не берёт, так что это требует патча esp-matter:
+  взять operational-адрес из SRP-базы BR (она в доме есть) и передать его
+  комиссионеру по UART от мозга, а CHIP'у — через `PeerAddress::UDP(...)`,
+  как это уже сделано для Wi-Fi-варианта (`pairing_code` с `nodeData.ipAddress`).
+
+**Побочно:** даже без CASE устройство **уже в нашей Thread-сети** — то есть
+оно занимает эфир и участвует в маршрутизации. «Устройство добавлено» — почти
+правда: сеть есть, а операционного доступа (прочитать с датчика температуру)
+пока нет. Пока CASE не работает, хаб не сможет читать с датчика температуру.
+
+**Проверить на стенде:** `pair 4660 39441506 569` в образе комиссионера, потом
+`thread` в его консоли — `children=1`; дальше в логе CHIP'а должно быть
+`FindOperationalForStayActive` → `Success`, а не `Device connection failed`.
+Со стороны LAN: `dig @224.0.0.251 <node-id>._matter._tcp.local` (или
+`avahi-browse -rt`) должен показать запись устройства.
 
 ## Thread RCP mode (idea)
 
