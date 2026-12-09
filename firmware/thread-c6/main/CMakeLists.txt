@@ -62,7 +62,13 @@ if(DEFINED ENV{KS_COMMISSIONER})
          # OpenThread. So the CHIP platform headers are needed here — the
          # controller's public header does not pull them in.
          "${ESP_MATTER_PATH}/connectedhomeip/connectedhomeip/src/include"
-         "${ESP_MATTER_PATH}/connectedhomeip/connectedhomeip/src/platform")
+         "${ESP_MATTER_PATH}/connectedhomeip/connectedhomeip/src/platform"
+         # The mDNS resolver's own header: the commissioner starts it by hand
+         # (src/app/server/Server.cpp does it for the Matter *server*, and this
+         # image has no Matter server), because without it the resolver has no
+         # listening UDP endpoint and the query for the device's operational
+         # address goes nowhere.
+         "${ESP_MATTER_PATH}/connectedhomeip/connectedhomeip/src/lib/dnssd")
 else()
     # The server image: the Border Router and its Wi-Fi backbone. The Wi-Fi
     # stack is ~0.7 MB of the image (net80211 + mesh + pp + wpa_supplicant),

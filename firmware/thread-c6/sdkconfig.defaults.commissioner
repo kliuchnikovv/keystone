@@ -40,6 +40,28 @@
 CONFIG_OPENTHREAD_BORDER_ROUTER=n
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
 
+# --- CHIP's own mDNS, not the platform one ---
+#
+# CHIP has two mDNS implementations: the platform one (the espressif/mdns
+# component, CONFIG_USE_MINIMAL_MDNS=n) and its own minimal one (=y). They are
+# not interchangeable here:
+#
+#   * the *platform* one asks over the **Wi-Fi** — and this image has no
+#     Wi-Fi at all. Worse, the component is not even linked into it (the
+#     commissioner's REQUIRES list has no mdns), so CHIP's DNS-SD fails to
+#     initialise and the resolver never starts: the commissioning died at
+#     "FindOperationalForStayActive" with CHIP_ERROR_NO_CONNECTION
+#     *immediately*, without a single query going out;
+#   * the *minimal* one broadcasts over CHIP's own UDP transport — which in
+#     this image is the **Thread** transport. That is exactly what is needed:
+#     the query goes into the mesh, and the SRP/DNS-SD server we run here
+#     (see main/esp_ot_config_commissioner.h) answers it.
+#
+# The server image keeps the platform mDNS: it has Wi-Fi, and the LAN is where
+# its records belong (the reflection of the mesh devices' records, and the
+# accessory's own "_matter._tcp" for Apple Home).
+CONFIG_USE_MINIMAL_MDNS=y
+
 # --- The SRP and DNS-SD servers, without the Border Router ---
 #
 # The CHIP commissioner resolves a device's operational address with an mDNS

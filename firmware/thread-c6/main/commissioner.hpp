@@ -116,6 +116,23 @@ void mode_cancel();
 // Switch back to the server image and reboot.
 void mode_go_home();
 
+// Start the mDNS resolver — the thing that finds a device's operational
+// address.
+//
+// The commissioner's image has no Matter server, and the Matter server is
+// what normally starts CHIP's mDNS resolver (src/app/server/Server.cpp:
+// "Resolver::Init(DeviceLayer::UDPEndPointManager())"). Without it the
+// resolver has no listening UDP endpoint and the query for the device goes
+// nowhere — the commissioning dies at "FindOperationalForStayActive" with
+// CHIP_ERROR_NO_ENDPOINT.
+//
+// It has to be called after the Thread role is up: the resolver binds its
+// endpoint on the "ot" netif, and a netif without an IPv6 address cannot
+// send the query out.
+//
+// Returns false when the resolver could not be started.
+bool mode_start_mdns_resolver();
+
 // The CHIP controller/commissioner exists (set after setup_commissioner()).
 void controller_ready();
 bool ready();

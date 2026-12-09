@@ -40,6 +40,8 @@
 // The CHIP stack itself: the commissioner brings it up by hand (see mode_start),
 // because esp_matter::start() would also start a Thread stack of its own.
 #include <lib/support/CHIPMem.h>
+#include <lib/dnssd/Resolver.h>
+#include <platform/CHIPDeviceLayer.h>
 #include <platform/PlatformManager.h>
 
 #include "commissioner.hpp"
@@ -346,6 +348,57 @@ bool mode_start(core::Bus* bus) {
       commissioner::restore();
     }
   }
+  return true;
+}
+
+// Start the mDNS resolver — the thing that finds a device's operational
+// address.
+//
+// CHIP has two ways to initialise it, and only one of them is ours: the
+// Matter *server* does it in src/app/server/Server.cpp ("Resolver::Init(
+// DeviceLayer::UDPEndPointManager())"), and this image has no Matter server —
+// it is a commissioner. So the minimal mDNS server was never started, it had
+// no listening UDP endpoint, and the query went nowhere: the commissioning
+// died at "FindOperationalForStayActive" with CHIP_ERROR_NO_ENDPOINT (0x46) —
+// "the broadcast had no endpoint to go out of".
+//
+// Doing it by hand is what makes the query go out over the *Thread* transport
+// (the connectivity manager's endpoint manager is the Thread one here), into
+// the mesh — where our own SRP/DNS-SD server answers it.
+//
+// It must be called **after** the Thread role is up: the resolver binds its
+// listening endpoint on the "ot" netif, and a netif without an IPv6 address
+// cannot send the query out (the same 0x46, from the other end).
+//
+// And it must be called **from a task of its own**, not from the OpenThread
+// callback: it creates a UDP endpoint, which goes through lwIP and waits for
+// the OpenThread task-switching lock — the callback holds that lock, so the
+// two wait for each other and the chip freezes.
+//
+// Returns false when the resolver could not be started.
+bool mode_start_mdns_resolver() {
+  // The resolver lives in the CHIP stack, so the stack has to be up: the
+  // controller comes up in mode_start(), which runs in parallel with the
+  // Thread bring-up that calls us.
+  for (int waited = 0; waited < 100 && !ready(); ++waited) {
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  if (!ready()) {
+    ESP_LOGE(kTag, "the CHIP controller is not up yet: the mDNS resolver cannot be started");
+    return false;
+  }
+  // The CHIP stack lock — the resolver creates a UDP endpoint, and CHIP's
+  // endpoint pool asserts that the stack is locked *by this thread*
+  // ("assertChipStackLockedByCurrentThread()" in src/inet/InetLayer.h).
+  // Without the lock the chip aborts.
+  esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
+  const CHIP_ERROR err =
+      chip::Dnssd::Resolver::Instance().Init(chip::DeviceLayer::UDPEndPointManager());
+  if (err != CHIP_NO_ERROR) {
+    ESP_LOGE(kTag, "the mDNS resolver did not come up: %s", chip::ErrorStr(err));
+    return false;
+  }
+  ESP_LOGI(kTag, "the mDNS resolver is up (the commissioner's queries go out over Thread)");
   return true;
 }
 

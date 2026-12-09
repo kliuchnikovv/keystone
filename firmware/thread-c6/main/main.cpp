@@ -486,6 +486,26 @@ void thread_print_br(otInstance* ot) {
            s == OT_SRP_SERVER_STATE_RUNNING ? "running"
            : s == OT_SRP_SERVER_STATE_STOPPED ? "stopped"
                                               : "disabled");
+    // The hosts and services the mesh devices registered with us. A device
+    // that joined the network registers its _matter._tcp record here — and
+    // that record is what the commissioner's mDNS query is answered from.
+    int hosts = 0;
+    const otSrpServerHost* host = nullptr;
+    while ((host = otSrpServerGetNextHost(ot, host)) != nullptr) {
+      ++hosts;
+      printf("  srp host: %s\n",
+             otSrpServerHostGetFullName(host) != nullptr ? otSrpServerHostGetFullName(host) : "?");
+      const otSrpServerService* service = nullptr;
+      while ((service = otSrpServerHostGetNextService(host, service)) != nullptr) {
+        printf("    srp service: %s.%s port %u\n",
+               otSrpServerServiceGetInstanceName(service) != nullptr
+                   ? otSrpServerServiceGetInstanceName(service) : "-",
+               otSrpServerServiceGetServiceName(service) != nullptr
+                   ? otSrpServerServiceGetServiceName(service) : "-",
+               static_cast<unsigned>(otSrpServerServiceGetPort(service)));
+      }
+    }
+    if (hosts == 0) printf("  (no host has registered with the SRP server)\n");
   }
 }
 
@@ -530,6 +550,9 @@ void thread_bring_up_border_router();
 #endif
 
 #ifdef KS_COMMISSIONER
+// The mDNS resolver is started once, when the netif gets its IPv6 address.
+bool g_mdns_resolver_started = false;
+
 // Start the SRP server (and with it the DNS-SD server).
 //
 // The SRP server publishes its "DNS/SRP service" entry into the Thread network
@@ -549,6 +572,39 @@ void srp_server_enable() {
   if (otSrpServerGetState(ot) != OT_SRP_SERVER_STATE_DISABLED) return;
   otSrpServerSetEnabled(ot, true);
   ESP_LOGI(kTag, "the SRP server is enabled (it starts once the network data carries our entry)");
+}
+
+// The mDNS resolver starts when the "ot" netif has an IPv6 address.
+//
+// The resolver binds its listening endpoint on that netif, and an endpoint on
+// a netif without an address cannot send the query out: the commissioning
+// died at "FindOperationalForStayActive" with CHIP_ERROR_NO_ENDPOINT (0x46)
+// — "the broadcast had no endpoint to go out of".
+//
+// The address appears a few milliseconds *after* the Thread role is enabled
+// ("OT_STATE: netif up"), so the role is the wrong moment to start it: the
+// window is ten milliseconds wide, and missing it means the resolver binds
+// against a netif that has no address yet.
+//
+// The callback only *notices* — the resolver is started from a task of its
+// own, because it creates a UDP endpoint, which goes through lwIP and waits
+// for the OpenThread task-switching lock. Starting it from the OpenThread
+// callback would take that lock inside the callback that holds it: the two
+// wait for each other and the chip freezes.
+void thread_state_changed(otChangedFlags aFlags, void* aContext) {
+  (void)aContext;
+  if (!(aFlags & OT_CHANGED_IP6_ADDRESS_ADDED)) return;
+  if (g_mdns_resolver_started) return;
+  g_mdns_resolver_started = true;
+  xTaskCreate([](void*) {
+    // Let the OpenThread callback finish first: the resolver's lwIP calls
+    // wait for the task-switching lock, and the callback holds it.
+    vTaskDelay(pdMS_TO_TICKS(50));
+    if (!commissioner::mode_start_mdns_resolver()) {
+      ESP_LOGE(kTag, "without the mDNS resolver the device cannot be found — the commissioning would fail");
+    }
+    vTaskDelete(nullptr);
+  }, "ks_mdns", 4096, nullptr, 4, nullptr);
 }
 #endif
 
@@ -664,6 +720,9 @@ void thread_bring_up() {
   // it needs the network data of an attached device, and enabling it later
   // leaves it waiting for an event that has already passed.
   srp_server_enable();
+  // The mDNS resolver waits for the netif to have an IPv6 address (see
+  // thread_state_changed) — it binds its listening endpoint there.
+  otSetStateChangedCallback(ot, thread_state_changed, nullptr);
 #endif
   if (otThreadSetEnabled(ot, true) != OT_ERROR_NONE) {
     ESP_LOGE(kTag, "could not enable the Thread role");
