@@ -27,8 +27,25 @@ if(DEFINED ENV{ESP_MATTER_PATH})
     # The commissioner image replaces the server: it links the CHIP controller
     # instead, and the app_bridge (the server's side) has no place there.
     if(NOT DEFINED ENV{KS_COMMISSIONER})
-        list(APPEND KS_REQUIRES esp_matter esp_matter_bridge app_bridge)
-        list(APPEND KS_SRCS "matter_accessory.cpp" "matter_bridge.cpp" "keystone_bridged_device.cpp")
+        list(APPEND KS_REQUIRES esp_matter esp_matter_bridge app_bridge
+             # The controller: the server image also needs to talk to Matter
+             # devices that this hub commissioned (through its commissioner
+             # image, which saved them to NVS before swapping back here). The
+             # controller code is what opens a CASE session to each, subscribes
+             # to its clusters, and publishes the reports as STATE on the bus.
+             # The commissioner image's own code (commissioner.cpp) that does
+             # this is linked only when KS_COMMISSIONER is defined; here we
+             # link the controller library so the server image can do the
+             # same subscription work.
+             esp_matter_controller)
+        list(APPEND KS_SRCS "matter_accessory.cpp" "matter_bridge.cpp" "keystone_bridged_device.cpp"
+             # matter_subscriber: keep chip 0x03 (the Matter pseudo-chip) alive
+             # after the commissioner image hands control back here. It reads
+             # the node table the commissioner persisted (NVS namespace
+             # "matter"), announces chip 0x03 to the brain and (re-)declares
+             # the saved entities, so the app does not see every commissioned
+             # Matter device as "offline".
+             "matter_subscriber.cpp")
     endif()
     # The bridge needs esp-matter's own headers and the integration header of
     # the Electrical Energy Measurement cluster (NotifyCumulativeEnergyMeasured).

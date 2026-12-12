@@ -92,6 +92,7 @@
 #include "commissioner.hpp"
 #ifndef KS_COMMISSIONER
 #include "matter_bridge.hpp"
+#include "matter_subscriber.hpp"
 #endif
 // The accessory (root + aggregator) and the bridge under it.
 #ifndef KS_COMMISSIONER
@@ -1132,20 +1133,24 @@ void on_bus_message(void* /*ctx*/, const hubproto::Header& h,
         g_bus->publish(header(hubproto::MsgType::Declare, kOwnChipId), sbuf, sr.len);
       }
       g_bus->publish(header(hubproto::MsgType::DeclareEnd), nullptr, 0);
-#ifdef KS_COMMISSIONER
-      // A QUERY for the Matter pseudo-chip (0x03) is the core asking the
-      // commissioner to declare its nodes again — it happens whenever the core
-      // starts a fresh declaration cycle (a reboot of the chip, a QUERY from
-      // the heartbeat). The commissioner is the only one that knows the
-      // entities, so it has to answer.
-      //
-      // This was missing: the pseudo-chip never answered, so every Matter
-      // device the hub had commissioned vanished from the app as soon as the
-      // core cleared the chip's entities — and never came back.
+      // A QUERY for the Matter pseudo-chip (0x03) is the core asking it to
+      // declare its nodes again — a fresh declaration cycle (a reboot of the
+      // chip, a QUERY from the chip_monitor's silent-chip probe). The brain's
+      // ChipRouter binds chip 0x03 to this co-processor's bus, so these
+      // queries arrive here in both images; each image answers from the
+      // runtime that actually owns the persisted node table.
       if (h.chip_id == commissioner::kChipId) {
+#ifdef KS_COMMISSIONER
         commissioner::republish();
-      }
+#else
+        // The server image: the commissioner is in the other OTA slot and
+        // not running. matter_subscriber reads the same NVS the commissioner
+        // wrote to and re-publishes HELLO + every DECLARE + DeclareEnd +
+        // heartbeat, so chip 0x03 stays visible and the app shows the
+        // commissioned Matter devices online. See matter_subscriber.cpp.
+        matter_subscriber::on_query();
 #endif
+      }
       return;
     }
     case hubproto::MsgType::ThreadDatasetReq: {
@@ -1747,6 +1752,12 @@ extern "C" void app_main() {
 #endif
 #ifndef KS_COMMISSIONER
   matter_accessory_start(g_bus, g_boot_id);
+  // After the Matter server is up: bring the Matter pseudo-chip (0x03) alive
+  // so the devices this hub commissioned (through the commissioner image in
+  // the other OTA slot) stay visible to the app. Without this the brain's
+  // chip_monitor marks chip 0x03 silent 20 s after the swap back and every
+  // commissioned Matter device goes offline in the app.
+  matter_subscriber::start(g_bus);
 #endif
 
 #endif

@@ -2688,6 +2688,81 @@ mDNS-ответ с rcode≠0 (`IsValidMdns()` требует zero-opcode и zero
 (`SrpServer-----: Add new service`), следующий ответ приходит с `rcode:0`,
 проходит парсер, CHIP извлекает SRV-запись и начинает CASE.
 
+### Матерный датчик был offline после возврата в серверный образ (12.12.2026)
+
+После успешного комиссионинга TIMMERFLOTTE (см. запись выше) датчик в
+приложении был **offline**, значения `null`. Причина: комиссионер владеет
+псевдо-чипом 0x03 (все закомиссированные Matter-устройства висят под ним),
+публикует HELLO/DECLARE/Heartbeat и подписки на кластеры — но только **пока
+он работает**. Сразу после `go_home()` (возврата в серверный образ) чип 0x03
+замолкает; `chip_monitor` брейна через 20 с помечает его `SILENT`, приложение
+показывает устройство offline, а подписки CHIP всё равно уже порваны —
+`DeviceCommissioner` вместе с образом ушёл в другой OTA-слот.
+
+**Step 1 закрыт (12.12.2026; железо проверено):** серверный образ теперь сам
+держит псевдо-чип 0x03 живым.
+`firmware/thread-c6/main/matter_subscriber.{hpp,cpp}` читает ту же NVS
+(`matter/nodes` + `matter/ents`), что писал комиссионер (структуры
+`SavedNodes`/`SavedEntity`/`SavedAttr` держатся bit-identical — любой дрейф
+приводит к magic mismatch и пустому списку, то есть к тому же «сенсор
+пропал»), объявляет chip 0x03 **один раз** (HELLO с тем же `kBootId = 1`,
+что и у комиссионера — иначе `radio_coordinator` стирает только что
+объявленные сущности как «чип перезагрузился»), пушит DECLARE + DeclareEnd +
+Heartbeat, а задача `matter_sub` шлёт heartbeat каждые 5 с. На QUERY от
+брейна (например, при пробе silent-чипа) `on_query()` переигрывает тот же
+цикл, но **без** HELLO (иначе каждый отвеченный QUERY стал бы новым — и
+получилась бы бесконечная петля HELLO↔QUERY, которая выжрала бы UART и
+нагрузила `matter_bridge` на пересоздание bridged-endpoint'ов). Собрано в
+Docker (`scripts/matter-build.sh thread-c6`): +2.7 КБ к серверному образу,
+итог 0x1c2590, свободно 119 KБ в слоте 1.875 МБ. На плате: `matter_subscriber:
+loaded Matter node 0x00414b5300000001: 1 entity(ies)` → `the Matter
+pseudo-chip (chip 0x03) announced itself` (ровно один раз) → `chip 0x03
+announced 1 entity(ies)` (ответ на один-два QUERY брейна подряд, потом
+тишина). В приложении: датчик **online**, `3:0300`/`3:0300:h` — bridged
+endpoints на месте, UniqueID восстановлены.
+
+**Шаг 2 ещё нужен — живые значения.** Что сейчас НЕ работает: STATE-значения
+атрибутов (температура, влажность, батарея). Брейн держит их **только в
+памяти** — после его же перезагрузки или выключения чипа (HELLO со сброшенным
+boot_id) они стираются. До Step 2 **нули/null — норма**, пока TIMMERFLOTTE
+не отчитается сам (max-interval у sleepy-датчика — минуты; быстрый способ
+получить свежие — заново прокомиссионировать: комиссионер читает все
+атрибуты один раз во время `handle_descriptor`). Step 2 — поднять в серверном
+образе **CHIP DeviceCommissioner** и подписаться на каждый сохранённый узел,
+как это делает `commissioner.cpp::subscribe_node()`. Заблокировано четырьмя
+вещами:
+
+- **mDNS-резолвер в домене Thread.** Серверный образ сейчас на
+  `CONFIG_USE_MINIMAL_MDNS=n` (платформенный mDNS через `espressif/mdns`),
+  который ищет `_matter._tcp.local` на Wi-Fi netif. Thread-устройство
+  зарегистрировано в `.default.service.arpa.` через SRP на «ot»-netif — его
+  там не найти. Три патча из `scripts/matter-patches.py` (три label'а домена,
+  расширение `kMaxStoredNameLength` до 96, multicast-ответ OT DnssdServer)
+  применяются сейчас **только** к образу комиссионера
+  (`COMMISSIONER_MODE or APP == COMMISSIONER`). Для серверного образа надо
+  либо распространить патчи туда же (но тогда потеряется публикация
+  `_matter._tcp` в LAN для Apple Home), либо хранить operational-адрес
+  устройства рядом с `node_id` в NVS и подкладывать его прямо в
+  `OperationalSessionSetup`, минуя DNS-SD.
+- **Сосуществование CHIP server + controller.** `esp_matter::start()` уже
+  поднимает `chip::Server` (аксессуар для Apple Home) с фабрикой 1. Добавить
+  `matter_controller_client::init(kNodeId, kFabricId=1, kUdpPort)` поверх —
+  он возьмёт ту же фабрику (устройство в ней уже есть, commissioner при
+  комиссионинге добавил его). Риск: вторая UDP-слушалка на 5580, конфликт за
+  session manager — не проверено.
+- **Бюджет флеша.** Сейчас запас 119 КБ. `esp_matter_controller` при
+  реальном использовании потянет subscribe-command, read-command, CASESession
+  resolve — +несколько десятков КБ. Если упрёмся, придётся выключать ещё
+  Matter-кластеры через patch 7.
+- **Слой owner-хука.** Report приходит на callback CHIP; его надо обрабатывать
+  в своей worker-задаче (как в `commissioner.cpp::handle_attribute`), иначе
+  `publish` пойдёт из под `ScopedChipStackLock` и повесит стек на таскинг-лок.
+
+До Step 2 быстрый обходной путь, который работает сейчас: перепрокомиссионер
+устройство после перезагрузки хаба/перепрошивки чипа — комиссионер прогонит
+`handle_descriptor`, опубликует свежие STATE для всех атрибутов, они
+попадут в реестр брейна и в приложение.
+
 ## Thread RCP mode (idea)
 
 Running the full Matter + Thread + BLE stack on the C6 leaves ~181 KB heap with
