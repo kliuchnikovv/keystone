@@ -2385,6 +2385,100 @@ static mdns_interfaces_t s_esp_netifs[MDNS_MAX_INTERFACES] = {
 
 ### Проблема B: ответчик mDNS не отвечает — причина и починка (08.12.2026)
 
+#### Продолжение: CASE-шаг, разбор по исходникам CHIP и OpenThread (09–10.12.2026)
+
+Проблема B (ответчик mDNS в LAN) починена и **проверена на железе** — см.
+ниже. Остался последний шаг комиссионинга — `FindOperationalForStayActive`,
+то есть **CASE-сессия**. Его разбор:
+
+**Как CHIP ищет операционный адрес** (по исходникам, не по догадкам):
+
+```
+AutoCommissioner: CommissioningStage::kFindOperationalForStayActive
+  → CHIPDeviceController.cpp:3910  CASESessionMgr()->FindOrEstablishSession(...)
+  → AddressResolve_DefaultImpl.cpp:201  Resolver::LookupNode()
+  → Dnssd::Resolver::Instance().ResolveNodeId(peerId)
+  → Resolver_ImplMinimalMdns.cpp
+      имя: <node-id>._matter._tcp.local   (kOperationalServiceName + kLocalDomain)
+      GlobalMinimalMdnsServer::Server().BroadcastUnicastQuery(packet, 5353)
+```
+
+Последняя строка — ключевая: запрос уходит **в сеть, через UDP-транспорт CHIP'а**,
+и в образе комиссионера этот транспорт — **Thread**. Ответить может только
+**DNS-SD сервер в сети**, а он — часть **SRP-сервера** OpenThread.
+
+**Что было не так (четыре вещи, по порядку):**
+
+1. **В образе комиссионера не было SRP-сервера.** `CONFIG_OPENTHREAD_BORDER_ROUTER=y`
+   включает три разные вещи сразу: SRP-сервер, DNS-SD-сервер и border-routing.
+   Образ комиссионера — без BR (нужен backbone, а Wi-Fi-стек ~0.7 МБ в слот
+   1.875 МБ не влезает) ⇒ не было и серверов. **Внутри OpenThread эти вещи
+   независимы**: SRP-сервер упоминает border-routing ровно в одном месте
+   (режим авто-включения), DNS-SD-сервер — **вообще нигде**. ⇒ Свой заголовок
+   конфигурации OpenThread (`main/esp_ot_config_commissioner.h`).
+
+2. **SRP-сервер не стартовал сразу.** Он публикует свою запись в *network data*
+   и поднимается, когда запись добавлена, — а network data непустого (не
+   присоединённого) устройства не публикуется. ⇒ включать его **до** того, как
+   поднялась Thread-роль.
+
+3. **CHIP искал через платформенный mDNS, а не через свой.** Платформенный
+   (espressif/mdns) работает по Wi-Fi, которого в образе комиссионера нет.
+   ⇒ `CONFIG_USE_MINIMAL_MDNS=y`: собственный mDNS CHIP'а, который
+   рассылает запрос через UDP-транспорт, то есть **в Thread**.
+
+4. **Резолвер mDNS не был запущен вовсе.** Его поднимает Matter-*сервер*
+   (`src/app/server/Server.cpp`: `Resolver::Init(DeviceLayer::UDPEndPointManager())`),
+   а образа комиссионера у него нет. ⇒ запускать вручную.
+
+   Тут две ловушки, обе стоили сборки:
+   * **момент**: резолвер привязывает свой сокет на «ot»-netif'е, а адрес на
+     нём появляется через ~10 мс после включения Thread-роли. Запущенный
+     раньше, он привязывается к netif'у без адреса — и запрос уходит
+     «в никуда» (`CHIP_ERROR_NO_ENDPOINT`, 0x46). ⇒ запускать по событию
+     появления IPv6-адреса;
+   * **локи**: создание UDP-эндпоинта идёт через lwIP и ждёт
+     task-switching lock OpenThread — а колбэк OpenThread этот lock **держит**.
+     ⇒ запускать из отдельной задачи, и **под локом CHIP** (иначе
+     `assertChipStackLockedByCurrentThread()` и `abort()` — сам чип уходит в
+     panic-reboot).
+
+**Итог этих четырёх правок на железе:** ошибка сменилась с
+`CHIP_ERROR_NO_CONNECTION` (0x03, мгновенно) на
+`chip[DIS]: Lookup started for 84F4B979B124CAAE-0000000000001234` — то есть
+**резолвер работает и ждёт ответа** (31 с, потом «Timeout waiting for mDNS
+resolution»).
+
+**Последнее препятствие — порт и интерфейс.** DNS-SD сервер OpenThread:
+
+* слушает **UDP 53** (DNS-порт), а CHIP спрашивает на **UDP 5353** (mDNS-порт
+  по RFC 6762) ⇒ вопрос уходил в никуда;
+* привязан к **thread-internal** интерфейсу OpenThread — а такой сокет **не
+  проходит через lwIP**, тогда как CHIP's mDNS живёт именно в lwIP ⇒ запрос
+  и сервер были в **разных сегментах**.
+
+⇒ патч OpenThread (через `scripts/matter-patches.py`, как положено):
+`OPENTHREAD_CONFIG_DNSSD_SERVER_PORT = 5353` и
+`OPENTHREAD_CONFIG_DNSSD_SERVER_BIND_UNSPECIFIED_NETIF = 1` — тогда сокет
+сервера идёт через lwIP, тем же путём, что и запрос CHIP'а, и они встречаются.
+
+**Грабли, на которые ушла большая часть времени:**
+
+* **OpenThread собирается из IDF-копии** (`components/openthread/openthread/`),
+  а не из копии в дереве esp-matter. Файлы идентичны (проверено `diff`), но
+  патчить надо **первую** — патч esp-matter-копии молча ничего не делал.
+* **`SocketIn` требует `(Instance&, Owner&)`** в конструкторе — «просто
+  объявить ещё один сокет» не компилируется.
+* **Лог OpenThread не печатается** на уровне INFO из этих файлов, хотя
+  `CONFIG_OPENTHREAD_LOG_LEVEL=4`. Разбираться пришлось по строкам в
+  объектном файле (`strings … | grep`) — и это сработало: патч в объекте
+  означает, что код собран, а отсутствие сообщения означает, что **функция не
+  вызывается**.
+* **`otPlatLog` — weak-символ**, и `LogInfo`/`LogWarn` в OT-ядре вырезаются
+  компилятором при низком `OPENTHREAD_CONFIG_LOG_LEVEL`.
+
+
+
 **Коротко:** `CONFIG_MDNS_MAX_INTERFACES=2` при трёх включённых
 `CONFIG_MDNS_PREDEF_NETIF_{STA,AP,ETH}` ⇒ инициализатор таблицы интерфейсов
 писал **три** записи в массив из **двух** элементов. Ответчик в эфир не выходил
@@ -2531,6 +2625,68 @@ RAM**: сохраняется только порт (`Settings::SrpServerInfo` �
 `FindOperationalForStayActive` → `Success`, а не `Device connection failed`.
 Со стороны LAN: `dig @224.0.0.251 <node-id>._matter._tcp.local` (или
 `avahi-browse -rt`) должен показать запись устройства.
+
+### Разрешение: CASE-сессия поднимается, устройство попало в хаб (12.12.2026)
+
+После предыдущего этапа (`pair 4660 39441506 569` на комиссионере → Thread-сеть
+с `children=1`) последний шаг (`FindOperationalForStayActive`) всё ещё падал на
+железе: CHIP слал mDNS-запрос `<node-id>._matter._tcp.local`, SRP-сервер в
+сопроцессоре имел запись в **своём** домене (`.default.service.arpa.`), а не
+`.local`, и CASE-сессия не поднималась. Доведено до конца тремя патчами в
+`scripts/matter-patches.py` — проверено на IKEA TIMMERFLOTTE (QR
+`MT:M7GA1CEK01FILB5PV00`, vendor 0x117c, product 0x8005):
+
+**1. CHIP спрашивает в домене Thread, а не в `.local`.** В
+`Resolver_ImplMinimalMdns.cpp::BuildQuery()` `instanceQName[]` оканчивался
+одним label'ом `kLocalDomain = "local"` из `ServiceNaming.h`. По RFC 1035
+§2.3.1 каждый DNS-label — отдельный элемент массива (длиной ≤63 байта), а
+`WriteQName()` считает длину каждого элемента `strlen()` — поэтому передавать
+`"default.service.arpa."` одной строкой **нельзя**: на проводе это станет
+один label длиной 21 и парсер отвергнет. Патч вводит **три** label'а
+`kThreadDnsSdDomain{1,2,3} = "default", "service", "arpa"` и подставляет их
+на место `kLocalDomain`.
+
+**2. Парсер CHIP принимает ответы из того же домена.** `IncrementalResolve.cpp`
+держит три суффикса — `kOperationalSuffix`/`kCommissionableSuffix`/
+`kCommissionerSuffix` — все оканчиваются `kLocalDomain`. Ответы OT SRP-сервера
+приходят с суффиксом `.default.service.arpa.` ⇒ парсер их отбрасывал как
+«сервис не наш». Патч заменяет `kLocalDomain` на те же три label'а.
+
+**Плюс к этому `IncrementalResolve.h::kMaxStoredNameLength = 64` мал** —
+сериализованное имя `<64-бит-instance>._matter._tcp.default.service.arpa.` =
+~69 байт, первый же `mRecordName.Set()` возвращал `CHIP_ERROR_NO_MEMORY`
+(`0x0b` в логе `Could not start SRV record processing: b`). Патч увеличивает
+лимит до **96** — вмещает домен Thread с запасом.
+
+**3. OT DnssdServer отвечает по multicast, а не по unicast.** В
+`core/net/dnssd_server.cpp::Server::Response::Send()` OT отвечает по
+`aMessageInfo.GetPeerAddr()` — это link-local адрес CHIP на **lwIP-овом**
+«ot»-netif. OpenThread-стек про этот адрес **не знает** (он принадлежит
+lwIP-слою), поэтому unicast-пакет на него уходит в радио Thread, ищет внешнего
+владельца и исчезает из локальных сокетов. Патч переписывает peer-адрес на
+`ff02::fb:5353`; флаг `OT_GLUE_LOOP` (`otMessageSetMulticastLoopEnabled(true)`
+в `esp_openthread_netif_glue.c`) доставляет multicast обратно в lwIP «ot»-netif
+— CHIP слышит ответ.
+
+**Проверено на стенде (12.12.2026):** `matter.commission --kind 2 --payload
+e08b2800442047c4a8b304` → `state: scanning → commissioning → done (entity 768)`
+за ~10 с; в консоли мозга `home` показывает
+`0x0300 (Tinfoil) sensor chip3: battery=8 temperature=191 humidity=712`, а в
+логе thread-c6 — `CASE_Sigma1` → `CASE_Sigma2` → `CASE_Sigma3` →
+`Commissioning complete for node ID 0x00414B5300000001: success`. Все три
+патча в `scripts/matter-patches.py` под `COMMISSIONER_MODE or APP ==
+COMMISSIONER` — применяются только при сборке образа комиссионера. **База
+SRP-сервера живёт в RAM**, то есть после смены образа на серверный устройство
+придётся ждать, пока оно само перерегистрируется (sleepy-датчики делают это
+не сразу) — это известный предел, которое это решение не трогает.
+
+**NXDOMAIN-ответы на первых запросах — норма.** CHIP-парсер отвергает любой
+mDNS-ответ с rcode≠0 (`IsValidMdns()` требует zero-opcode и zero-rcode, RFC
+6762 §6). OT отдаёт `rcode:3` до того, как устройство зарегистрировало запись
+в SRP-сервере; CHIP пишет `DNSSD packet parsing failed (for SRV records)` и
+просто повторяет запрос через 1–4 с. Как только устройство регистрируется
+(`SrpServer-----: Add new service`), следующий ответ приходит с `rcode:0`,
+проходит парсер, CHIP извлекает SRV-запись и начинает CASE.
 
 ## Thread RCP mode (idea)
 

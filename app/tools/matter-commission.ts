@@ -4,6 +4,7 @@
 //   npm run matter-commission -- --url ws://192.168.0.33:8080/ws --token <token> \
 //       --payload <hex>
 import { HubClient } from '../src/protocol/client';
+import { pinnedSocketFactory } from './pinned-socket';
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
@@ -15,8 +16,16 @@ const token = arg('token') ?? 'dev-token';
 const payload = arg('payload') ?? '';
 const kind = Number(arg('kind') ?? '2');
 const seconds = Number(arg('seconds') ?? '20');
+const fingerprint = arg('fingerprint');
 
-const client = new HubClient({ url, token, clientName: 'matter-test' });
+const client = new HubClient({
+  url,
+  token,
+  clientName: 'matter-test',
+  ...(url.startsWith('wss://')
+    ? { socketFactory: pinnedSocketFactory, ...(fingerprint ? { pinnedFingerprint: fingerprint } : {}) }
+    : {}),
+});
 
 client.subscribe(() => {
   const s = client.getSnapshot();

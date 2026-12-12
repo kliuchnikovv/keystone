@@ -218,7 +218,365 @@ SCAN_START_NEW = """    ESP_LOGI("BLE Scanner", "starting the BLE scan for %u s"
     if (rc != 0)
 """
 
+# --- 11) the DNS-SD server must also answer on the mDNS port -----------------
+#
+# The CHIP commissioner resolves a device's operational address with an mDNS
+# query for "<node-id>._matter._tcp.local", and CHIP's own minimal mDNS sends
+# that query to **UDP 5353** (src/lib/dnssd/minimal_mdns/Server.cpp:
+# kMdnsPort = 5353 — the mDNS port of RFC 6762).
+#
+# OpenThread's DNS-SD server, on the other hand, binds **UDP 53**
+# (OPENTHREAD_CONFIG_DNSSD_SERVER_PORT): in Thread the DNS-SD server is a DNS
+# server, and the SRP server (which receives the devices' registrations) lives
+# on 53535 and shares that socket. So the query went to 5353, nothing was
+# listening there, and the commissioning died at "FindOperationalForStayActive"
+# with a 31-second "Timeout waiting for mDNS resolution".
+#
+# The port cannot simply be changed: 53535 is published in the Thread network
+# data (that is how a device finds the SRP server), and 53 is the DNS port
+# that the Thread DNS client uses.
+#
+# So the DNS-SD server gets a *second* socket, on 5353, feeding the same
+# handler. A query that arrives on either port is then answered the same way,
+# and the SRP server's registrations (which the DNS-SD server holds — it is
+# the one that answers for them) are reachable over mDNS too.
+# The OpenThread sources that are actually compiled come from the IDF's own
+# openthread component (components/openthread/openthread), not from esp-matter's
+# copy — the two are identical (verified with diff), but only the IDF one ends
+# up in the image. So the patch has to go there.
+DNSSD_SERVER_CPP = Path("/opt/espressif/esp-idf/components/openthread/openthread/"
+                        "src/core/net/dnssd_server.cpp")
+# The ESP-IDF glue that connects lwIP's "ot" netif to the OpenThread stack.
+OT_GLUE_C = Path("/opt/espressif/esp-idf/components/openthread/src/"
+                 "esp_openthread_netif_glue.c")
+DNSSD_NETIF_CPP = Path("/opt/espressif/esp-idf/components/openthread/openthread/"
+                       "src/core/thread/thread_netif.cpp")
+# The config header the OpenThread core is built with: the DNS-SD server's
+# port is a compile-time constant there.
+DNSSD_CONFIG_H = Path("/opt/espressif/esp-idf/components/openthread/openthread/"
+                      "src/core/config/dnssd_server.h")
+DNSSD_SOCK_OLD = """    SuccessOrExit(error = mSocket.Open(kBindUnspecifiedNetif ? Ip6::kNetifUnspecified : Ip6::kNetifThreadInternal));
+    SuccessOrExit(error = mSocket.Bind(kPort));
+"""
+DNSSD_INCLUDE_OLD = """#include "dnssd_server.hpp"
+"""
+DNSSD_INCLUDE_NEW = """#include "dnssd_server.hpp"
+
+// keystone: the diagnostics below print through esp_log_write() directly —
+// the OpenThread log path (otPlatLog) does not reach the console here.
+#include "esp_log.h"
+#include "esp_openthread.h"
+"""
+DNSSD_START_OLD = """Error Server::Start(void)
+{
+    Error error = kErrorNone;
+
+    VerifyOrExit(!IsRunning());
+"""
+DNSSD_START_NEW = """Error Server::Start(void)
+{
+    Error error = kErrorNone;
+
+    // keystone: say that the DNS-SD server is being started — without this
+    // there is no way to tell "the server never started" from "the server
+    // started and does not answer".
+    esp_log_write(ESP_LOG_INFO, "keystone", "keystone: the DNS-SD server is starting");
+
+    VerifyOrExit(!IsRunning());
+"""
+DNSSD_SOCK_NEW = """    SuccessOrExit(error = mSocket.Open(kBindUnspecifiedNetif ? Ip6::kNetifUnspecified : Ip6::kNetifThreadInternal));
+    SuccessOrExit(error = mSocket.Bind(kPort));
+
+    // keystone: subscribe to the mDNS multicast address, so that the queries
+    // of the CHIP commissioner (which are sent to FF02::FB) reach us.
+    //
+    // OpenThread delivers a multicast to the local sockets only for the
+    // addresses somebody subscribed to, and it subscribes to the realm-local
+    // all-nodes and all-routers addresses and to nothing else. Without this
+    // the query was dropped silently and the commissioning died waiting for an
+    // answer that had never been delivered.
+    //
+    // kPort is now the mDNS port (5353) — see the DNSSD_PORT patch in
+    // dnssd_server.h. The DNS port (53) is gone: the commissioner image has no
+    // DNS client, and the SRP server keeps its own socket on 53535.
+    {
+        // "ff02::fb" — the mDNS multicast address.
+        static const uint8_t kMdnsAddressBytes[] = { 0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfb };
+        Ip6::Address mdnsAddress;
+        mdnsAddress.InitFrom(kMdnsAddressBytes);
+        error = Get<Ip6::Netif>().SubscribeExternalMulticast(mdnsAddress);
+        if (error != kErrorNone)
+        {
+            esp_log_write(ESP_LOG_WARN, "keystone", "keystone: could not subscribe to ff02::fb (%d)", error);
+        }
+        else
+        {
+            esp_log_write(ESP_LOG_INFO, "keystone", "keystone: subscribed to ff02::fb — the mDNS queries of the mesh reach us");
+        }
+    }
+    esp_log_write(ESP_LOG_INFO, "keystone", "keystone: the DNS-SD server listens on the mDNS port %u", static_cast<unsigned>(kPort));
+"""
+DNSSD_RECV_OLD = """    Request request;
+
+#if OPENTHREAD_CONFIG_SRP_SERVER_ENABLE"""
+DNSSD_RECV_NEW = """    Request request;
+
+    // keystone: say that a query arrived on the mDNS port — without this there
+    // is no way to tell "the query never came" from "the query came and the
+    // answer was wrong". LogWarn, not LogInfo: see the note in Start().
+    esp_log_write(ESP_LOG_INFO, "keystone", "keystone: a query arrived (from port %u)", aMessageInfo.GetPeerPort());
+
+#if OPENTHREAD_CONFIG_SRP_SERVER_ENABLE"""
+DNSSD_NETIF_INCLUDE_OLD = """#include "thread_netif.hpp"
+"""
+DNSSD_NETIF_INCLUDE_NEW = """#include "thread_netif.hpp"
+
+// keystone: the diagnostic below prints through esp_log_write() directly.
+#include "esp_log.h"
+#include "esp_openthread.h"
+"""
+DNSSD_NETIF_OLD = """#if OPENTHREAD_CONFIG_DNSSD_SERVER_ENABLE
+    IgnoreError(Get<Dns::ServiceDiscovery::Server>().Start());
+#endif
+"""
+DNSSD_NETIF_NEW = """#if OPENTHREAD_CONFIG_DNSSD_SERVER_ENABLE
+    {
+        // keystone: say whether the DNS-SD server came up — without this there
+        // is no way to tell "the server never started" from "the server
+        // started and does not answer".
+        Error dnssdError = Get<Dns::ServiceDiscovery::Server>().Start();
+        esp_log_write(ESP_LOG_INFO, "keystone", "keystone: the DNS-SD server start returned %d", dnssdError);
+    }
+#endif
+"""
+DNSSD_PORT_OLD = """#define OPENTHREAD_CONFIG_DNSSD_SERVER_PORT 53
+"""
+DNSSD_PORT_NEW = """// keystone: the mDNS port (5353), not the DNS port (53).
+//
+// The CHIP commissioner resolves a device's operational address with an mDNS
+// query ("<node-id>._matter._tcp.local"), and CHIP's minimal mDNS sends it to
+// UDP 5353 — the mDNS port of RFC 6762. This server binds the DNS port (53),
+// so the query had nobody to talk to and the commissioning died at
+// "FindOperationalForStayActive" with a 31-second "Timeout waiting for mDNS
+// resolution".
+//
+// The port cannot be shared: the SRP server (which receives the devices'
+// registrations) lives on 53535 and publishes that port in the Thread network
+// data, and the Thread DNS client uses 53. So the DNS-SD server moves to the
+// mDNS port instead — the commissioner's image has no DNS client to speak of,
+// and the SRP server keeps its own socket.
+#define OPENTHREAD_CONFIG_DNSSD_SERVER_PORT 5353
+
+// keystone: and bind it to the unspecified interface, so that the socket uses
+// the *platform* UDP (lwIP) instead of the Thread-internal one.
+//
+// The distinction matters: a socket on the Thread-internal interface never
+// goes through lwIP, and CHIP's mDNS lives in lwIP — so the query and the
+// server were in two different segments and the answer could not come back.
+// With the unspecified interface the socket goes through lwIP, the same path
+// the CHIP query takes, and the two meet.
+#define OPENTHREAD_CONFIG_DNSSD_SERVER_BIND_UNSPECIFIED_NETIF 1
+"""
+# --- 12) the commissioner must ask in the Thread DNS-SD domain --------------
+#
+# The CHIP commissioner resolves a device's operational address with an mDNS
+# query for "<node-id>._matter._tcp.local" (CHIP's ServiceNaming.h:
+# kLocalDomain = "local"), and the answer comes from the DNS-SD server.
+#
+# In the LAN that is right — "local" is the mDNS domain. In a Thread network
+# it is wrong: the Thread DNS-SD server keeps its records in the domain
+# "default.service.arpa." (the SRP server's domain), and it matches the query
+# name exactly (core/net/dnssd_server.cpp: Name::CompareName against the
+# host's full name "<node-id>.default.service.arpa."). So the query for
+# "<node-id>._matter._tcp.local" matched nothing, and the commissioning died at
+# "FindOperationalForStayActive" with a 31-second "Timeout waiting for mDNS
+# resolution".
+#
+# The instance name matters too: the SRP server holds the service under
+# "<node-id>._matter._tcp.default.service.arpa." (the type is part of the
+# instance name), so the query has to carry the type as well — which the
+# original code does.
+#
+# This file is compiled only when CHIP uses its minimal mDNS
+# (src/lib/dnssd/BUILD.gn: "if (chip_mdns_minimal)"), and the minimal mDNS is
+# only used in the commissioner's image (the server image uses the platform
+# mDNS, where "local" is the right domain and the LAN is the right place).
+# So the patch cannot affect the server image.
+CHIP_RESOLVER_CPP = (ROOT / "connectedhomeip/connectedhomeip/src/lib/dnssd/"
+                    "Resolver_ImplMinimalMdns.cpp")
+CHIP_DOMAIN_OLD = """    const char * instanceQName[] = { nameBuffer, kOperationalServiceName, kOperationalProtocol, kLocalDomain };
+"""
+CHIP_DOMAIN_NEW = """    // keystone: the Thread DNS-SD domain, not the LAN one.
+    //
+    // In a Thread network the DNS-SD server keeps its records in
+    // "default.service.arpa." (the SRP server's domain) and matches the query
+    // name exactly, so a query in the LAN domain ("local") finds nothing and
+    // the commissioner waits for an answer that will never come.
+    //
+    // The domain must be ***three*** labels — "default", "service", "arpa" —
+    // not one "default.service.arpa." string: DNS encodes each label as
+    // `len` + `bytes`, and WriteQName uses strlen() on the array entry, so a
+    // single 21-byte string would go on the wire as one label of length 21
+    // (with dots inside), which no DNS parser accepts (RFC 1035 §2.3.1).
+    //
+    // This file is compiled only when CHIP uses its minimal mDNS, which is
+    // only the case in the commissioner's image — the server image uses the
+    // platform mDNS over the LAN, where "local" is the right domain.
+    const char * instanceQName[] = { nameBuffer, kOperationalServiceName, kOperationalProtocol,
+                                     kThreadDnsSdDomain1, kThreadDnsSdDomain2, kThreadDnsSdDomain3 };
+"""
+CHIP_DOMAIN_CONST_OLD = """constexpr size_t kMdnsMaxPacketSize = 1024;
+constexpr uint16_t kMdnsPort        = 5353;
+"""
+CHIP_DOMAIN_CONST_NEW = """constexpr size_t kMdnsMaxPacketSize = 1024;
+constexpr uint16_t kMdnsPort        = 5353;
+
+// keystone: the Thread DNS-SD domain (the SRP server's domain), three labels.
+//
+// The LAN mDNS domain is "local" (kLocalDomain in ServiceNaming.h), and in
+// the LAN it is the right one — but the Thread DNS-SD server keeps its
+// records in "default.service.arpa." and matches the query name exactly, so
+// a query in the LAN domain finds nothing. The domain has to be sent as
+// three separate labels (not one "default.service.arpa." string): DNS
+// serialises each label as `len` + `bytes`, and a label cannot contain dots.
+constexpr char kThreadDnsSdDomain1[] = "default";
+constexpr char kThreadDnsSdDomain2[] = "service";
+constexpr char kThreadDnsSdDomain3[] = "arpa";
+"""
+
+# --- 12b) The ANSWER parser must look for the Thread DNS-SD domain too ------
+#
+# IncrementalResolve.cpp holds the suffix the parser matches against when it
+# reads incoming SRV/PTR/TXT answers: kOperationalSuffix / kCommissionableSuffix /
+# kCommissionerSuffix. Each ends with kLocalDomain — so an answer that comes
+# back in "default.service.arpa." (ours, after the BuildQuery patch above) is
+# rejected as "a record from a service we are not interested in" and the
+# resolver timeouts anyway. Replacing the one-label kLocalDomain with the three
+# labels of the Thread DNS-SD domain makes the parser accept the answers the
+# OpenThread DnssdServer actually sends.
+CHIP_INC_RESOLVE_CPP = (ROOT / "connectedhomeip/connectedhomeip/src/lib/dnssd/"
+                        "IncrementalResolve.cpp")
+CHIP_INC_RESOLVE_OLD = """constexpr QNamePart kOperationalSuffix[]    = { kOperationalServiceName, kOperationalProtocol, kLocalDomain };
+constexpr QNamePart kCommissionableSuffix[] = { kCommissionableServiceName, kCommissionProtocol, kLocalDomain };
+constexpr QNamePart kCommissionerSuffix[]   = { kCommissionerServiceName, kCommissionProtocol, kLocalDomain };
+"""
+CHIP_INC_RESOLVE_NEW = """// keystone: three labels ("default", "service", "arpa"), not the one-label
+// "local" — the commissioner queries and receives answers in the Thread
+// DNS-SD domain (the SRP server's domain). See Resolver_ImplMinimalMdns.cpp
+// (kThreadDnsSdDomain{1,2,3}) and the comment on that patch.
+constexpr QNamePart kOperationalSuffix[]    = { kOperationalServiceName, kOperationalProtocol, "default", "service", "arpa" };
+constexpr QNamePart kCommissionableSuffix[] = { kCommissionableServiceName, kCommissionProtocol, "default", "service", "arpa" };
+constexpr QNamePart kCommissionerSuffix[]   = { kCommissionerServiceName, kCommissionProtocol, "default", "service", "arpa" };
+"""
+
+# --- 12b.1) StoredServerName must hold a longer name ----------------------
+#
+# IncrementalResolve.h caps StoredServerName::mNameBuffer at 64 bytes, enough
+# for "<64-bit-instance>._matter._tcp.local." but not for the Thread form
+# "<instance>._matter._tcp.default.service.arpa." — the latter serialises to
+# ~69 bytes with the added "default"/"service"/"arpa" labels, so the first
+# mRecordName.Set() returns CHIP_ERROR_NO_MEMORY (0x0b). Bumping the limit to
+# 96 covers the Thread DNS-SD domain with room to spare.
+CHIP_INC_RESOLVE_H = (ROOT / "connectedhomeip/connectedhomeip/src/lib/dnssd/"
+                      "IncrementalResolve.h")
+CHIP_INC_RESOLVE_H_OLD = "    static constexpr size_t kMaxStoredNameLength = 64;"
+CHIP_INC_RESOLVE_H_NEW = "    static constexpr size_t kMaxStoredNameLength = 96; // keystone: fits .default.service.arpa."
+
+# --- 12c) The OT DnssdServer must answer via multicast, not unicast ----------
+#
+# OT's DnssdServer replies to the UDP peer that asked (aMessageInfo.GetPeerAddr()),
+# which is CHIP's link-local address on lwIP's "ot" netif. That address is a
+# *lwIP* netif address — the OpenThread stack itself has no record of it, so
+# otIp6Send() for a unicast destination on that address routes it out over the
+# Thread radio looking for an off-device owner, and the answer vanishes from
+# the local sockets. The multicast loopback flag (OT_GLUE patch below) only
+# helps with multicast packets.
+#
+# So we make every DnssdServer reply go to the mDNS multicast FF02::FB. The
+# minimum-mDNS client listens on it (Server.cpp subscribes to that address),
+# and the multicast loopback flag makes OpenThread deliver its own multicast
+# back into the lwIP "ot" netif where CHIP picks it up.
+OT_DNSSD_SEND_CPP = Path("/opt/espressif/esp-idf/components/openthread/openthread/src/core/net/dnssd_server.cpp")
+OT_DNSSD_SEND_OLD = """    mMessage->Write(0, mHeader);
+
+    SuccessOrExit(Get<Server>().mSocket.SendTo(*mMessage, aMessageInfo));
+"""
+OT_DNSSD_SEND_NEW = """    mMessage->Write(0, mHeader);
+
+    // keystone: reply over multicast so lwIP's "ot" netif (which OT does not
+    // know about) receives the answer. See the comment on OT_DNSSD_SEND in
+    // scripts/matter-patches.py: unicast to the CHIP peer address never comes
+    // back, because OT routes it out over the Thread radio.
+    {
+        Ip6::MessageInfo mcastInfo = aMessageInfo;
+        IgnoreError(mcastInfo.GetPeerAddr().FromString("ff02::fb"));
+        mcastInfo.SetPeerPort(5353);
+        SuccessOrExit(Get<Server>().mSocket.SendTo(*mMessage, mcastInfo));
+    }
+"""
+
+# --- 13) the DNS-SD server must hear the mDNS queries of the mesh ----------
+#
+# The CHIP commissioner resolves a device's operational address with an mDNS
+# query and sends it to **FF02::FB** (the mDNS multicast address — CHIP's
+# minimal mDNS hardcodes it, src/lib/dnssd/minimal_mdns/Server.cpp:
+# BroadcastIpAddresses::Get()). The query travels through lwIP's "ot" netif
+# into the OpenThread Thread-internal interface.
+#
+# And there it stops: OpenThread delivers a multicast to the local sockets
+# **only if somebody subscribed to it** (core/net/ip6.cpp: DetermineAction —
+# "the device has a sleepy child that is subscribed to the destination
+# address"; core/net/netif.cpp: the multicast list). OpenThread subscribes to
+# the realm-local all-nodes and all-routers addresses, and to **nothing else** —
+# FF02::FB was not in the list, so the query was silently dropped and the
+# commissioning died at "FindOperationalForStayActive" with a 31-second
+# "Timeout waiting for mDNS resolution".
+#
+# Subscribing is what `Netif::SubscribeExternalMulticast()` does, and it accepts
+# FF02::FB: it only rejects OpenThread's own fixed addresses (the all-routers
+# and all-nodes chain). It is done in Start() in dnssd_server.cpp, next to the
+# socket open — see DNSSD_SOCK_NEW above.
+
+# The multicast loopback flag: without it OpenThread drops a multicast packet
+# that was sent from the Thread interface to the Thread interface — which is
+# exactly what the commissioner's mDNS query is (CHIP sends it to FF02::FB
+# through lwIP's "ot" netif, and the DNS-SD server of the same chip is the
+# one that has to hear it).
+OT_GLUE_LOOP_OLD = '''    otMessage *message = otIp6NewMessage(esp_openthread_get_instance(), &settings);
+    if (message == NULL) {
+        ESP_LOGE(OT_PLAT_LOG_TAG, "Failed to allocate OpenThread message");
+        ExitNow(error = ESP_ERR_NO_MEM);
+    }
+
+    ot_error = otMessageAppend(message, buffer, len);
+'''
+OT_GLUE_LOOP_NEW = '''    otMessage *message = otIp6NewMessage(esp_openthread_get_instance(), &settings);
+    if (message == NULL) {
+        ESP_LOGE(OT_PLAT_LOG_TAG, "Failed to allocate OpenThread message");
+        ExitNow(error = ESP_ERR_NO_MEM);
+    }
+
+    // keystone: deliver a multicast to the local sockets as well.
+    //
+    // OpenThread drops a multicast that is sent from the Thread interface to
+    // the Thread interface, unless the message carries the multicast loopback
+    // flag (core/net/ip6.cpp: "Accept if `MulticastLoop` is enabled"). The
+    // flag is off by default, so a query that lwIP's "ot" netif sent to
+    // FF02::FB — the mDNS address the CHIP commissioner asks on — never
+    // reached the DNS-SD server of the same chip, and the commissioning died
+    // at "FindOperationalForStayActive" waiting for an answer that had never
+    // been delivered.
+    //
+    // The flag only matters for multicast destinations; for a unicast one
+    // OpenThread ignores it.
+    otMessageSetMulticastLoopEnabled(message, true);
+
+    ot_error = otMessageAppend(message, buffer, len);
+'''
+
 # --- 4) cancelling a connect must not panic on a dead host -----------------
+
 #
 # CancelConnect() calls ble_gap_conn_cancel(), which asks the NimBLE host
 # whether it is enabled — ble_hs_is_enabled() reads the host context. If the
@@ -414,6 +772,32 @@ def main():
     patch(SUBSCRIBE_CMD, DML_INCLUDE_OLD, DML_INCLUDE_NEW, "subscribe command: no DataModelLogger include", CTRL_APPS + (BRIDGE,))
     patch(SUBSCRIBE_CMD, DML_ATTR_OLD, DML_ATTR_NEW, "subscribe command: no DataModelLogger::LogAttribute", CTRL_APPS + (BRIDGE,))
     patch(SUBSCRIBE_CMD, DML_EVENT_OLD, DML_EVENT_NEW, "subscribe command: no DataModelLogger::LogEvent", CTRL_APPS + (BRIDGE,))
+    # The DNS-SD server's mDNS port: the CHIP commissioner asks on 5353, and
+    # OpenThread's DNS-SD server binds the DNS port (53). The single socket
+    # moves to 5353 (DNSSD_PORT patch below); the commissioner image has no
+    # DNS client, and the SRP server keeps its own socket on 53535. The
+    # ff02::fb subscription happens in Start() next to the socket open.
+    #
+    # These patches only apply to the commissioner image — the server image's
+    # Border Router needs the DNS-SD server on 53, where the Thread DNS clients
+    # expect to find it. Gated on COMMISSIONER_MODE (thread-c6 --commissioner)
+    # and APP == commissioner-c6.
+    if COMMISSIONER_MODE or APP == COMMISSIONER:
+        patch(DNSSD_SERVER_CPP, DNSSD_INCLUDE_OLD, DNSSD_INCLUDE_NEW, "DNS-SD server: the esp_log include")
+        patch(DNSSD_SERVER_CPP, DNSSD_START_OLD, DNSSD_START_NEW, "DNS-SD server: say that it is starting")
+        patch(DNSSD_SERVER_CPP, DNSSD_SOCK_OLD, DNSSD_SOCK_NEW, "DNS-SD server: subscribe to ff02::fb next to the socket open")
+        patch(DNSSD_SERVER_CPP, DNSSD_RECV_OLD, DNSSD_RECV_NEW, "DNS-SD server: log the queries that arrive")
+        patch(DNSSD_NETIF_CPP, DNSSD_NETIF_INCLUDE_OLD, DNSSD_NETIF_INCLUDE_NEW, "DNS-SD server: the esp_log include")
+        patch(DNSSD_NETIF_CPP, DNSSD_NETIF_OLD, DNSSD_NETIF_NEW, "DNS-SD server: say whether it started")
+        patch(DNSSD_CONFIG_H, DNSSD_PORT_OLD, DNSSD_PORT_NEW, "DNS-SD server: listen on the mDNS port (5353)")
+        # The commissioner must ask in the Thread DNS-SD domain ("default.service.arpa."),
+        # not in the LAN one ("local") — see the comment on the patch.
+        patch(CHIP_RESOLVER_CPP, CHIP_DOMAIN_CONST_OLD, CHIP_DOMAIN_CONST_NEW, "the resolver: the Thread DNS-SD domain")
+        patch(CHIP_RESOLVER_CPP, CHIP_DOMAIN_OLD, CHIP_DOMAIN_NEW, "the resolver: ask in the Thread DNS-SD domain")
+        patch(CHIP_INC_RESOLVE_CPP, CHIP_INC_RESOLVE_OLD, CHIP_INC_RESOLVE_NEW, "the answer parser: accept the Thread DNS-SD domain")
+        patch(CHIP_INC_RESOLVE_H, CHIP_INC_RESOLVE_H_OLD, CHIP_INC_RESOLVE_H_NEW, "the answer parser: room for the longer name")
+        patch(OT_DNSSD_SEND_CPP, OT_DNSSD_SEND_OLD, OT_DNSSD_SEND_NEW, "the ot dnssd server: reply over multicast")
+        patch(OT_GLUE_C, OT_GLUE_LOOP_OLD, OT_GLUE_LOOP_NEW, "the ot netif: deliver a multicast to the local sockets")
     prune_clusters()
 
 

@@ -49,3 +49,20 @@
 
 #define OPENTHREAD_CONFIG_SRP_SERVER_ENABLE 1
 #define OPENTHREAD_CONFIG_DNSSD_SERVER_ENABLE 1
+
+/*
+ * CHIP's platform DNS-SD (src/platform/ESP32/DnssdImpl.cpp) delegates to
+ * OpenThreadDnssdImpl, which in turn calls otDnsClientResolveService() and
+ * otSrpClient*(). Both are gated at compile time by OpenThread defines.
+ * The IDF's own header (openthread-core-esp32x-ftd-config.h) turns them on
+ * from Kconfig:
+ *
+ *   #define OPENTHREAD_CONFIG_DNS_CLIENT_ENABLE CONFIG_OPENTHREAD_DNS_CLIENT
+ *   #define OPENTHREAD_CONFIG_SRP_CLIENT_ENABLE CONFIG_OPENTHREAD_SRP_CLIENT
+ *
+ * and guards them with "#if defined(FOO) && !(FOO == CONFIG_FOO) #error" — so
+ * redefining them in this header makes the build fail. Setting the Kconfig
+ * values (CONFIG_OPENTHREAD_DNS_CLIENT=y and CONFIG_OPENTHREAD_SRP_CLIENT=y
+ * in sdkconfig.defaults.commissioner) is what turns them on; do NOT set
+ * them again here.
+ */

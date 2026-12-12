@@ -40,27 +40,35 @@
 CONFIG_OPENTHREAD_BORDER_ROUTER=n
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
 
-# --- CHIP's own mDNS, not the platform one ---
+# --- CHIP's minimal mDNS, with its domain rewritten to Thread's ---
 #
-# CHIP has two mDNS implementations: the platform one (the espressif/mdns
-# component, CONFIG_USE_MINIMAL_MDNS=n) and its own minimal one (=y). They are
-# not interchangeable here:
+# CHIP's platform DNS-SD (DnssdImpl.cpp) is the straightforward route for the
+# resolver (it delegates to OpenThreadDnssdImpl → otDnsClientResolveService(),
+# which already knows the Thread DNS-SD domain "default.service.arpa."); we
+# tried it once. It needs OPENTHREAD_SRP_CLIENT, which collides with the
+# SRP *server* we run here — ThreadStackMgr().ClearSrpHost() during
+# OpenThreadDnssdInit fails and the whole DeviceControllerFactory::Init() dies
+# with ESP_FAIL at "Failed to initialize DeviceControllerFactory". We cannot
+# drop our SRP server (the commissioned device publishes its operational
+# "_matter._tcp" record into it), and we cannot run an SRP server + an SRP
+# client on the same OpenThread node in any usable way.
 #
-#   * the *platform* one asks over the **Wi-Fi** — and this image has no
-#     Wi-Fi at all. Worse, the component is not even linked into it (the
-#     commissioner's REQUIRES list has no mdns), so CHIP's DNS-SD fails to
-#     initialise and the resolver never starts: the commissioning died at
-#     "FindOperationalForStayActive" with CHIP_ERROR_NO_CONNECTION
-#     *immediately*, without a single query going out;
-#   * the *minimal* one broadcasts over CHIP's own UDP transport — which in
-#     this image is the **Thread** transport. That is exactly what is needed:
-#     the query goes into the mesh, and the SRP/DNS-SD server we run here
-#     (see main/esp_ot_config_commissioner.h) answers it.
-#
-# The server image keeps the platform mDNS: it has Wi-Fi, and the LAN is where
-# its records belong (the reflection of the mesh devices' records, and the
-# accessory's own "_matter._tcp" for Apple Home).
+# So we keep the minimal mDNS and fix the domain on the other side:
+# scripts/matter-patches.py replaces "local" with "default.service.arpa." in
+# the two CHIP files that write that suffix on queries and read it on
+# answers (Resolver_ImplMinimalMdns.cpp and IncrementalResolve.cpp). The
+# packets then speak the same domain the OpenThread DnssdServer and SRP
+# server use, and the NXDOMAIN loop from earlier commissioning attempts
+# stops.
 CONFIG_USE_MINIMAL_MDNS=y
+
+# --- The OpenThread log at INFO ---
+#
+# The commissioner's image is where the SRP and DNS-SD servers live, and
+# their messages ("Selected port", "Start listening on port", "Add new
+# service") are INFO — at NOTE they are invisible, and then "nobody answered
+# the mDNS query" and "the server never started" look exactly the same.
+CONFIG_OPENTHREAD_LOG_LEVEL_INFO=y
 
 # --- The SRP and DNS-SD servers, without the Border Router ---
 #
