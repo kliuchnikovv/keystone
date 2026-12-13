@@ -85,6 +85,7 @@ export function DeviceSheet({
   const [renaming, setRenaming] = useState(false);
   const [changingRoom, setChangingRoom] = useState(false);
   const [updating, setUpdating] = useState(false);
+  const [confirmingRemove, setConfirmingRemove] = useState(false);
   const sw = primarySwitch(entity);
   const title = stripRoomPrefix(deviceTitle(entity)) || deviceTitle(entity);
   const battery = attrOf(entity, 'battery');
@@ -283,12 +284,43 @@ export function DeviceSheet({
             a11y={`Remove ${title}`}
             glyph={<Glyph name="trash" size={18} color={t.bad} />}
             onPress={() => {
-              onClose();
-              onRemove();
+              // Confirm inline inside this sheet rather than closing one Modal
+              // and opening a second Modal in the same tick: on iOS UIKit
+              // silently drops the second presentation while the first is
+              // still dismissing.
+              setRenaming(false);
+              setChangingRoom(false);
+              setUpdating(false);
+              setConfirmingRemove(true);
             }}
           />
         ) : null}
       </View>
+
+      {confirmingRemove && onRemove ? (
+        <View style={[styles.block, { borderTopColor: t.border }]}>
+          <Text style={{ color: t.text, fontSize: 15, fontWeight: '600' }}>
+            Remove {deviceTitle(entity)}?
+          </Text>
+          <Text style={{ color: t.muted, fontSize: 13, lineHeight: 19 }}>
+            This will remove it from the hub and from Apple Home.
+          </Text>
+          <View style={styles.renameButtons}>
+            <Button kind="secondary" size="compact" label="Cancel" onPress={() => setConfirmingRemove(false)} />
+            <Button
+              kind="danger"
+              size="compact"
+              label="Remove device"
+              a11y="Remove device"
+              onPress={() => {
+                setConfirmingRemove(false);
+                onClose();
+                onRemove();
+              }}
+            />
+          </View>
+        </View>
+      ) : null}
 
       {updating && onStartUpdate ? (
         <FirmwareUpdatePanel

@@ -40,6 +40,7 @@
 #include "esp_openthread_netif_glue.h"
 #include "esp_openthread_types.h"
 #include "esp_netif.h"
+#include "esp_netif_sntp.h"
 #include "esp_vfs_eventfd.h"
 #include "soc/soc_caps.h"
 #include <openthread/dataset.h>
@@ -50,6 +51,7 @@
 #include <openthread/srp_server.h>
 #include <openthread/thread.h>
 #include <openthread/thread_ftd.h>
+#include <ctime>
 
 #ifndef KS_COMMISSIONER
 // The Border Router and its Wi-Fi backbone — the server image only.
@@ -176,6 +178,70 @@ hubproto::Header header(hubproto::MsgType type,
 constexpr char kThreadNs[] = "thread_net";
 constexpr char kThreadDsKey[] = "ds";
 constexpr char kThreadNetName[] = "keystone-home";
+
+// --- The Matter devices this hub commissioned --------------------------------
+//
+// The table of commissioned Matter nodes lives in the NVS namespace "matter"
+// (written by the commissioner image: the node ids, the entity lists and the
+// operational addresses). It is the hub's memory of what it owns — as
+// important as the Thread dataset, and for the same reason: it must survive
+// a crash-loop wipe.
+//
+// The wipe exists to clear the leftovers of a crash loop. But this table is
+// not a leftover: without it the devices are gone from the app (the server
+// image declares them from the table), and a wipe triggered by, say, a USB
+// re-plug would take them out of the house. So the blobs are read out before
+// the wipe and written back after it — exactly like the dataset above.
+
+constexpr char kMatterNs[] = "matter";
+constexpr char kMatterNodesKey[] = "nodes";
+constexpr char kMatterEntsKey[] = "ents";
+constexpr char kMatterAddrsKey[] = "addrs";
+
+// The three blobs, snapshotted before the wipe and put back after it.
+// SavedEntities is 4 + 4 + 4*4*(4 + 8*12) = 1608 bytes (padded up to 2048).
+struct MatterTable {
+  bool valid = false;
+  std::uint8_t nodes[64] = {};
+  std::size_t nodes_len = 0;
+  std::uint8_t ents[2048] = {};
+  std::size_t ents_len = 0;
+  std::uint8_t addrs[128] = {};
+  std::size_t addrs_len = 0;
+};
+
+bool read_blob(nvs_handle_t h, const char* key, std::uint8_t* out, std::size_t cap,
+                std::size_t& len) {
+  len = cap;
+  return nvs_get_blob(h, key, out, &len) == ESP_OK;
+}
+
+void matter_read_table(MatterTable& table) {
+  nvs_handle_t h;
+  if (nvs_open(kMatterNs, NVS_READONLY, &h) != ESP_OK) return;
+  const bool nodes = read_blob(h, kMatterNodesKey, table.nodes, sizeof(table.nodes), table.nodes_len);
+  const bool ents = read_blob(h, kMatterEntsKey, table.ents, sizeof(table.ents), table.ents_len);
+  const bool addrs = read_blob(h, kMatterAddrsKey, table.addrs, sizeof(table.addrs), table.addrs_len);
+  nvs_close(h);
+  table.valid = nodes || ents || addrs;
+  if (table.valid) {
+    ESP_LOGI(kTag, "the Matter table is kept across the wipe (%u/%u/%u bytes)",
+             static_cast<unsigned>(table.nodes_len), static_cast<unsigned>(table.ents_len),
+             static_cast<unsigned>(table.addrs_len));
+  }
+}
+
+void matter_write_table(const MatterTable& table) {
+  if (!table.valid) return;
+  nvs_handle_t h;
+  if (nvs_open(kMatterNs, NVS_READWRITE, &h) != ESP_OK) return;
+  if (table.nodes_len > 0) nvs_set_blob(h, kMatterNodesKey, table.nodes, table.nodes_len);
+  if (table.ents_len > 0) nvs_set_blob(h, kMatterEntsKey, table.ents, table.ents_len);
+  if (table.addrs_len > 0) nvs_set_blob(h, kMatterAddrsKey, table.addrs, table.addrs_len);
+  nvs_commit(h);
+  nvs_close(h);
+  ESP_LOGI(kTag, "the Matter table survived the wipe");
+}
 
 // The Thread channel. The Wi-Fi backbone of this chip sits on channel 6 of the
 // home network (2417-2457 MHz), and the C6 has one radio for Wi-Fi and
@@ -959,6 +1025,48 @@ static bool wait_backbone_ipv6(std::uint32_t timeout_ms) {
   return false;
 }
 
+// ---- the wall clock --------------------------------------------------------------------------
+//
+// CHIP needs a real time, and so does every Matter device it talks to.
+//
+// Without one, the CASE session falls back to the "last known good" time, and
+// a sleepy sensor that has no clock of its own cannot check the validity of
+// our operational credentials: it answers the Sigma2 with a status report
+// "invalid fabric index", and the session never opens. That is what stopped
+// the subscription from the server image: the device was there and answered,
+// but the handshake died on a missing timestamp.
+//
+// The brain asks pool.ntp.org for the time; this chip does the same, over its
+// Wi-Fi backbone, as soon as the interface has an address.
+
+static bool s_sntp_initialized = false;
+
+static void time_sync_notification_cb(struct timeval* tv) {
+  if (tv == nullptr) return;
+  time_t now = tv->tv_sec;
+  struct tm timeinfo{};
+  localtime_r(&now, &timeinfo);
+  char buf[64];
+  strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
+  ESP_LOGI(kTag, "Time synchronized via SNTP: %s", buf);
+}
+
+static void sntp_init() {
+  if (s_sntp_initialized) return;
+  setenv("TZ", "UTC", 0);
+  tzset();
+
+  esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+  config.sync_cb = time_sync_notification_cb;
+  const esp_err_t err = esp_netif_sntp_init(&config);
+  if (err == ESP_OK) {
+    s_sntp_initialized = true;
+    ESP_LOGI(kTag, "SNTP initialized with pool.ntp.org");
+  } else {
+    ESP_LOGW(kTag, "SNTP init failed: 0x%x", static_cast<unsigned>(err));
+  }
+}
+
 void wifi_event(void* /*arg*/, esp_event_base_t base, int32_t id, void* data) {
   if (base == WIFI_EVENT) {
     switch (id) {
@@ -990,6 +1098,12 @@ void wifi_event(void* /*arg*/, esp_event_base_t base, int32_t id, void* data) {
       wifi_ipv6_linklocal();
       g_wifi_connected = true;
       if (g_wifi_got_ip) xSemaphoreGive(g_wifi_got_ip);
+      // The wall clock, as soon as there is a network to ask. CHIP needs it:
+      // without a real time the CASE session falls back to the "last known
+      // good" time, and a sleepy Matter device that has no clock of its own
+      // refuses the session with "invalid fabric index" — the device cannot
+      // check the validity of our operational credentials without a time.
+      sntp_init();
     }
   }
 }
@@ -1314,11 +1428,17 @@ void on_bus_message(void* /*ctx*/, const hubproto::Header& h,
 #ifdef KS_COMMISSIONER
         commissioner::meta(attr, arg);
 #else
-        // This image is the Thread border router: it has no CHIP controller,
-        // so it cannot take a device out of a fabric. Say so instead of
-        // letting the request disappear.
-        ESP_LOGW(kTag, "the brain asked for a Matter meta op (%u) — this image has no commissioner",
-                 static_cast<unsigned>(attr));
+        if (attr == hubproto::kChipMetaUnpair) {
+          // Remove the device from the persisted Matter node table, stop its
+          // subscription and undeclare its entities so the brain and the bridge
+          // drop it immediately (even without swapping to the commissioner slot).
+          matter_subscriber::unpair(arg);
+        } else {
+          // This image is the Thread border router: it has no CHIP controller
+          // for other meta ops (such as identify).
+          ESP_LOGW(kTag, "the brain asked for a Matter meta op (%u) — this image has no commissioner",
+                   static_cast<unsigned>(attr));
+        }
 #endif
         return;
       }
@@ -1625,7 +1745,24 @@ extern "C" void app_main() {
   // protects OTA-delivered images — this only overrides the initial USB flash.
   esp_ota_mark_app_valid_cancel_rollback();
   status_led::init();
-  g_boot_id = fw::next_boot_id();
+  // A crash loop means "wipe NVS". But the boot counter counts *every* start,
+  // and most starts are not crashes: opening the USB port resets the chip
+  // (rst:0x15), a swap of the OTA slot reboots it, a power cycle reboots it.
+  // Fifty of those — a bench where the console is opened repeatedly, a USB
+  // hub that bounces — and the wipe fires on a chip that is working fine,
+  // taking the Matter devices out of the house.
+  //
+  // So the counter is only advanced when the previous run ended in a crash:
+  // a panic, a watchdog, a CPU lockup. Those are the runs whose leftovers
+  // are worth clearing.
+  const esp_reset_reason_t reset_reason = esp_reset_reason();
+  const bool crashed = (reset_reason == ESP_RST_PANIC) ||
+                       (reset_reason == ESP_RST_INT_WDT) ||
+                       (reset_reason == ESP_RST_TASK_WDT) ||
+                       (reset_reason == ESP_RST_WDT) ||
+                       (reset_reason == ESP_RST_CPU_LOCKUP) ||
+                       (reset_reason == ESP_RST_BROWNOUT);
+  g_boot_id = fw::next_boot_id(crashed);
   if (g_boot_id > 50) {
     // A crash loop used to mean "wipe NVS". But this partition now holds the
     // Thread network: the PAN id, the network keys and — through the Border
@@ -1637,17 +1774,23 @@ extern "C" void app_main() {
     // the crash-looper's leftovers are lost.
     otOperationalDatasetTlvs saved{};
     const bool keep_network = thread_load_dataset(saved);
+    // The Matter devices this hub commissioned: as important as the network
+    // itself (without the table they vanish from the app), and for the same
+    // reason it has to survive the wipe.
+    MatterTable matter_table;
+    matter_read_table(matter_table);
     ESP_LOGW(kTag,
              "crash loop detected (boot_id=%u > 50): erasing NVS to recover%s", g_boot_id,
              keep_network ? " (the Thread network is kept)" : "");
     nvs_flash_erase();
     nvs_flash_init();
-    g_boot_id = fw::next_boot_id();  // restarts at 1
+    g_boot_id = fw::next_boot_id(crashed);
     if (keep_network) {
       thread_save_dataset(saved);
       ESP_LOGI(kTag, "the Thread network survived the wipe (%u bytes of dataset)",
                static_cast<unsigned>(saved.mLength));
     }
+    matter_write_table(matter_table);
   }
   start_console();
 

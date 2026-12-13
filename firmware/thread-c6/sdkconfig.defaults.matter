@@ -133,6 +133,20 @@ CONFIG_MBEDTLS_HKDF_C=y
 CONFIG_ESP_MATTER_MAX_DYNAMIC_ENDPOINT_COUNT=22
 CONFIG_ESP_MATTER_AGGREGATOR_ENDPOINT_COUNT=1
 
+# --- The CHIP controller, for the readings of the commissioned devices ---
+# The server image is the hub's Matter accessory *and* the client of the Matter
+# devices this hub commissioned: it subscribes to their clusters and turns the
+# reports into the values the app shows. The subscription lives in the
+# controller's command layer (esp_matter_controller_subscribe_command.cpp), and
+# that layer is compiled only when ESP_MATTER_CONTROLLER_ENABLE is on.
+#
+# The commissioner itself stays off (ESP_MATTER_COMMISSIONER_ENABLE depends on
+# the server being off, and the hub adds devices from the other OTA slot
+# anyway). With the server on, esp-matter also leaves out the controller
+# *client* — the commissioner machinery — so what is linked here is the
+# command layer alone.
+CONFIG_ESP_MATTER_CONTROLLER_ENABLE=y
+
 # --- Matter OTA Requestor is off for now: on a Thread BR it pulls esp_rcp_update
 # (Radio Co-Processor image update), a managed component we do not need. The hub
 # is updated over hubproto / OTA from the brain today. Turn this back on when

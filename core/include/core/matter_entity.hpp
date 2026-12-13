@@ -339,6 +339,54 @@ struct MatterValue {
   std::uint16_t xy[2] = {0, 0};
 };
 
+// ---- which reading is this? -----------------------------------------------------------------
+//
+// A Matter attribute report says *where* the reading came from — node, endpoint, cluster,
+// attribute — and nothing else. The hub's entity is a merge of several Matter endpoints (a
+// temperature endpoint and a humidity endpoint of one device are one card in the app), so the
+// path is the only thing that says which attribute of which entity a reading belongs to.
+//
+// This is the matching the firmware does when a report arrives, kept here so it can be tested
+// on the host: getting it wrong means the temperature arrives as the humidity, or a reading
+// for an attribute nobody subscribed to lands on the wrong entity.
+
+// One entity of a node, with the hub's id for it. `plan_node` does not know the ids (they are
+// handed out later), so the id is added by whoever knows it.
+struct EntityWithId {
+  std::uint16_t id = 0;
+  std::uint8_t attr_count = 0;
+  NodeAttr attrs[kNodeEntityAttrs] = {};
+};
+
+// The attribute a report is about, and the entity it belongs to.
+struct ReportMatch {
+  bool found = false;
+  std::uint8_t attr = 0;         // the hub attribute id
+  std::uint16_t entity_id = 0;    // the hub entity it belongs to
+};
+
+// Find the attribute a report (endpoint, cluster, path) is about.
+//
+// The entity list is the one `plan_node` built: one entity per thing a person can point at,
+// with every attribute carrying the Matter path it comes from.
+inline ReportMatch match_report(const EntityWithId* entities, std::uint8_t entity_count,
+                                std::uint16_t endpoint, std::uint32_t cluster,
+                                std::uint32_t path) noexcept {
+  ReportMatch match;
+  for (std::uint8_t e = 0; e < entity_count; ++e) {
+    const EntityWithId& entity = entities[e];
+    for (std::uint8_t a = 0; a < entity.attr_count; ++a) {
+      const NodeAttr& attr = entity.attrs[a];
+      if (attr.endpoint != endpoint || attr.cluster != cluster || attr.path != path) continue;
+      match.found = true;
+      match.attr = attr.attr;
+      match.entity_id = entity.id;
+      return match;
+    }
+  }
+  return match;
+}
+
 // Turn a Matter value into the hub's attribute value. Returns false when the device marked
 // the reading invalid (units.hpp rejects those) — the caller then skips the STATE.
 inline bool to_hub(std::uint8_t attr, const MatterValue& mv, hubproto::Value& out) noexcept {

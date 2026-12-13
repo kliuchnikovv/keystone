@@ -40,9 +40,17 @@
 
 #include "core/app_protocol.hpp"
 #include "core/app_requests.hpp"
+#include "core/matter_addr.hpp"
 #include "core/matter_entity.hpp"
 #include "core/matter_onboarding.hpp"
 #include "hubproto/version.hpp"
+
+// The operational-address table the server image reads from NVS (see
+// matter_subscriber.cpp). PeerAddress + IPAddress have the helpers that turn a
+// resolved CASE session into the 16 raw IPv6 bytes we save.
+#include <app/CASESessionManager.h>
+#include <inet/IPAddress.h>
+#include <transport/raw/PeerAddress.h>
 
 namespace commissioner {
 namespace {
@@ -56,8 +64,10 @@ constexpr const char* kTag = "matter_bridge";
 constexpr std::uint8_t kBootId = commissioner::kBootId;
 
 // Four nodes, four entities each (matter_entity.hpp's kNodeEntities); entity ids live in
-// the 0x0300 range, mirroring the Zigbee chip's 0x0100 one.
+// the 0x0300 range, mirroring the Zigbee chip's 0x0100 one. kSlots must match the server
+// image's matter_subscriber kSlots and core::matter::kAddrSlots — the NVS blob is shared.
 constexpr std::size_t kSlots = 4;
+static_assert(kSlots == core::matter::kAddrSlots, "kSlots drift: Step 2 NVS blob would not match");
 constexpr std::size_t kEntitiesPerNode = core::matter::kNodeEntities;
 constexpr std::size_t kAttrsPerEntity = core::matter::kNodeEntityAttrs;
 
@@ -141,6 +151,12 @@ struct RuntimeNode {
   std::uint8_t known_entity_count = 0;
   RuntimeEntity known_entities[kEntitiesPerNode] = {};
   bool has_known_entities = false;
+  // Step 2: the operational address the server image needs so it can keep the
+  // subscription alive without going through DNS-SD. True once the address has
+  // been written to NVS for this boot — a subsequent attribute report does not
+  // re-write the same bytes (NVS wear). A new CASE on a new address trips it
+  // again through kAddrChanged, which is sent whenever UpdatePeerAddress runs.
+  bool addr_saved = false;
 };
 
 RuntimeNode g_nodes[kSlots];
@@ -377,6 +393,15 @@ constexpr std::uint32_t kNodesMagic = 0x4D54524EU;  // "MTRN"
 // vanished" case.
 constexpr const char* kEntitiesKey = "ents";
 constexpr std::uint32_t kEntitiesMagic = 0x4D54454EU;  // "MTEN"
+// The operational addresses of the saved nodes (Step 2). The schema lives in
+// core/matter_addr.hpp so the server image reads the same bytes; "addrs" is
+// the key both images use.
+constexpr const char* kAddrsKey = "addrs";
+
+// The worker-only cache of what we last wrote to kAddrsKey. The commissioner
+// mutates it after every fresh CASE session and writes it back to NVS in one
+// go — a per-slot save would hit more sectors for the same work.
+core::matter::SavedAddrs g_addrs;
 
 struct SavedNodes {
   std::uint32_t magic;
@@ -458,6 +483,44 @@ void save_entities() {
   if (err != ESP_OK) ESP_LOGW(kTag, "cannot save the Matter entity table: %s", esp_err_to_name(err));
 }
 
+// The operational addresses of the saved nodes (Step 2). A missing blob is
+// treated the same as "no saved address": the commissioner will fill them in
+// as soon as the CASE sessions come up. See load_slots() for how this fits in.
+void load_addrs() {
+  std::uint8_t buf[core::matter::kSavedAddrsSize]{};
+  std::size_t len = sizeof(buf);
+  nvs_handle_t handle;
+  if (nvs_open(kNodeNamespace, NVS_READONLY, &handle) != ESP_OK) return;
+  const esp_err_t err = nvs_get_blob(handle, kAddrsKey, buf, &len);
+  nvs_close(handle);
+  if (err != ESP_OK) return;
+  core::matter::SavedAddrs tmp;
+  if (!core::matter::decode_saved_addrs(buf, len, tmp)) {
+    ESP_LOGW(kTag, "the operational-address blob did not decode — starting empty");
+    return;
+  }
+  g_addrs = tmp;
+}
+
+void save_addrs() {
+  std::uint8_t buf[core::matter::kSavedAddrsSize]{};
+  if (!core::matter::encode_saved_addrs(g_addrs, buf, sizeof(buf))) {
+    ESP_LOGW(kTag, "cannot encode the operational-address blob");
+    return;
+  }
+  nvs_handle_t handle;
+  if (nvs_open(kNodeNamespace, NVS_READWRITE, &handle) != ESP_OK) {
+    ESP_LOGW(kTag, "cannot save the operational-address blob");
+    return;
+  }
+  const esp_err_t err = nvs_set_blob(handle, kAddrsKey, buf, sizeof(buf));
+  if (err == ESP_OK) nvs_commit(handle);
+  nvs_close(handle);
+  if (err != ESP_OK) {
+    ESP_LOGW(kTag, "cannot save the operational-address blob: %s", esp_err_to_name(err));
+  }
+}
+
 // The entity lists the hub knew last time. A node that cannot be reached now
 // still gets its entities back from here.
 void load_entities() {
@@ -510,6 +573,17 @@ void load_slots() {
   // The entity lists of those nodes, so a device that does not answer right
   // now still shows up in the app (see load_entities).
   load_entities();
+  // The operational-address table lives next to the node ids (Step 2). An
+  // address survives a brain reboot (so the server image can pick up where
+  // the commissioner left off); if the address no longer matches on the next
+  // CASE session, UpdatePeerAddress trips us to rewrite the slot.
+  load_addrs();
+  // An entity slot that already has an address is marked "saved" so a fresh
+  // attribute report after boot does not rewrite the same bytes. A new address
+  // is detected by comparison, not by this flag.
+  for (std::size_t i = 0; i < kSlots; ++i) {
+    if (g_addrs.slots[i].used) g_nodes[i].addr_saved = true;
+  }
 }
 
 // ---- slots -------------------------------------------------------------------------------
@@ -983,6 +1057,10 @@ void subscribe_node(RuntimeNode& node) {
 }
 
 // ---- what a completed descriptor means ---------------------------------------------------
+// Save the node's operational address (Step 2). Defined below, next to the
+// other address handling.
+void persist_operational_address(std::uint64_t node_id, std::size_t slot);
+
 void handle_descriptor(bool ok) {
   const bool attempt = g_attempt_active.load();
   if (!ok || g_build.endpoint_count == 0) {
@@ -1015,6 +1093,15 @@ void handle_descriptor(bool ok) {
   // The Descriptor says which clusters an endpoint has; the Power Source's feature map says
   // whether that cluster is a battery or a mains supply. Read it before the plan is built,
   // so the battery attribute is there only for a device that really has a battery.
+  //
+  // Reading the Descriptor means the CASE session to this node is up, so this
+  // is the moment to remember where the device lives (Step 2): the server
+  // image needs that address to subscribe to the device once the commissioner
+  // swaps back, and the server image's resolver cannot find a Thread device
+  // on its own. Waiting for the first *attribute report* (the other place this
+  // is done) is too late: a sleepy sensor may not report for minutes, and the
+  // commissioner goes home long before that.
+  persist_operational_address(g_build.node_id, g_build.slot);
   start_power_source_read(g_build.slot);
 }
 
@@ -1243,14 +1330,19 @@ void handle_unpair(const Request& req) {
   }
   // Forget the node: its entity ids are handed to the next device that joins, so a
   // restored node would be a different one.
-  for (auto& n : g_nodes) {
-    if (n.used && n.node_id == node_id) {
-      n = RuntimeNode{};
+  for (std::size_t i = 0; i < kSlots; ++i) {
+    if (g_nodes[i].used && g_nodes[i].node_id == node_id) {
+      g_nodes[i] = RuntimeNode{};
+      // Step 2: a vacated slot must not keep the last device's address, or
+      // the server image would try to subscribe to a device that is no longer
+      // on the fabric.
+      g_addrs.slots[i] = core::matter::SavedAddr{};
       break;
     }
   }
   save_slots();
   save_entities();  // the device is gone: its entity list goes with it
+  save_addrs();     // the operational address of the gone device, too
 
   auto& client = esp_matter::controller::matter_controller_client::get_instance();
   auto* commissioner = client.get_commissioner();
@@ -1364,8 +1456,66 @@ void handle_command(const Request& req) {
 }
 
 // ---- attribute reports -------------------------------------------------------------------
+// Step 2: remember the operational address of a node so the server image can
+// subscribe to it after a brain reboot (the commissioner image has gone with
+// the swap, and the server image's DNS-SD stack cannot look up a Thread device
+// — it answers in "local" for Apple Home). Called from handle_attribute after
+// the first report of each node per boot: that is the earliest moment the
+// CASE session cache in CASESessionManager is guaranteed to have an address.
+// A rewrite is cheap unless the address really changed — the comparison is
+// done against the cache in g_addrs rather than against NVS, so NVS is
+// touched at most once per CASE session.
+void persist_operational_address(std::uint64_t node_id, std::size_t slot) {
+  if (slot >= kSlots) return;
+
+  auto& client = esp_matter::controller::matter_controller_client::get_instance();
+  auto* commissioner = client.get_commissioner();
+  if (commissioner == nullptr) return;
+  if (commissioner->CASESessionMgr() == nullptr) return;
+
+  chip::Transport::PeerAddress peer;
+  const chip::FabricIndex fi = commissioner->GetFabricIndex();
+  CHIP_ERROR err;
+  {
+    esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
+    err = commissioner->CASESessionMgr()->GetPeerAddress(
+        chip::ScopedNodeId(node_id, fi), peer);
+  }
+  if (err != CHIP_NO_ERROR) {
+    // No CASE address yet: the report may have come through MRP before the
+    // session's address was cached. The next report trips us again.
+    ESP_LOGD(kTag, "no operational address for node 0x%016llx yet: %s",
+             static_cast<unsigned long long>(node_id), chip::ErrorStr(err));
+    return;
+  }
+
+  std::uint8_t raw[core::matter::kIpv6Len] = {};
+  std::uint8_t* p = raw;
+  peer.GetIPAddress().WriteAddress(p);
+  const std::uint16_t port = peer.GetPort();
+
+  core::matter::SavedAddr& dst = g_addrs.slots[slot];
+  const bool same = dst.used && dst.port == port &&
+                    std::memcmp(dst.ipv6, raw, core::matter::kIpv6Len) == 0;
+  if (same) {
+    // Nothing to persist — mark the runtime flag so we stop coming back here.
+    g_nodes[slot].addr_saved = true;
+    return;
+  }
+  dst.used = true;
+  dst.port = port;
+  std::memcpy(dst.ipv6, raw, core::matter::kIpv6Len);
+  save_addrs();
+  g_nodes[slot].addr_saved = true;
+  ESP_LOGI(kTag,
+           "saved the operational address of node 0x%016llx (slot %u, port %u)",
+           static_cast<unsigned long long>(node_id),
+           static_cast<unsigned>(slot), static_cast<unsigned>(port));
+}
+
 void handle_attribute(const Request& req) {
-  for (auto& node : g_nodes) {
+  for (std::size_t i = 0; i < kSlots; ++i) {
+    RuntimeNode& node = g_nodes[i];
     if (!node.used || node.node_id != req.node_id) continue;
     RuntimeEntity* entity = nullptr;
     RuntimeAttr* attr =
@@ -1383,6 +1533,10 @@ void handle_attribute(const Request& req) {
     hubproto::Value value{};
     if (!core::matter::to_hub(attr->attr, mv, value)) return;
     publish_state(entity->id, attr->attr, value);
+    // Step 2: remember where this node lives on the Thread mesh. The first
+    // successful report per boot is the earliest moment we can — the CASE
+    // session cache has the peer address by now.
+    if (!node.addr_saved) persist_operational_address(req.node_id, i);
     return;
   }
 }

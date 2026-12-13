@@ -45,7 +45,28 @@ if(DEFINED ENV{ESP_MATTER_PATH})
              # "matter"), announces chip 0x03 to the brain and (re-)declares
              # the saved entities, so the app does not see every commissioned
              # Matter device as "offline".
-             "matter_subscriber.cpp")
+             "matter_subscriber.cpp"
+             # matter_subscription: the live values. The commissioner image
+             # subscribes to the device it just commissioned, but it swaps back
+             # here as soon as the attempt is over — and with it goes the
+             # subscription, so the readings stop at whatever they were when
+             # the commissioning ended (the app shows "0" instead of the
+             # temperature). This module subscribes to the saved nodes again,
+             # this time by the operational address the commissioner saved, and
+             # publishes the reports as STATE.
+             "matter_subscription.cpp")
+        # The controller's public headers live in its core/ directory, and the
+        # subscribe command's in commands/ — neither is on the include path by
+        # default. matter_subscription.cpp uses both.
+        list(APPEND KS_PRIV_INCLUDES
+             "${ESP_MATTER_PATH}/components/esp_matter_controller/core"
+             "${ESP_MATTER_PATH}/components/esp_matter_controller/commands"
+             # The CHIP platform headers: the controller's public header does
+             # not pull them in, but the CASE session and the address resolver
+             # live there.
+             "${ESP_MATTER_PATH}/connectedhomeip/connectedhomeip/src/include"
+             "${ESP_MATTER_PATH}/connectedhomeip/connectedhomeip/src/platform"
+             "${ESP_MATTER_PATH}/connectedhomeip/connectedhomeip/src/lib/dnssd")
     endif()
     # The bridge needs esp-matter's own headers and the integration header of
     # the Electrical Energy Measurement cluster (NotifyCumulativeEnergyMeasured).

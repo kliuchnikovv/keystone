@@ -649,6 +649,39 @@ DML_EVENT_OLD = "        error = DataModelLogger::LogEvent(event_header, data);\
 DML_EVENT_NEW = "        error = CHIP_NO_ERROR;  // keystone: see scripts/matter-patches.py\n"
 
 
+# --- 13) the fallback operational address (Step 2) -------------------------
+#
+# After the brain reboots, the server image inherits the Matter devices this
+# hub commissioned (matter_subscriber.cpp), but its DNS-SD stack lives in the
+# LAN domain "local" — Thread devices register in ".default.service.arpa.",
+# which the server image's resolver cannot see (the mDNS patches that would
+# teach it are commissioner-only, or Apple Home loses the bridge). So the
+# commissioner saves each device's operational IPv6 to NVS (core/matter_addr.hpp),
+# and the server image feeds it to CHIP as a *fallback*: CHIP still tries
+# DNS-SD, and after CHIP_CONFIG_ADDRESS_RESOLVE_FALLBACK_TIMEOUT_SECONDS it
+# falls back to the address the hub supplied — the CASE session then opens
+# straight on that IPv6.
+#
+# This feature is gated on CHIP_CONFIG_ENABLE_ADDRESS_RESOLVE_FALLBACK, which
+# upstream ships as 0 (off). We enable it for the server image only — the
+# commissioner builds its OperationalSessionSetup differently (through
+# esp_matter_controller) and does not use the fallback.
+CHIP_DEVICE_CONFIG_H = (ROOT /
+    "connectedhomeip/connectedhomeip/src/include/platform/CHIPDeviceConfig.h")
+FALLBACK_OLD = "#define CHIP_CONFIG_ENABLE_ADDRESS_RESOLVE_FALLBACK 0"
+FALLBACK_NEW = ("#define CHIP_CONFIG_ENABLE_ADDRESS_RESOLVE_FALLBACK 1 "
+                "// keystone: Step 2 — server image seeds operational address from NVS")
+
+# --- 14) public accessor for the OperationalSessionSetup (Step 2) -----------
+#
+# The fallback is charged to the session the way CHIP intends it: through the
+# `fallbackResolveResult` argument of CASESessionManager::FindOrEstablishSession.
+# That overload sets the fallback on the session *before* it starts the DNS-SD
+# lookup (CASESessionManager.cpp), so there is no need to reach into the
+# session afterwards — which is what the private FindExistingSessionSetup
+# accessor of an earlier revision of this plan was for. Nothing to patch here.
+
+
 # --- 7) only the clusters the brain actually talks to ----------------------
 #
 # CHIP's generated cluster-objects.cpp includes the implementation of *every*
@@ -757,6 +790,13 @@ def patch(path, old, new, what, apps=ALL):
 def main():
     print(f"== patching esp-matter sources in {ROOT} for {APP}")
     patch(PAIRING_CMD, PEER_OLD, PEER_NEW, "pairing command: using chip::Transport::PeerAddress", CTRL_APPS + (BRIDGE,))
+    # Step 2: the server image feeds the operational address from NVS as a fallback
+    # resolve result, so the Thread device is reached without DNS-SD on it. Applied
+    # to the server image only — the commissioner's CHIP-controller path does not
+    # use the fallback (it talks over BLE first, then has the address in hand).
+    if APP == BRIDGE and not COMMISSIONER_MODE:
+        patch(CHIP_DEVICE_CONFIG_H, FALLBACK_OLD, FALLBACK_NEW,
+              "CHIPDeviceConfig: enable CHIP_CONFIG_ENABLE_ADDRESS_RESOLVE_FALLBACK", (BRIDGE,))
     patch(CLIENT_HDR, PSRAM_OLD, PSRAM_NEW, "controller header: include esp_attr.h", CTRL_APPS)
     patch(CLIENT_HDR, SINGLE_OLD, SINGLE_NEW, "controller header: singleton in PSRAM", CTRL_APPS)
     patch(NIMBLE_CPP, MTU_OLD, MTU_NEW, "nimble backend: survive a failed MTU exchange", CTRL_APPS + (BRIDGE,))

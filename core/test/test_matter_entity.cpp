@@ -448,3 +448,84 @@ TEST_CASE("a node that has just joined is released; a node that was there is kep
   // Nothing to re-declare: keeping the slot would leave an empty reservation.
   CHECK(verdict_for(/*attempt=*/false, /*has_known_entities=*/false) == NodeVerdict::kForget);
 }
+
+// ---- which reading is this? ---------------------------------------------------------------
+//
+// A Matter attribute report says where the reading came from — endpoint, cluster, attribute —
+// and nothing else. The hub's entity is a merge of several Matter endpoints (TIMMERFLOTTE is
+// a temperature endpoint plus a humidity endpoint, one card in the app), so the path is the
+// only thing that says which attribute of which entity a reading belongs to.
+//
+// Getting this wrong is quiet and bad: the temperature arrives as the humidity, or a reading
+// for an attribute nobody subscribed to lands on the wrong entity.
+
+TEST_CASE("a report is matched to the attribute and the entity it belongs to") {
+  // TIMMERFLOTTE: a temperature sensor endpoint and a humidity sensor endpoint in one box.
+  FakeEndpoint temperature(1, {kTemperature}, {0x0302 /* Temperature Sensor */});
+  FakeEndpoint humidity(2, {kHumidity}, {0x0307 /* Humidity Sensor */});
+  const EndpointView endpoints[] = {temperature.view, humidity.view};
+  const NodePlan n = plan_node(endpoints, 2);
+  REQUIRE(n.known);
+  REQUIRE(n.entity_count == 1);
+
+  // The firmware knows the hub's entity id for the node's entity; the plan does not.
+  EntityWithId entities[1] = {};
+  entities[0].id = 0x0301;
+  entities[0].attr_count = n.entities[0].attr_count;
+  for (std::uint8_t i = 0; i < n.entities[0].attr_count; ++i) {
+    entities[0].attrs[i] = n.entities[0].attrs[i];
+  }
+
+  // The temperature report: endpoint 1, the Temperature cluster, MeasuredValue.
+  const ReportMatch t = match_report(entities, 1, 1, kTemperature, 0x0000);
+  CHECK(t.found);
+  CHECK(t.attr == A::kTemperature);
+  CHECK(t.entity_id == 0x0301);
+
+  // The humidity report: endpoint 2, the Humidity cluster. Same entity, other attribute.
+  const ReportMatch h = match_report(entities, 1, 2, kHumidity, 0x0000);
+  CHECK(h.found);
+  CHECK(h.attr == A::kHumidity);
+  CHECK(h.entity_id == 0x0301);
+
+  // A path nobody subscribed to: no match, and nothing is published.
+  const ReportMatch unknown = match_report(entities, 1, 9, kTemperature, 0x0000);
+  CHECK_FALSE(unknown.found);
+
+  // The right endpoint but the wrong cluster is a different path.
+  CHECK_FALSE(match_report(entities, 1, 1, kHumidity, 0x0000).found);
+  // The right cluster but the wrong attribute id is a different path too.
+  CHECK_FALSE(match_report(entities, 1, 1, kTemperature, 0x0001).found);
+
+  // No entities at all: nothing matches, and nothing crashes.
+  CHECK_FALSE(match_report(nullptr, 0, 1, kTemperature, 0x0000).found);
+}
+
+TEST_CASE("a report is matched to the right entity when a node has several") {
+  // Two on/off endpoints are two things to control, so they do not merge.
+  FakeEndpoint left(1, {kOnOffCluster}, {0x0100});
+  FakeEndpoint right(2, {kOnOffCluster}, {0x0100});
+  const EndpointView gangs[] = {left.view, right.view};
+  const NodePlan n = plan_node(gangs, 2);
+  REQUIRE(n.entity_count == 2);
+
+  EntityWithId entities[2] = {};
+  entities[0].id = 0x0301;
+  entities[1].id = 0x0302;
+  for (std::uint8_t e = 0; e < n.entity_count; ++e) {
+    entities[e].attr_count = n.entities[e].attr_count;
+    for (std::uint8_t a = 0; a < n.entities[e].attr_count; ++a) {
+      entities[e].attrs[a] = n.entities[e].attrs[a];
+    }
+  }
+
+  // The on/off of the left gang is the left entity, not the right one.
+  const ReportMatch l = match_report(entities, 2, 1, kOnOffCluster, 0x0000);
+  CHECK(l.found);
+  CHECK(l.entity_id == 0x0301);
+  CHECK(l.attr == A::kOnOff);
+
+  const ReportMatch r = match_report(entities, 2, 2, kOnOffCluster, 0x0000);
+  CHECK(r.found);
+  CHECK(r.entity_id == 0x0302);
+}

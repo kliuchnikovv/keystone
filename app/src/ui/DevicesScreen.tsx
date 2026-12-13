@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from './kit';
 import { Platform } from 'react-native';
-import { attrOf, canIdentifyDevice, canRemoveDevice, canUpdateFirmware, deviceStatus, deviceTitle, isReachable, primarySwitch, sortedDevices, agoText, roomSummary, summaryText, type DeviceStatus } from '../model/devices';
+import { attrOf, canIdentifyDevice, canRemoveDevice, canUpdateFirmware, deviceStatus, isReachable, primarySwitch, sortedDevices, agoText, roomSummary, summaryText, type DeviceStatus } from '../model/devices';
 import { groupByRoom, roomChoices, roomCount } from '../model/rooms';
 import { useEntityActivity } from '../hooks/useEntityActivity';
 import { useNow } from '../hooks/useNow';
@@ -13,7 +13,6 @@ import { DeviceWidget } from './DeviceWidget';
 import { EmptyArt } from './EmptyArt';
 import { Glyph } from './Glyph';
 import { ScenesBar } from './ScenesBar';
-import { ConfirmDialog } from './Sheet';
 import { radius, useTheme } from './theme';
 
 export function DevicesScreen({
@@ -36,13 +35,11 @@ export function DevicesScreen({
   const rooms = activeRoom === null ? allRooms : allRooms.filter((r) => r.room === activeRoom);
   const roomNames = allRooms.map((r) => r.room).filter((r): r is string => r !== null);
   const [openId, setOpenId] = useState<number | null>(null);
-  const [removingId, setRemovingId] = useState<number | null>(null);
   const now = useNow(1000);
   const activity = useEntityActivity(home.entities, home.savedAt);
   const offline = home.status !== 'ready';
 
   const open = home.entities.find((e) => e.id === openId) ?? null;
-  const removing = home.entities.find((e) => e.id === removingId) ?? null;
 
   return (
     <>
@@ -153,7 +150,13 @@ export function DevicesScreen({
             : {})}
           {...(canRemoveDevice(home, open)
             ? {
-                onRemove: () => setRemovingId(open.id),
+                onRemove: () => {
+                  const id = open.id;
+                  void (async () => {
+                    const ok = (await commands.request('unpair', { entity: id })) !== null;
+                    if (ok) commands.notify('Device removed');
+                  })();
+                },
               }
             : {})}
           notify={commands.notify}
@@ -169,24 +172,6 @@ export function DevicesScreen({
           ota={home.deviceOta[open.id]}
         />
       )}
-
-      <ConfirmDialog
-        visible={removing !== null}
-        title={removing ? `Remove ${deviceTitle(removing)}?` : 'Remove device?'}
-        body="This will remove it from the hub and from Apple Home."
-        confirmLabel="Remove device"
-        danger
-        onCancel={() => setRemovingId(null)}
-        onConfirm={() => {
-          const id = removing?.id;
-          setRemovingId(null);
-          if (id === undefined) return;
-          void (async () => {
-            const ok = (await commands.request('unpair', { entity: id })) !== null;
-            if (ok) commands.notify('Device removed');
-          })();
-        }}
-      />
     </>
   );
 }

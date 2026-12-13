@@ -23,6 +23,7 @@ add_executable(core_tests
   test_matter_plan.cpp
   test_matter_entity.cpp
   test_matter_identity.cpp
+  test_matter_addr.cpp
   test_matter_onboarding.cpp
   test_wifi_policy.cpp
   test_setup_mode.cpp
