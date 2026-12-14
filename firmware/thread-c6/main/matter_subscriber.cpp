@@ -119,6 +119,28 @@ core::Bus* g_bus = nullptr;
 // waste UART; a longer one risks the brain declaring us silent too soon.
 constexpr TickType_t kHeartbeatMs = 5000;
 
+// The pseudo-chip exists only while there is at least one Matter device to
+// show. When the last one is unpaired the chip must go quiet — and it must do
+// so the same way it never appeared: no heartbeat, no answer to the brain's
+// QUERY. Otherwise the brain sees a chip that announces nothing and keeps
+// hearing from it, and calls it lost and back every minute (a "chip lost /
+// chip resumed" flap in the event log for a chip that has no devices).
+//
+// The table is the only thing that knows: start() reads it before the chip
+// exists, and unpair() empties it while the chip is running.
+std::atomic<bool> g_quiet{true};
+
+// Is there still at least one Matter device in the table?
+bool table_has_devices() {
+  if (g_mu != nullptr) xSemaphoreTake(g_mu, portMAX_DELAY);
+  bool any = false;
+  for (std::size_t i = 0; i < kSlots && !any; ++i) {
+    if (g_slots[i].used) any = true;
+  }
+  if (g_mu != nullptr) xSemaphoreGive(g_mu);
+  return any;
+}
+
 std::atomic<bool> g_started{false};
 
 hubproto::Header header(hubproto::MsgType type, std::uint16_t entity_id = 0) {
@@ -365,6 +387,10 @@ void publish_cycle() {
 void heartbeat_task(void* /*arg*/) {
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(kHeartbeatMs));
+    // The last device was unpaired: the pseudo-chip has nothing to announce,
+    // so it stops speaking (see g_quiet). The brain then forgets chip 0x03
+    // instead of counting it as a chip that keeps going quiet.
+    if (g_quiet.load()) continue;
     if (g_bus != nullptr) {
       g_bus->publish(header(hubproto::MsgType::Heartbeat), nullptr, 0);
     }
@@ -390,6 +416,7 @@ void start(core::Bus* bus) {
              commissioner::kChipId);
     return;
   }
+  g_quiet.store(false);
   publish_cycle();
   if (xTaskCreate(heartbeat_task, "matter_sub", 2048, nullptr, 3, nullptr) != pdPASS) {
     ESP_LOGW(kTag, "could not create the heartbeat task — chip 0x%02x may go silent",
@@ -413,6 +440,10 @@ void start(core::Bus* bus) {
 
 void on_query() {
   if (!g_started.load()) return;
+  // The brain asks chip 0x03 to declare itself again — but only while it has
+  // something to declare. After the last device was unpaired the pseudo-chip
+  // is silent, exactly as it was before it ever existed.
+  if (g_quiet.load()) return;
   publish_cycle();
 }
 
@@ -456,6 +487,17 @@ bool unpair(std::uint16_t entity_id) {
   }
   ESP_LOGI(kTag, "unpair: removed Matter node 0x%016llx (%u entity(ies))",
            static_cast<unsigned long long>(node_id), static_cast<unsigned>(count));
+
+  // The last device is gone: the pseudo-chip has nothing left to announce, so
+  // it goes quiet (no heartbeat, no answer to the brain's QUERY) — the same
+  // state it is in at boot when the commissioner never ran. Without this the
+  // brain keeps counting a chip that announces nothing and flaps it
+  // lost/resumed every minute.
+  if (!table_has_devices()) {
+    g_quiet.store(true);
+    ESP_LOGI(kTag, "the last Matter device is gone — chip 0x%02x goes quiet",
+             commissioner::kChipId);
+  }
   return true;
 }
 
