@@ -3010,13 +3010,27 @@ matter_bridge: undeclare entity 0x0300: removed Matter endpoint 6 (ok)
 `bridge table: 1 of 20 slots used`, `no Matter devices persisted — chip 0x03 stays
 absent` — **призрака в Apple Home не остаётся**.
 
-**Найденный дефект (задача #29):** после unpair *последнего* Matter-устройства
-чип 0x03 не засыпает. `matter_subscriber::unpair()` чистит слот и сохраняет NVS,
-но **не останавливает heartbeat_task** — псевдочип продолжает слать Heartbeat, у
-него нет ни одного DECLARE, и мозг считает его пропавшим: `chip 0x03 (matter)
-LOST: silent for 20 s` / `is back after 30 s` по кругу (шум в журнале событий).
-При загрузке с пустой таблицей чип 0x03 не поднимается вовсе (`chip 0x03 stays
-absent`) — то есть после ребута чисто, а до ребута шумит.
+**Найденный дефект (задача #29) — исправлен 14.12.2026.** После unpair
+*последнего* Matter-устройства чип 0x03 не засыпал:
+`matter_subscriber::unpair()` чистил слот и сохранял NVS, но **не останавливал
+`heartbeat_task`** — псевдочип продолжал слать Heartbeat, у него не было ни
+одного DECLARE, и мозг считал его пропавшим: `chip 0x03 (matter) LOST: silent
+for 20 s` / `is back after 30 s` по кругу (шум в журнале событий). При загрузке
+с пустой таблицей чип 0x03 не поднимается вовсе (`chip 0x03 stays absent`) —
+то есть после ребута чисто, а до ребута шумит.
+
+Фикс: флаг `g_quiet` в `matter_subscriber.cpp` зеркалит пустоту таблицы;
+`heartbeat_task()` и `on_query()` его уважают, `unpair()` ставит его, когда
+таблица опустела, `start()` снимает при непустой таблице. Правило простое:
+**чип существует ровно тогда, когда в таблице есть устройство.**
+
+Проверено на железе: `the last Matter device is gone — chip 0x03 goes quiet` →
+`chip 0x03 (matter): SILENT, last rx 188s ago` (счётчик растёт — ответов нет
+вообще) → в журнале событий flap пропал (ни одного `resumed` после unpair,
+где раньше был каждый минуту).
+
+На комиссионирование правка не влияет: `matter_subscriber.cpp` линкуется только
+в серверный образ (`CMakeLists.txt`, ветка без `KS_COMMISSIONER`).
 
 
 
