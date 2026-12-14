@@ -2969,6 +2969,55 @@ Apple Home не видит его, а подписки не поднимаютс
 `0x0405/0x0000`, батарея `0x002F/0x000C`). **Значения переживают перезагрузку
 чипа** — после ресета подписка поднимается заново за ~1.2 с.
 
+**Железо (14.12.2026): полный цикл и unpair.** Тот же датчик перекомиссионирован
+заново и прошёл путь целиком — от BLE-скана до значений в Apple Home:
+
+```
+matter_subscriber: loaded Matter node 0x00414b5300000001: 1 entity(ies), addr [fda6:0447:…:e44e]:5540
+chip[DIS]: OperationalSessionSetup[<00414B5300000001, 1>]: Address resolution timed out, using fallback address
+chip[EM]: <<< Msg TX ... CASE_Sigma1 ... [fda6:447:3582:7fd3:663a:7fb6:b9f1:e44e]:5540
+chip[EM]: >>> Msg RX ... CASE_Sigma2Resume
+matter_subscr: subscription 0x669e7f28 to node 0x00414b5300000001 is established
+matter_bridge: STATE -> Matter ep=5 Temperature=2300
+matter_bridge: STATE -> Matter ep=6 Humidity=5410
+```
+
+**Про «проблему B» (SRP→LAN отражение) — она обходится, и вот чем.** Строка
+`Address resolution timed out, using fallback address` — это ровно тот сценарий,
+о котором [docs/task-matter-case-session.md](task-matter-case-session.md) писал
+«без отражения SRP→LAN комиссионер не найдёт устройство». Но адрес устройства
+**не обязан приходить из SRP**: комиссионер сохраняет его в NVS при чтении
+Descriptor'а (`persist_operational_address`), а серверный образ читает и
+подставляет его как fallback. Проверено: LAN-mDNS на
+`00414B5300000001._matter._tcp.local` **по-прежнему не отвечает** (проблема B в
+силе), но CASE идёт напрямую по Thread-адресу и подписка поднимается. Значит
+**проблема B — не блокер для чтения данных устройства**, а только для поиска
+устройства с нуля (когда адреса ещё нет в NVS).
+
+**Unpair Matter-устройства — проверено на железе (14.12.2026).** `unpair 0x0300`
+через протокол приложения:
+
+```
+brain-s3: app: req unpair -> ok
+brain-s3: unpair 0x0300 done: told the Matter chip to drop its bridged endpoint
+matter_subscriber: unpair: removed Matter node 0x00414b5300000001 (1 entity(ies))
+matter_bridge: undeclare entity 0x0300: removed Matter endpoint 5 (ok)
+matter_bridge: undeclare entity 0x0300: removed Matter endpoint 6 (ok)
+```
+
+Сняты **оба** эндпоинта комбинированного сенсора (температура + влажность — они
+живут на разных эндпоинтах Matter). После перезагрузки чипа таблица чистая:
+`bridge table: 1 of 20 slots used`, `no Matter devices persisted — chip 0x03 stays
+absent` — **призрака в Apple Home не остаётся**.
+
+**Найденный дефект (задача #29):** после unpair *последнего* Matter-устройства
+чип 0x03 не засыпает. `matter_subscriber::unpair()` чистит слот и сохраняет NVS,
+но **не останавливает heartbeat_task** — псевдочип продолжает слать Heartbeat, у
+него нет ни одного DECLARE, и мозг считает его пропавшим: `chip 0x03 (matter)
+LOST: silent for 20 s` / `is back after 30 s` по кругу (шум в журнале событий).
+При загрузке с пустой таблицей чип 0x03 не поднимается вовсе (`chip 0x03 stays
+absent`) — то есть после ребута чисто, а до ребута шумит.
+
 
 
 ## Thread RCP mode (idea)

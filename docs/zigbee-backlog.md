@@ -96,8 +96,18 @@ Console commands on the brain, forwarded to the C6, to run the network
 day-to-day:
 
 - ~~`pair [sec]`~~ ✅ done — reopen the join window for N seconds without a reboot (console and app).
-- ~~`unpair <entity>`~~ ✅ implemented (Leave + drop from NVS, then a HELLO so the brain forgets it) —
-  **not yet run on a real device**; the Matter mirror of a removed device is not cleaned up.
+- ~~`unpair <entity>`~~ ✅ **железо: прогнан на IKEA INSPELNING (14.12.2026)** — Leave
+  уходит устройству, координатор роняет его сущность и шлёт HELLO, мозг забывает
+  устройство и снимает Matter-зеркало. Цепочка в логах:
+  `meta: unpair entity 0x0100 (device 0x0769)` → `dropped 1 entity(ies) of that
+  device` → `sent HELLO (topology changed -> brain will re-QUERY)` →
+  `declared 0 entity(ies) + DECLARE_END` → мозг: `unpair 0x0100 done: told the
+  Matter chip to drop its bridged endpoint` → `matter_bridge: undeclare entity
+  0x0100: removed Matter endpoint 2 (ok)`.
+  **Не сделано:** розетка после Leave не вернулась сама (`rejoin=0`) — нужен
+  физический ре-пар (кнопка на корпусе). Это ожидаемо, а не дефект.
+  **Дефект, найденный при этом:** после unpair *последнего* Matter-устройства чип
+  0x03 остаётся зарегистрированным как SILENT и flap'ает (см. задачу #29).
 - ~~`identify <entity>`~~ ✅ done — blinks the device for ~10 s.
 - `chan <N>` — move the whole PAN to a new channel (needs a coordinated
   channel change or forces a re-join).
@@ -133,7 +143,8 @@ when a device needs one and there's no standard cluster equivalent.
 2. ✅ Stage 2d (Metering cluster — energy_wh) — done.
 3. First **sensor** (occupancy or contact) — enables the first real rule.
 4. Multi-endpoint — cheap and unlocks many devices.
-5. ✅ `pair` / `unpair` / `identify` — console and app (unpair not yet run on hardware).
+5. ✅ `pair` / `unpair` / `identify` — console and app. **Железо: unpair прогнан на
+   реальной розетке 14.12.2026** (см. §6).
 6. IAS Zone family — a lot of practical sensors live here.
 7. Level + Color — first real light bulb.
 8. Everything else as devices appear.

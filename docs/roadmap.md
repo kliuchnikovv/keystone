@@ -62,6 +62,25 @@ Apple Home → видит свои устройства → добавляет �
   подключение к хабу с пиннингом на телефоне не проверено; iOS-сборка не дошла до
   `xcodebuild archive` (профиль подписи истёк 24.10.2026).
 
+### 1.2a Что проверено на железе **14.12.2026** (Трек A)
+
+Прогон на стенде из трёх плат (S3 `c4:9e:7e:3b:48:c0`, Zigbee C6
+`ac:eb:e6:da:d2:c4`, Thread C6 `ac:eb:e6:da:fc:08`):
+
+| Что | Результат |
+|---|---|
+| App-протокол по TLS (`hub-check --mutate`) | **43/43** |
+| Setup-режим (`setup-check --apply`) | **11/11**, включая реальный `setup.apply` с применением сети |
+| `energy_wh` → Matter EEM на thread-c6 | `CumulativeEnergyImported=0 Wh`, `ActivePower=0 mW` — фикс `ScopedChipStackLock` держит |
+| Matter-устройство (TIMMERFLOTTE) полным циклом | комиссионинг → CASE → живая подписка → `Temperature=2300`, `Humidity=5410` → bridged endpoint в Apple Home |
+| Unpair Matter-устройства | узел снят с таблицы и подписок, **оба** эндпоинта сенсора удалены, после ребута `bridge table: 1 of 20` — призрака нет |
+| Unpair Zigbee-розетки | Leave → `dropped 1 entity(ies)` → HELLO → `declared 0 entity(ies)` → Matter-зеркало снято |
+
+**Осталось из этого списка:** только физическая часть setup'а (телефон в точке
+доступа) — стенд для неё не годится (Pi одноинтерфейсный и без root), и Zigbee-типы
+(IAS Zone / Level / Color / Thermostat) — физических устройств в стенде нет.
+Подробности — [docs/matter-backlog.md](matter-backlog.md), [docs/overview.md §3](overview.md#3-сводный-бэклог).
+
 ---
 
 ## 2. Два трека: демо не должно ждать приложения
@@ -130,6 +149,10 @@ Matter-путь — единственный, проверенный end-to-end 
       этикетки → `wss://192.168.4.1:8443` отвечает → `connectLearning` на
       Swift/Kotlin → `wifi.scan` → `setup.apply` → хаб на сети → приложение видит
       хаб по mDNS.
+      **Протоколная часть — ✅ железо (14.12.2026), `setup-check --apply` 11/11:**
+      вход по setup-коду, `wifi.scan`, отказ всего кроме `wifi.scan`/`setup.apply`,
+      реальный `setup.apply` (сеть применена, хаб вернулся). **Не проверена
+      физическая часть** — телефон в точке доступа: стенд одноинтерфейсный.
 - [ ] **Ловушка диапазона (2.4 ГГц).** ESP32-S3 — только 2.4 ГГц. Если у человека
       5 ГГц-only или band steering, он подключится к AP, увидит сеть в `wifi.scan`
       (роутеры часто вещают один SSID в обоих диапазонах) и хаб не зайдёт. Нужен
@@ -137,8 +160,14 @@ Matter-путь — единственный, проверенный end-to-end 
 - [ ] **Apple Home на чистом хабе:** новый fabric, QR из Matter setup code
       (`3497-0112-332`, уже показан в карточке «Apple Home bridge» на Hub-вкладке),
       устройства появляются в Home и рулятся.
-- [ ] **Unpair без призрака:** устройство уходит с Zigbee → его endpoint исчезает и
+- [x] **Unpair без призрака:** устройство уходит с Zigbee → его endpoint исчезает и
       из Home (сценарий `Undeclare` → `app_bridge_remove_device`).
+      **✅ железо (14.12.2026):** Zigbee-сторона (`Leave` → `dropped 1 entity(ies)`
+      → HELLO → `declared 0 entity(ies)`) и Matter-сторона (`removed Matter
+      endpoint 2 (ok)`); для Matter-устройства сняты **оба** эндпоинта сенсора,
+      после ребута чипа `bridge table: 1 of 20 slots used` — призрака в Home нет.
+      Дефект (задача #29): после unpair последнего Matter-устройства чип 0x03
+      остаётся SILENT и flap'ает.
 - [ ] **3–4 реальных типа устройств**, каждый полным циклом:
       join → declare → state → command → ack → Matter-зеркало → сценарий (правило
       или сцена). Порядок по ценности: датчик движения/контакта → диммируемая лампа →
