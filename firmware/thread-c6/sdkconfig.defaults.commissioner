@@ -176,3 +176,18 @@ CONFIG_BT_LE_WHITELIST_SIZE=1
 # The commissioning handshake with a software P-256 wants a generous task
 # stack; 3 KB was not enough (the chip died with "Stack protection fault").
 CONFIG_CHIP_TASK_STACK_SIZE=15360
+
+# The NOC generation needs a big stack too — and it runs in the *main* task,
+# not in a CHIP task. The attestation signature (software P-256, the C6's
+# accelerator is broken) is computed on the caller's stack, and with the
+# base 6 KB the chip died right there:
+#
+#   chip[CTL]: Generating NOC
+#   Guru Meditation Error: Core 0 panic'ed (Stack protection fault).
+#   Detected in task "main" at 0x40035b92
+#
+# 12 KB is what the stack actually needs (the same number the CHIP task got);
+# the rest of the image is not affected — this is a stack, not a buffer, and
+# the commissioner's RAM budget has room for it (the free heap after the
+# CHIP stack is ~180 KB).
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288
