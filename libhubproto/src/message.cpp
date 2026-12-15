@@ -32,6 +32,8 @@ bool is_known_type(std::uint8_t t) noexcept {
     case MsgType::ThreadDataset:
     case MsgType::Identify:
     case MsgType::MatterCancel:
+    case MsgType::MatterShare:
+    case MsgType::MatterShareCode:
       return true;
   }
   return false;

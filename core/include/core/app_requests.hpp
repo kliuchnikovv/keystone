@@ -927,6 +927,33 @@ MatterRequest matter_commission_parse(const Reader& r, int args) {
   return req;
 }
 
+// ---- matter.share -------------------------------------------------------------------
+
+struct MatterShareRequest {
+  Outcome out;
+  std::uint16_t seconds = 300;  // commissioning window duration
+};
+
+template <typename Reader>
+MatterShareRequest matter_share_parse(const Reader& r, int args) noexcept {
+  MatterShareRequest req;
+  std::int64_t seconds = 300;
+  if (args >= 0) {
+    // `seconds` is optional; default 300.
+    if (r.find(args, "seconds") >= 0) {
+      if (!detail::get_int(r, args, "seconds", seconds) ||
+          seconds < hubproto::kMatterShareMinSeconds ||
+          seconds > hubproto::kMatterShareMaxSeconds) {
+        req.out = Outcome::fail(Err::BadArgs, "seconds: 1..900");
+        return req;
+      }
+    }
+  }
+  req.seconds = static_cast<std::uint16_t>(seconds);
+  req.out = Outcome::done();
+  return req;
+}
+
 // ---- access: the app token and the relay ----------------------------------------------------
 
 inline constexpr std::size_t kMaxRelayUrlChars = 255;

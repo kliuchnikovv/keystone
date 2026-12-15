@@ -48,6 +48,8 @@ export function FindDevicesScreen({
   const busy = attempt !== null && matterBusy(attempt);
   // The hub told us it cannot do it (its Matter chip has no commissioner) — do not offer it.
   const [refused, setRefused] = useState(false);
+  // After a device joins or a Matter commission completes: show naming/room settings.
+  const [postJoin, setPostJoin] = useState<{ entityId: number } | null>(null);
   const commandsRef = useRef(commands);
   commandsRef.current = commands;
   // The attempt state is read inside a cleanup that does not re-run — capture
@@ -75,6 +77,16 @@ export function FindDevicesScreen({
       }
     };
   }, []);
+
+  // Enter post-join settings when Matter commissioning completes.
+  const prevAttemptState = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (attempt?.state === 'done' && prevAttemptState.current !== 'done' && attempt.entity != null) {
+      setPostJoin({ entityId: attempt.entity });
+    }
+    prevAttemptState.current = attempt?.state;
+  }, [attempt?.state, attempt?.entity]);
+
   const hubCannot = refused || (attempt !== null && attempt.code === 'unsupported');
   // The code printed on the device, and the camera that reads it.
   const [scanning, setScanning] = useState(false);
@@ -102,6 +114,17 @@ export function FindDevicesScreen({
     );
   }
 
+  if (postJoin) {
+    return (
+      <PostJoinSettings
+        entityId={postJoin.entityId}
+        home={home}
+        commands={commands}
+        onClose={onClose}
+      />
+    );
+  }
+
   return (
     <View style={[styles.screen, { backgroundColor: t.bg }]}>
       <ScreenHeader
@@ -123,18 +146,6 @@ export function FindDevicesScreen({
         {attempt?.state === 'failed' && lastMatter ? (
           <Button kind="secondary" size="compact" label="Try again" onPress={() => void addMatter(lastMatter)} disabled={busy} />
         ) : null}
-        {attempt?.state === 'done' ? (
-          <View style={[styles.attempt, { borderColor: t.good, backgroundColor: t.card }]}>
-            <Glyph name="check" size={15} color={t.good} />
-            <Text style={{ color: t.text, fontSize: 12.5, lineHeight: 18, flex: 1 }}>
-              The device is in the hub now.
-              {attempt.entity
-                ? ` It shows up as ${home.entities.find((e) => e.id === attempt.entity)?.name ?? 'a new device'}.`
-                : ''}
-            </Text>
-            <Button size="mini" label="Done" onPress={onClose} />
-          </View>
-        ) : null}
 
         <FinderPanel join={join} />
 
@@ -147,7 +158,7 @@ export function FindDevicesScreen({
           scanned={scanned}
         />
 
-        <JoinedSection join={join} commands={commands} />
+        <JoinedSection join={join} commands={commands} onPostJoin={(id) => setPostJoin({ entityId: id })} />
 
         <Button kind="secondary" label="Scan a QR code" onPress={() => setScanning(true)} />
       </ScrollView>
@@ -175,7 +186,7 @@ function FinderPanel({ join }: { join: ReturnType<typeof useJoinWindow> }) {
 }
 
 /** The devices that joined while the hub was looking. */
-function JoinedSection({ join, commands }: { join: ReturnType<typeof useJoinWindow>; commands: Commands }) {
+function JoinedSection({ join, commands, onPostJoin }: { join: ReturnType<typeof useJoinWindow>; commands: Commands; onPostJoin(id: number): void }) {
   if (join.joined.length === 0) return null;
   return (
     <View style={styles.gap}>
@@ -186,6 +197,7 @@ function JoinedSection({ join, commands }: { join: ReturnType<typeof useJoinWind
           joinedAt={join.joinedAt.get(entity.id) ?? join.now}
           now={join.now}
           commands={commands}
+          onPostJoin={onPostJoin}
         />
       ))}
     </View>
@@ -432,9 +444,11 @@ function bandColor(t: ReturnType<typeof useTheme>, proximity: BleDevice['proximi
 function HubSection({
   join,
   commands,
+  onPostJoin,
 }: {
   join: ReturnType<typeof useJoinWindow>;
   commands: Commands;
+  onPostJoin(id: number): void;
 }) {
   const t = useTheme();
   if (join.failed) {
@@ -493,6 +507,7 @@ function HubSection({
           joinedAt={join.joinedAt.get(entity.id) ?? join.now}
           now={join.now}
           commands={commands}
+          onPostJoin={onPostJoin}
         />
       ))}
     </View>
@@ -505,24 +520,29 @@ function JoinedRow({
   joinedAt,
   now,
   commands,
+  onPostJoin,
 }: {
   entity: Entity;
   joinedAt: number;
   now: number;
   commands: Commands;
+  onPostJoin(id: number): void;
 }) {
   const t = useTheme();
   const [name, setName] = useState('');
   const [saving, setSaving] = useState(false);
   const title = deviceTitle(entity);
-  // Only a Zigbee device can be made to flash: the Matter chip has no such command yet.
-  const blinkable = entity.chip === 1;
+  // Zigbee (chip 1) and Matter bridge (chip 3) both support Identify.
+  const blinkable = entity.chip === 1 || entity.chip === 3;
 
   const save = async () => {
     setSaving(true);
     const ok = await commands.request('name.set', { entity: entity.id, name: name.trim() });
     setSaving(false);
-    if (ok) commands.notify('Named');
+    if (ok) {
+      commands.notify('Named');
+      onPostJoin(entity.id);
+    }
   };
 
   return (
@@ -557,6 +577,100 @@ function JoinedRow({
         />
         <Button size="mini" label="Save" disabled={saving || name.trim() === ''} onPress={() => void save()} />
       </View>
+    </View>
+  );
+}
+
+/** After a device joins: set a name and room before closing. */
+function PostJoinSettings({
+  entityId,
+  home,
+  commands,
+  onClose,
+}: {
+  entityId: number;
+  home: HomeState;
+  commands: Commands;
+  onClose(): void;
+}) {
+  const t = useTheme();
+  const entity = home.entities.find((e) => e.id === entityId);
+  const title = entity ? deviceTitle(entity) : 'New device';
+  // Rooms derived from entities that have a room set.
+  const rooms = Array.from(new Set(home.entities.map((e) => e.room).filter((r): r is string => !!r)));
+  const [name, setName] = useState(entity?.name ?? '');
+  const [room, setRoom] = useState(entity?.room ?? '');
+  const [saving, setSaving] = useState(false);
+
+  const done = async () => {
+    setSaving(true);
+    const trimmed = name.trim();
+    if (trimmed && trimmed !== entity?.name) {
+      await commands.request('name.set', { entity: entityId, name: trimmed });
+    }
+    if (room && room !== entity?.room) {
+      await commands.request('room.set', { entity: entityId, room });
+    }
+    setSaving(false);
+    onClose();
+  };
+
+  return (
+    <View style={[styles.screen, { backgroundColor: t.bg }]}>
+      <ScreenHeader
+        title="Device added"
+        left={
+          <Pressable accessibilityRole="button" accessibilityLabel="Skip" onPress={onClose} style={styles.back} hitSlop={8}>
+            <Glyph name="back" size={22} color={t.accent} />
+          </Pressable>
+        }
+      />
+      <ScrollView contentContainerStyle={styles.page} showsVerticalScrollIndicator={false}>
+        <View style={[styles.attempt, { borderColor: t.good, backgroundColor: t.card }]}>
+          <Glyph name="check" size={15} color={t.good} />
+          <Text style={{ color: t.text, fontSize: 13, flex: 1 }}>{title} is in the hub.</Text>
+        </View>
+
+        <Text style={[styles.section, { color: t.muted }]}>NAME</Text>
+        <View style={[styles.row, { borderColor: t.border, backgroundColor: t.card }]}>
+          <Input
+            label="Name"
+            value={name}
+            onChangeText={setName}
+            placeholder="Give it a name"
+            style={{ fontSize: 14, paddingVertical: 6 }}
+          />
+        </View>
+
+        {rooms.length > 0 ? (
+          <>
+            <Text style={[styles.section, { color: t.muted }]}>ROOM</Text>
+            <View style={[styles.row, { borderColor: t.border, backgroundColor: t.card, flexDirection: 'row', flexWrap: 'wrap', gap: 8 }]}>
+              {rooms.map((r) => (
+                <Pressable
+                  key={r}
+                  onPress={() => setRoom(r === room ? '' : r)}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 6,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: r === room ? t.accent : t.border,
+                    backgroundColor: r === room ? t.accent + '22' : 'transparent',
+                  }}
+                >
+                  <Text style={{ color: r === room ? t.accent : t.text, fontSize: 13, fontWeight: r === room ? '600' : '400' }}>{r}</Text>
+                </Pressable>
+              ))}
+            </View>
+          </>
+        ) : null}
+
+        <View style={{ flexDirection: 'row', gap: 10, marginTop: 8 }}>
+          <View style={{ flex: 1 }}><Button kind="secondary" label="Skip" onPress={onClose} /></View>
+          <View style={{ flex: 1 }}><Button label={saving ? 'Saving…' : 'Done'} disabled={saving} onPress={() => void done()} /></View>
+        </View>
+      </ScrollView>
     </View>
   );
 }

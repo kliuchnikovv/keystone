@@ -117,7 +117,9 @@ function renderHome() {
 async function openSearch() {
   renderHome();
   await screen.findByText('plug1');
-  fireEvent.click(screen.getByLabelText('Add a device'));
+  // The FAB opens the AddMenu sheet; "Device" in the sheet opens the search screen.
+  fireEvent.click(screen.getByLabelText('Add'));
+  fireEvent.click(await screen.findByText('Device'));
   await screen.findByText('Find devices');
 }
 
@@ -181,9 +183,9 @@ describe('Find devices', () => {
     await openSearch();
     fireEvent.click(await screen.findByLabelText('Add to the hub'));
     expect(await screen.findByText('The hub is adding the device')).toBeTruthy();
-    // The Matter chip answers: the device is in the hub.
+    // The Matter chip answers: the device is in the hub — settings screen appears.
     act(() => hub.simulateMatter('done', 'ok', 0x0300));
-    expect(await screen.findByText('The device is in the hub now.')).toBeTruthy();
+    expect(await screen.findByText('Device added')).toBeTruthy();
   });
 
   it('says why the attempt failed, in words a person can act on', async () => {
@@ -218,7 +220,8 @@ describe('Find devices', () => {
     // Leave the screen and come back: the hub is asked what it can do.
     fireEvent.click(screen.getByLabelText('Back'));
     await waitFor(() => expect(screen.queryByText('Find devices')).toBeNull());
-    fireEvent.click(screen.getByLabelText('Add a device'));
+    fireEvent.click(screen.getByLabelText('Add'));
+    fireEvent.click(await screen.findByText('Device'));
     await screen.findByText('Find devices');
     expect(await screen.findByText(/This hub's Matter chip cannot add devices yet\./)).toBeTruthy();
     expect(screen.queryByLabelText('Add to the hub')).toBeNull();
@@ -288,7 +291,7 @@ describe('Find devices', () => {
     await openSearch();
     fireEvent.click(screen.getByLabelText('Back'));
     await waitFor(() => expect(screen.queryByText('Find devices')).toBeNull());
-    expect(screen.getByLabelText('Add a device')).toBeTruthy();
+    expect(screen.getByLabelText('Add')).toBeTruthy();
   });
 
   it('cancels an attempt that was still running when the person leaves', async () => {

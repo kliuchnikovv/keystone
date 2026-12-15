@@ -864,6 +864,12 @@ export class MockHub {
         this.matter = null;
         return ok();
       }
+      case 'matter.share': {
+        const seconds = typeof args?.seconds === 'number' ? args.seconds : 300;
+        if (seconds < 1 || seconds > 900) return no('bad_args', 'seconds: 1..900');
+        const expires_at = Math.floor(Date.now() / 1000) + seconds;
+        return ok({ code: '3497-0112-332', expires_at });
+      }
       case 'ota.start': {
         const { chip, url, sha256 } = args;
         if (chip !== 1 && chip !== 2) return no('bad_args', 'chip: 1 or 2');

@@ -37,13 +37,11 @@ export function DevicesScreen({
   const [openId, setOpenId] = useState<number | null>(null);
   const now = useNow(1000);
   const activity = useEntityActivity(home.entities, home.savedAt);
-  const offline = home.status !== 'ready';
-
   const open = home.entities.find((e) => e.id === openId) ?? null;
 
   return (
     <>
-      <ScrollView contentContainerStyle={styles.list} style={offline ? styles.offline : undefined}>
+      <ScrollView contentContainerStyle={styles.list}>
         <Greeting home={home} />
         {home.status === 'ready' && showScenes ? <ScenesBar home={home} commands={commands} /> : null}
 
@@ -107,17 +105,6 @@ export function DevicesScreen({
           </View>
         )}
 
-        {home.status === 'ready' && (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Add a device"
-            onPress={onFindDevices}
-            style={[styles.add, { borderColor: t.border }]}
-          >
-            <Glyph name="plus" size={18} color={t.accent} />
-            <Text style={[styles.addText, { color: t.accent }]}>Add a device</Text>
-          </Pressable>
-        )}
       </ScrollView>
 
       {open && (
@@ -344,22 +331,8 @@ const styles = StyleSheet.create({
   tile: { flex: 1, borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 10, paddingVertical: 11 },
   tileValue: { fontSize: 20, fontWeight: '700', letterSpacing: -0.5 },
   tileLabel: { fontSize: 10, fontWeight: '500', marginTop: 4 },
-  // Without the hub the values on screen are the last known ones: dim them a little,
-  // but keep them readable — they are what the user came to see.
-  offline: { opacity: 0.75 },
-  add: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    borderWidth: 1,
-    borderStyle: 'dashed',
-    borderRadius: radius.card,
-    paddingVertical: 14,
-    marginTop: 4,
-  },
-  addText: { fontSize: 15, fontWeight: '600' },
-  empty: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 40, gap: 6 },
+
+empty: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 40, gap: 6 },
   emptyTitle: { fontSize: 18, fontWeight: '600', marginTop: 10 },
   emptyText: { fontSize: 14, textAlign: 'center' },
 });

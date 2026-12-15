@@ -1,7 +1,8 @@
 // Bottom sheets and modal dialogs: the app's way of asking for something that does not
 // fit on the screen — a colour, a confirmation, a form.
-import { type ReactNode } from 'react';
-import { 
+import { type ReactNode, useRef, useEffect } from 'react';
+import { Animated } from 'react-native';
+import {
   Modal,
   Platform,
   Pressable,
@@ -24,39 +25,62 @@ export interface SheetProps {
 /** A sheet that rises from the bottom over a dimmed screen. */
 export function Sheet({ visible, title, onCancel, children }: SheetProps) {
   const t = useTheme();
-  // The keyboard must not cover the field being typed into: the sheet rides up
-  // with it and gives the space back.
   const inset = useKeyboardInset();
   const { height } = useWindowDimensions();
   const maxHeight = Math.max(200, Math.min(height * 0.78, height - inset - 24));
-  // Nothing at all when closed: on the web a hidden modal keeps its content in the
-  // document, and a screen reader would still find it.
+
+  const backdropAnim = useRef(new Animated.Value(0)).current;
+  const slideAnim = useRef(new Animated.Value(height)).current;
+
+  useEffect(() => {
+    if (visible) {
+      slideAnim.setValue(height);
+      Animated.parallel([
+        Animated.timing(backdropAnim, { toValue: 1, duration: 220, useNativeDriver: true }),
+        Animated.timing(slideAnim, { toValue: 0, duration: 300, useNativeDriver: true }),
+      ]).start();
+    } else {
+      backdropAnim.setValue(0);
+      slideAnim.setValue(height);
+    }
+  }, [visible, height]);
+
   if (!visible) return null;
   return (
-    <Modal visible transparent animationType="slide" onRequestClose={onCancel}>
-      <Pressable style={[StyleSheet.absoluteFill, styles.backdrop]} onPress={onCancel} accessibilityLabel="Close" />
-      <View
-        style={[
-          styles.sheet,
-          {
-            backgroundColor: t.surface,
-            borderColor: t.border,
-            maxHeight,
-            transform: [{ translateY: -inset }],
-          },
-        ]}
-      >
-        <View style={[styles.grabber, { backgroundColor: t.border }]} />
-        {title ? <Text style={[styles.title, { color: t.text }]}>{title}</Text> : null}
-        <ScrollView
-          style={styles.body}
-          contentContainerStyle={styles.bodyInner}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
-          showsVerticalScrollIndicator={false}
+    <Modal visible transparent animationType="none" onRequestClose={onCancel}>
+      {/* Backdrop — fades in independently */}
+      <Animated.View
+        style={[StyleSheet.absoluteFill, styles.backdrop, { opacity: backdropAnim }]}
+        pointerEvents="none"
+      />
+      {/* Tap on the empty area behind the sheet closes it */}
+      <Pressable style={StyleSheet.absoluteFill} onPress={onCancel} accessibilityLabel="Close" />
+      {/* Sheet slides up */}
+      <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
+        <Animated.View
+          style={[
+            styles.sheet,
+            {
+              backgroundColor: t.surface,
+              borderColor: t.border,
+              maxHeight,
+              bottom: inset,
+              transform: [{ translateY: slideAnim }],
+            },
+          ]}
         >
-          {children}
-        </ScrollView>
+          <View style={[styles.grabber, { backgroundColor: t.border }]} />
+          {title ? <Text style={[styles.title, { color: t.text }]}>{title}</Text> : null}
+          <ScrollView
+            style={styles.body}
+            contentContainerStyle={styles.bodyInner}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+            showsVerticalScrollIndicator={false}
+          >
+            {children}
+          </ScrollView>
+        </Animated.View>
       </View>
     </Modal>
   );
@@ -132,13 +156,12 @@ export function ConfirmDialog({ visible, title, body, confirmLabel, danger, onCo
 }
 
 const styles = StyleSheet.create({
-  backdrop: { backgroundColor: 'rgba(0,0,0,0.35)', zIndex: 40 },
+  backdrop: { backgroundColor: 'rgba(0,0,0,0.35)' },
   sheet: {
     position: 'absolute',
     left: 0,
     right: 0,
     bottom: 0,
-    zIndex: 41,
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     borderWidth: 1,

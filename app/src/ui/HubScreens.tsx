@@ -48,7 +48,7 @@ export function HubHealthScreen({
         );
       })}
       <PresenceCard home={home} commands={commands} />
-      <MatterBridgeCard home={home} />
+      <MatterBridgeCard home={home} commands={commands} />
     </HubSubScreen>
   );
 }

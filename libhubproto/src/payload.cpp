@@ -642,6 +642,56 @@ bool decode_identify(const std::uint8_t* in, std::size_t len,
   return true;
 }
 
+// ---- MatterShare / MatterShareCode ------------------------------------------
+
+EncodeResult encode_matter_share(std::uint16_t seconds,
+                                 std::uint8_t* out, std::size_t cap) noexcept {
+  if (seconds < kMatterShareMinSeconds || seconds > kMatterShareMaxSeconds) return {false, 0};
+  if (out == nullptr || cap < kMatterSharePayloadSize) return {false, 0};
+  out[0] = static_cast<std::uint8_t>(seconds & 0xFF);
+  out[1] = static_cast<std::uint8_t>((seconds >> 8) & 0xFF);
+  return {true, kMatterSharePayloadSize};
+}
+
+bool decode_matter_share(const std::uint8_t* in, std::size_t len,
+                         std::uint16_t& seconds_out) noexcept {
+  if (in == nullptr || len != kMatterSharePayloadSize) return false;
+  const std::uint16_t s = static_cast<std::uint16_t>(in[0] | (in[1] << 8));
+  if (s < kMatterShareMinSeconds || s > kMatterShareMaxSeconds) return false;
+  seconds_out = s;
+  return true;
+}
+
+EncodeResult encode_matter_share_code(std::uint16_t expires_in, const char* code,
+                                      std::uint8_t* out, std::size_t cap) noexcept {
+  if (code == nullptr) return {false, 0};
+  const std::size_t code_len = std::strlen(code);
+  if (code_len > kMatterShareCodeMaxLen) return {false, 0};
+  const std::size_t total = 2 + code_len + 1;  // u16 LE + string + '\0'
+  if (out == nullptr || cap < total) return {false, 0};
+  out[0] = static_cast<std::uint8_t>(expires_in & 0xFF);
+  out[1] = static_cast<std::uint8_t>((expires_in >> 8) & 0xFF);
+  std::memcpy(out + 2, code, code_len + 1);
+  return {true, total};
+}
+
+bool decode_matter_share_code(const std::uint8_t* in, std::size_t len,
+                              MatterShareCodeView& out) noexcept {
+  // Minimum: 2 bytes u16 + at least '\0'
+  if (in == nullptr || len < 3) return false;
+  out.expires_in = static_cast<std::uint16_t>(in[0] | (in[1] << 8));
+  const char* code = reinterpret_cast<const char*>(in + 2);
+  // Verify the string is null-terminated within the payload.
+  const std::size_t max_str = len - 2;
+  bool found = false;
+  for (std::size_t i = 0; i < max_str; ++i) {
+    if (code[i] == '\0') { found = true; break; }
+  }
+  if (!found) return false;
+  out.code = code;
+  return true;
+}
+
 // ---- chip meta --------------------------------------------------------------
 
 EncodeResult encode_chip_meta(std::uint8_t attr, std::uint16_t arg, std::uint8_t* out,

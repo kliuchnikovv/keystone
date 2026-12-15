@@ -1404,6 +1404,25 @@ void on_bus_message(void* /*ctx*/, const hubproto::Header& h,
 #endif
       return;
     }
+    case hubproto::MsgType::MatterShare: {
+      // The app asked the brain to open a commissioning window so another
+      // controller (Apple Home, Google Home, …) can join the hub's fabric.
+      // The commissioning window only makes sense in the server image; the
+      // commissioner image does not have an accessory to commission into.
+#ifdef KS_COMMISSIONER
+      ESP_LOGW(kTag, "matter.share: ignoring in the commissioner image");
+#else
+      std::uint16_t seconds = 300;
+      if (payload != nullptr && hubproto::decode_matter_share(payload, len, seconds)) {
+        ESP_LOGI(kTag, "matter.share: opening commissioning window for %u s", static_cast<unsigned>(seconds));
+        matter_open_commissioning_window(seconds);
+      } else {
+        ESP_LOGW(kTag, "matter.share: bad payload, using default 300 s");
+        matter_open_commissioning_window(300);
+      }
+#endif
+      return;
+    }
     case hubproto::MsgType::Command: {
       // A COMMAND from the brain. Two kinds travel this way:
       //

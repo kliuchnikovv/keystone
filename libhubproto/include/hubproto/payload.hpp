@@ -541,6 +541,41 @@ EncodeResult encode_identify(std::uint16_t seconds, std::uint8_t* out,
 bool decode_identify(const std::uint8_t* in, std::size_t len,
                      std::uint16_t& seconds) noexcept;
 
+// ---- MatterShare / MatterShareCode ------------------------------------------
+// Open a commissioning window so another controller (Apple Home, Google Home, …)
+// can join the hub's Matter fabric directly.
+//
+// MatterShare (brain→chip): just the window duration in seconds (1..900).
+// The setup code is baked into the chip's test DAC and is known to both sides:
+//   discriminator 3840, PIN 20202021 → manual pairing code "3497-0112-332".
+//
+// MatterShareCode (chip→brain): confirmation that the window is open, with the
+// time remaining (seconds) and the null-terminated manual pairing code.  The
+// brain can reply to the app immediately with the hardcoded code rather than
+// waiting for this message, but this message lets it confirm the window is live.
+inline constexpr std::size_t   kMatterSharePayloadSize = 2;    // seconds u16 LE
+inline constexpr std::uint16_t kMatterShareMinSeconds  = 1;
+inline constexpr std::uint16_t kMatterShareMaxSeconds  = 900;
+// The test DAC manual pairing code (11 digits, hyphen-separated: "XXXX-YYYY-ZZZ").
+inline constexpr const char*   kMatterShareTestCode    = "3497-0112-332";
+inline constexpr std::size_t   kMatterShareCodeMaxLen  = 15;   // "3497-0112-332" + '\0'
+// MatterShareCode: expires_in u16 LE + null-terminated code (≤15 chars + '\0')
+inline constexpr std::size_t   kMatterShareCodePayloadMax = 2 + kMatterShareCodeMaxLen + 1;
+
+EncodeResult encode_matter_share(std::uint16_t seconds,
+                                 std::uint8_t* out, std::size_t cap) noexcept;
+bool decode_matter_share(const std::uint8_t* in, std::size_t len,
+                         std::uint16_t& seconds_out) noexcept;
+
+struct MatterShareCodeView {
+  std::uint16_t expires_in;  // seconds remaining in the window
+  const char*   code;        // null-terminated; points into the frame
+};
+EncodeResult encode_matter_share_code(std::uint16_t expires_in, const char* code,
+                                      std::uint8_t* out, std::size_t cap) noexcept;
+bool decode_matter_share_code(const std::uint8_t* in, std::size_t len,
+                              MatterShareCodeView& out) noexcept;
+
 // ---- chip meta --------------------------------------------------------------
 // A chip-meta COMMAND: the operations a hub asks of a co-processor *about a
 // device*, not about the chip itself — "open the network for joining", "drop
