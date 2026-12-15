@@ -106,6 +106,8 @@ export function HomeBody({
   const [sub, setSub] = useState<SubScreen>('none');
   // "Find devices" is a screen of its own: it covers the tabs while it is open.
   const [finding, setFinding] = useState(false);
+  // Increments on every open of FindDevicesScreen so it remounts fresh each time.
+  const [findKey, setFindKey] = useState(0);
   // The «+» menu: what can be added.
   const [adding, setAdding] = useState(false);
   // What the «+» menu opened: a device search, a new scene, a new automation.
@@ -158,13 +160,13 @@ export function HomeBody({
 
   const content =
     branch === 'device' ? (
-      <FindDevicesScreen home={home} commands={commands} onClose={() => setBranch('none')} />
+      <FindDevicesScreen key={findKey} home={home} commands={commands} onClose={() => setBranch('none')} />
     ) : branch === 'scene' ? (
       <AutomationEditor home={home} commands={commands} initial="scene" onClose={() => setBranch('none')} />
     ) : branch === 'automation' ? (
       <AutomationEditor home={home} commands={commands} onClose={() => setBranch('none')} />
     ) : finding ? (
-      <FindDevicesScreen home={home} commands={commands} onClose={() => setFinding(false)} />
+      <FindDevicesScreen key={findKey} home={home} commands={commands} onClose={() => setFinding(false)} />
     ) : sub === 'hub' ? (
       hubScreen
     ) : sub === 'history' ? (
@@ -198,7 +200,7 @@ export function HomeBody({
     ) : sub === 'plugins' ? (
       <PluginsScreen onBack={() => setSub('none')} />
     ) : tab === 'home' ? (
-      <DevicesScreen home={home} commands={commands} onFindDevices={() => setFinding(true)} showScenes={prefs.showScenes} />
+      <DevicesScreen home={home} commands={commands} onFindDevices={() => { setFindKey(k => k + 1); setFinding(true); }} showScenes={prefs.showScenes} />
     ) : tab === 'automations' ? (
       <AutomationsScreen home={home} commands={commands} />
     ) : (
@@ -236,7 +238,7 @@ export function HomeBody({
       <AddMenu
         visible={adding}
         onClose={() => setAdding(false)}
-        onDevice={() => setBranch('device')}
+        onDevice={() => { setFindKey(k => k + 1); setBranch('device'); }}
         onScene={() => setBranch('scene')}
         onAutomation={() => setBranch('automation')}
       />

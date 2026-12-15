@@ -115,7 +115,9 @@ describe('Adding, finding and removing devices', () => {
   it('"Add a device" opens the search, the network, and shows what joins', async () => {
     renderHome();
     await screen.findByText('plug1');
-    fireEvent.click(screen.getByLabelText('Add a device'));
+    // The FAB "Add" opens the AddMenu; "Device" goes to the search screen.
+    fireEvent.click(screen.getByLabelText('Add'));
+    fireEvent.click(await screen.findByText('Device'));
     // The search is a screen of its own.
     expect(await screen.findByText('Find devices')).toBeTruthy();
     // Opening it opens the Zigbee network for two minutes.
@@ -129,7 +131,7 @@ describe('Adding, finding and removing devices', () => {
     // Back to the devices.
     fireEvent.click(screen.getByLabelText('Back'));
     await waitFor(() => expect(screen.queryByText('Find devices')).toBeNull());
-    expect(screen.getByLabelText('Add a device')).toBeTruthy();
+    expect(screen.getByLabelText('Add')).toBeTruthy();
     expect(await screen.findByLabelText('Device new_plug')).toBeTruthy();
   });
 

@@ -56,6 +56,11 @@ enum class MsgType : std::uint8_t {
   // the commissioner marks the attempt as over, which triggers the usual
   // 8-second return to the server image (see commissioner_mode.cpp).
   MatterCancel = 0x65,  // brain→chip   empty payload
+  // Open a commissioning window so another controller (Apple Home, Google Home, …) can
+  // join the hub's Matter fabric directly.  The setup code is baked into the firmware's
+  // DAC and is returned to the app immediately; the chip only needs to open the window.
+  MatterShare     = 0x66,  // brain→chip   seconds u16 LE (window duration, 1..900)
+  MatterShareCode = 0x67,  // chip→brain   expires_in u16 LE + null-terminated setup code
 };
 
 // Reserved identities (SPEC §4.2).

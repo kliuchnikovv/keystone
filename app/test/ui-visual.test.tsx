@@ -110,9 +110,11 @@ describe('Devices list', () => {
   it('offers to add a device at the bottom, and it opens the search', async () => {
     renderHome();
     await screen.findByText('plug1');
-    const add = screen.getByLabelText('Add a device');
+    // The FAB "Add" opens the AddMenu; "Device" goes to the search screen.
+    const add = screen.getByLabelText('Add');
     expect(add).toBeTruthy();
     fireEvent.click(add);
+    fireEvent.click(await screen.findByText('Device'));
     expect(await screen.findByText('Find devices')).toBeTruthy();
     expect(await screen.findByText(/Put the device in pairing mode/)).toBeTruthy();
     expect(hub.pairCalls).toEqual([120]);

@@ -152,8 +152,9 @@ export function sortedDevices(entities: Entity[]): Entity[] {
  * loading we trust the last known chip state; only a real loss of contact makes
  * a device unreachable. */
 export function isReachable(s: HomeState, e: Entity): boolean {
-  const loading = s.status === 'idle' || s.status === 'connecting' || s.status === 'authenticating';
+  const loading = s.stale || s.status === 'idle' || s.status === 'connecting' || s.status === 'authenticating' || s.status === 'reconnecting';
   if (s.status !== 'ready' && !loading) return false;
+  if (loading) return true;
   const chip = s.chips.find((c) => c.id === e.chip);
   return chip === undefined || chip.status === 'ready';
 }
@@ -164,8 +165,9 @@ export function isReachable(s: HomeState, e: Entity): boolean {
 export type DeviceStatus = 'online' | 'offline' | 'unreachable';
 
 export function deviceStatus(s: HomeState, e: Entity): DeviceStatus {
-  const loading = s.status === 'idle' || s.status === 'connecting' || s.status === 'authenticating';
+  const loading = s.stale || s.status === 'idle' || s.status === 'connecting' || s.status === 'authenticating' || s.status === 'reconnecting';
   if (s.status !== 'ready' && !loading) return 'unreachable';
+  if (loading) return 'online';
   const chip = s.chips.find((c) => c.id === e.chip);
   return chip === undefined || chip.status === 'ready' ? 'online' : 'offline';
 }

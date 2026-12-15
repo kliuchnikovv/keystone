@@ -4010,6 +4010,36 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
       g_matter_dirty = true;  // the main loop pushes the fresh status to every client
     }
     ESP_LOGI(kTag, "app: matter.commission.cancel -> the Matter co-processor");
+  } else if (!std::strcmp(op, "matter.share")) {
+    // Open a commissioning window on the Matter bridge so another controller
+    // (Apple Home, Google Home, …) can join the hub's fabric.  The setup code
+    // is baked into the firmware's test DAC and is deterministic, so we reply
+    // immediately with the code and expiry rather than waiting for confirmation.
+    const auto sreq = core::app::matter_share_parse(reader, m.args);
+    o = sreq.out;
+    if (o.ok) {
+      hubproto::Header sh{};
+      sh.version = hubproto::kProtocolVersion;
+      sh.type = hubproto::MsgType::MatterShare;
+      sh.chip_id = kMatterChipId;
+      sh.seq = 0;
+      std::uint8_t spay[hubproto::kMatterSharePayloadSize];
+      const auto spe = hubproto::encode_matter_share(sreq.seconds, spay, sizeof(spay));
+      bus.publish(sh, spe.ok ? spay : nullptr, spe.ok ? spe.written : 0);
+      const std::int64_t expires_at = s_time_synced
+          ? static_cast<std::int64_t>(time(nullptr)) + sreq.seconds : 0;
+      static char smb[128];
+      core::JsonWriter smw(smb, sizeof(smb));
+      core::app::encode_res_ok_matter_share(smw, in.id,
+                                            hubproto::kMatterShareTestCode, expires_at);
+      if (smw.ok()) {
+        hub_send(in.fd, smb, smw.size());
+        ESP_LOGI(kTag, "app: matter.share seconds=%u code=%s -> the Matter co-processor",
+                 static_cast<unsigned>(sreq.seconds), hubproto::kMatterShareTestCode);
+        return;
+      }
+      o = Outcome::fail(Err::Internal, "matter.share reply too large");
+    }
   } else if (!std::strcmp(op, "ota.start")) {
     // Update a co-processor over the UART link, exactly as the `ota` console command does.
     core::app::OtaRequest ota_req;

@@ -1,5 +1,5 @@
 // What a Matter device says about itself, and how the app reads it.
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   MATTER_ENHANCED_COMPANY_ID,
   MATTER_PAYLOAD_MANUFACTURER,
@@ -200,5 +200,53 @@ describe('what the hub says about the attempt', () => {
     );
     expect(matterWords({ state: 'failed', code: 'failed' })).toBe('Adding the device failed.');
     expect(matterWords({ state: 'idle', code: 'ok' })).toBe('');
+  });
+});
+
+describe('matter.share: open a commissioning window from the mock hub', () => {
+  let hub: import('../tools/mock-hub/hub').MockHub;
+  let c: import('../src/protocol/client').HubClient;
+
+  beforeEach(async () => {
+    const { MockHub } = await import('../tools/mock-hub/hub.js');
+    const { HubClient } = await import('../src/protocol/client.js');
+    const { WebSocket: NodeWebSocket } = await import('ws');
+    hub = await MockHub.start({ helloTimeoutMs: 500, ackDelayMs: 10 });
+    c = new HubClient({
+      url: hub.url,
+      token: hub.token,
+      socketFactory: (u: string) => new NodeWebSocket(u) as never,
+      backoffMs: { min: 20, max: 60 },
+      requestTimeoutMs: 2000,
+    });
+    c.connect();
+    await new Promise<void>((resolve) => {
+      const check = () => { if (c.getSnapshot().status === 'ready') resolve(); else setTimeout(check, 10); };
+      check();
+    });
+  });
+
+  afterEach(async () => {
+    c.close();
+    await hub.close();
+  });
+
+  it('returns a code and expires_at for a valid seconds value', async () => {
+    const before = Math.floor(Date.now() / 1000);
+    const res = await c.req('matter.share', { seconds: 60 }) as { code: string; expires_at: number };
+    expect(res.code).toBe('3497-0112-332');
+    expect(res.expires_at).toBeGreaterThanOrEqual(before + 60);
+  });
+
+  it('uses the default 300 s when seconds is omitted', async () => {
+    const before = Math.floor(Date.now() / 1000);
+    const res = await c.req('matter.share', {}) as { expires_at: number };
+    expect(res.expires_at).toBeGreaterThanOrEqual(before + 299);
+  });
+
+  it('rejects seconds out of range', async () => {
+    const { HubError } = await import('../src/protocol/client.js');
+    await expect(c.req('matter.share', { seconds: 0 })).rejects.toBeInstanceOf(HubError);
+    await expect(c.req('matter.share', { seconds: 901 })).rejects.toBeInstanceOf(HubError);
   });
 });

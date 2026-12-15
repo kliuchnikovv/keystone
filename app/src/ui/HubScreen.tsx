@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Linking, Platform, Pressable, ScrollView, Share, StyleSheet, Text, View } from './kit';
 import type { Commands } from '../hooks/useCommands';
 import { useGeofence, presenceRequest } from '../hooks/useGeofence';
@@ -11,6 +11,7 @@ import { Glyph } from './Glyph';
 import { ScreenHeader } from './ScreenHeader';
 import { HubActionsCard } from './HubCards';
 import { PresenceCard } from './PresenceCard';
+import { useNow } from '../hooks/useNow';
 import { radius, useTheme } from './theme';
 
 /** The hub's position: what makes "at sunset" mean something. */
@@ -77,20 +78,47 @@ export function LocationCard({ home, commands }: { home: HomeState; commands: Co
   );
 }
 
-// The setup code is from the esp-matter test DAC baked into the thread-c6 firmware.
-// In a production build this would come from the hub via the protocol.
-const MATTER_SETUP_CODE = '3497-0112-332';
+const SHARE_WINDOW_S = 300; // default commissioning window duration
 
-export function MatterBridgeCard({ home }: { home: HomeState }) {
+export function MatterBridgeCard({ home, commands }: { home: HomeState; commands: Commands }) {
   const t = useTheme();
   const tone = { good: t.good, warn: t.warn, bad: t.bad };
   // thread-c6 is chip 0x02
   const chip = home.chips.find((c) => c.id === 2);
   const s = chip ? chipSummary(chip) : null;
+  const chipReady = chip?.status === 'ready';
 
-  const shareCode = () =>
-    void Share.share({ message: MATTER_SETUP_CODE, title: 'Matter setup code' });
+  const [code, setCode] = useState<string | null>(null);
+  const [expiresAt, setExpiresAt] = useState<number>(0); // unix seconds
+  const [opening, setOpening] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
+  const now = useNow(1000);
+  const secondsLeft = expiresAt > 0 ? Math.max(0, expiresAt - Math.floor(now / 1000)) : 0;
+  const windowOpen = secondsLeft > 0 && code !== null;
 
+  // Clear the window once it expires
+  useEffect(() => {
+    if (expiresAt > 0 && secondsLeft === 0) {
+      setCode(null);
+      setExpiresAt(0);
+    }
+  }, [secondsLeft, expiresAt]);
+
+  const openWindow = useCallback(async () => {
+    setOpening(true);
+    setShareError(null);
+    const res = await commands.request('matter.share', { seconds: SHARE_WINDOW_S });
+    setOpening(false);
+    if (res === null) {
+      setShareError('Could not open the commissioning window.');
+      return;
+    }
+    const r = res as { code?: string; expires_at?: number };
+    if (r.code) setCode(r.code);
+    if (r.expires_at && r.expires_at > 0) setExpiresAt(r.expires_at);
+  }, [commands]);
+
+  const shareCode = () => void Share.share({ message: code ?? '', title: 'Matter setup code' });
   const openHome = () => void Linking.openURL('x-apple-com-home://');
 
   return (
@@ -105,30 +133,48 @@ export function MatterBridgeCard({ home }: { home: HomeState }) {
         Add this hub to Apple Home once — all Zigbee devices will appear inside it automatically.
       </Text>
 
-      <Text style={[styles.step, { color: t.muted }]}>
-        Home app → + → Add Accessory → More options → enter code:
-      </Text>
+      {!windowOpen ? (
+        <>
+          {shareError && <Text style={{ color: t.bad, fontSize: 12 }}>{shareError}</Text>}
+          <View style={[styles.row, { marginTop: 6 }]}>
+            <Button
+              label={opening ? 'Opening window…' : 'Add to Apple Home'}
+              disabled={opening || !chipReady}
+              onPress={() => void openWindow()}
+            />
+          </View>
+          {!chipReady && (
+            <Text style={{ color: t.muted, fontSize: 12 }}>
+              Wait for the bridge chip to come online before commissioning.
+            </Text>
+          )}
+        </>
+      ) : (
+        <>
+          <Text style={[styles.step, { color: t.muted }]}>
+            Home app → + → Add Accessory → More options → enter code:
+          </Text>
 
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Copy setup code"
-        onPress={shareCode}
-        style={[styles.codeBox, { backgroundColor: t.bg, borderColor: t.border }]}
-      >
-        <Text selectable style={[styles.code, { color: t.text }]}>{MATTER_SETUP_CODE}</Text>
-        <Text style={{ color: t.accent, fontSize: 13 }}>Share</Text>
-      </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Copy setup code"
+            onPress={shareCode}
+            style={[styles.codeBox, { backgroundColor: t.bg, borderColor: t.border }]}
+          >
+            <Text selectable style={[styles.code, { color: t.text }]}>{code}</Text>
+            <Text style={{ color: t.accent, fontSize: 13 }}>Share</Text>
+          </Pressable>
 
-      {Platform.OS === 'ios' && chip?.status === 'ready' && (
-        <View style={[styles.row, { marginTop: 4 }]}>
-          <Button size="compact" label="Open Apple Home" onPress={openHome} />
-        </View>
-      )}
+          <Text style={{ color: t.muted, fontSize: 12 }}>
+            Window closes in {secondsLeft}s
+          </Text>
 
-      {chip?.status !== 'ready' && (
-        <Text style={{ color: t.muted, fontSize: 12 }}>
-          Wait for the bridge chip to come online before commissioning.
-        </Text>
+          {Platform.OS === 'ios' && (
+            <View style={[styles.row, { marginTop: 4 }]}>
+              <Button size="compact" label="Open Apple Home" onPress={openHome} />
+            </View>
+          )}
+        </>
       )}
     </View>
   );
@@ -204,7 +250,7 @@ export function HubScreen({ home, url, onChangeHub, commands, onBack }: { home: 
       <HubSummaryCard home={home} url={url} />
 
       <PresenceCard home={home} commands={commands} />
-      <MatterBridgeCard home={home} />
+      <MatterBridgeCard home={home} commands={commands} />
 
       <Text style={[styles.section, { color: t.muted }]}>CHIPS</Text>
       {home.chips.length === 0 && <Text style={{ color: t.muted }}>No chips reported yet.</Text>}

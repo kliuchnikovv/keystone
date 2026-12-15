@@ -492,6 +492,17 @@ inline void encode_matter_event(JsonWriter& w, hubproto::MatterState state, std:
       .end_object();
 }
 
+// `matter.share`: open a commissioning window for another controller (Apple Home, …).
+// The result carries the setup code and the wall-clock time the window closes at.
+inline void encode_res_ok_matter_share(JsonWriter& w, std::int64_t id,
+                                       const char* code, std::int64_t expires_at) noexcept {
+  w.begin_object().kv("type", "res").kv("id", id).kv("ok", true)
+      .key("result").begin_object()
+      .kv("code", code != nullptr ? code : "")
+      .kv("expires_at", expires_at)
+      .end_object().end_object();
+}
+
 // ---- access: token, certificate, relay ------------------------------------------------------
 
 // `access.get`: what the app needs to reach the hub and to show the access card. The token is
