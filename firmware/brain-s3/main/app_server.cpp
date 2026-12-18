@@ -481,7 +481,11 @@ bool start(const char* token, HubInfoFn info, bool force_plain) {
   const std::size_t n = token != nullptr ? std::strlen(token) : 0;
   if (n != 0 && (n < 8 || n > core::app::kMaxToken)) return false;
   if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
-  if (g_in_q == nullptr) g_in_q = xQueueCreate(8, sizeof(Inbound));
+  // A phone that has just reconnected fires several requests in one React tick
+  // (matter.status, history, device.ota list, …), and 8 slots filled up before the
+  // main loop drained them — the second request then saw `internal: busy, retry`.
+  // 32 covers that burst without noticeably more RAM.
+  if (g_in_q == nullptr) g_in_q = xQueueCreate(32, sizeof(Inbound));
   if (g_mu == nullptr || g_in_q == nullptr) return false;
   {
     Guard g;
