@@ -11,6 +11,7 @@ import { Glyph } from './Glyph';
 import { ScreenHeader } from './ScreenHeader';
 import { HubActionsCard } from './HubCards';
 import { PresenceCard } from './PresenceCard';
+import { QrCode } from './QrCode';
 import { useNow } from '../hooks/useNow';
 import { radius, useTheme } from './theme';
 
@@ -88,21 +89,53 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
   const s = chip ? chipSummary(chip) : null;
   const chipReady = chip?.status === 'ready';
 
-  const [code, setCode] = useState<string | null>(null);
-  const [expiresAt, setExpiresAt] = useState<number>(0); // unix seconds
+  // The hub opens the window on the Matter co-processor, which reads the
+  // device's own setup code out of CHIP — so the code arrives a moment after
+  // the request, in the `matter` push.  Until it does, the person is told
+  // that the window is opening.
+  //
+  // Two sources: the push carries the window that is open *now* (and its
+  // absence means "no window"), and `matter.status` is asked once on mount,
+  // because a window opened before the app was closed is still open and its
+  // code is still good.  Once a push has arrived it is the truth — the push
+  // is what says the window has closed.
+  const [asked, setAsked] = useState<{ code: string; qr: string; expires_at: number } | null>(null);
+  const [pushed, setPushed] = useState<{ code: string; qr: string; expires_at: number } | null | undefined>(
+    undefined,
+  );
   const [opening, setOpening] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
   const now = useNow(1000);
-  const secondsLeft = expiresAt > 0 ? Math.max(0, expiresAt - Math.floor(now / 1000)) : 0;
-  const windowOpen = secondsLeft > 0 && code !== null;
 
-  // Clear the window once it expires
+  // The hub's `matter` push carries the code of the window that is open now.
+  // Before the first push arrives there is nothing to say — `undefined` means
+  // "no news yet", and the answer from `matter.status` still stands.
   useEffect(() => {
-    if (expiresAt > 0 && secondsLeft === 0) {
-      setCode(null);
-      setExpiresAt(0);
-    }
-  }, [secondsLeft, expiresAt]);
+    if (home.matter === null) return;
+    const s = home.matter.share;
+    setPushed(s ? { code: s.code, qr: s.qr, expires_at: s.expires_at } : null);
+  }, [home.matter]);
+
+  const share = pushed !== undefined ? pushed : asked;
+  const expiresAt = share?.expires_at ?? 0;
+  const secondsLeft = expiresAt > 0 ? Math.max(0, expiresAt - Math.floor(now / 1000)) : 0;
+  const code = share?.code ?? '';
+  const qr = share?.qr ?? '';
+  // The window is open once the code is here.  The deadline is the hub's own
+  // clock, and a hub whose clock is not set has none — the code is still good
+  // then, so it is shown either way and only the countdown is left out.
+  const windowOpen = code.length > 0;
+
+  useEffect(() => {
+    let alive = true;
+    void commands.request('matter.status').then((res) => {
+      if (!alive || res === null) return;
+      const s = res.share as { code?: string; qr?: string; expires_at?: number } | undefined;
+      if (!s || !s.code) return;
+      setAsked({ code: s.code, qr: s.qr ?? '', expires_at: s.expires_at ?? 0 });
+    });
+    return () => { alive = false; };
+  }, [commands]);
 
   const openWindow = useCallback(async () => {
     setOpening(true);
@@ -111,14 +144,10 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
     setOpening(false);
     if (res === null) {
       setShareError('Could not open the commissioning window.');
-      return;
     }
-    const r = res as { code?: string; expires_at?: number };
-    if (r.code) setCode(r.code);
-    if (r.expires_at && r.expires_at > 0) setExpiresAt(r.expires_at);
   }, [commands]);
 
-  const shareCode = () => void Share.share({ message: code ?? '', title: 'Matter setup code' });
+  const shareCode = () => void Share.share({ message: code, title: 'Matter setup code' });
   const openHome = () => void Linking.openURL('x-apple-com-home://');
 
   return (
@@ -136,6 +165,11 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
       {!windowOpen ? (
         <>
           {shareError && <Text style={{ color: t.bad, fontSize: 12 }}>{shareError}</Text>}
+          {opening && (
+            <Text style={{ color: t.muted, fontSize: 12, marginTop: 6 }}>
+              Opening the window on the bridge…
+            </Text>
+          )}
           <View style={[styles.row, { marginTop: 6 }]}>
             <Button
               label={opening ? 'Opening window…' : 'Add to Apple Home'}
@@ -166,8 +200,19 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
           </Pressable>
 
           <Text style={{ color: t.muted, fontSize: 12 }}>
-            Window closes in {secondsLeft}s
+            {expiresAt > 0 ? `Window closes in ${secondsLeft}s` : 'The window is open — the hub does not know the time yet'}
           </Text>
+
+          {qr.length > 0 && (
+            <>
+              <Text style={{ color: t.muted, fontSize: 13, marginTop: 10 }}>
+                Google Home → + → Set up device → scan this:
+              </Text>
+              <View style={{ marginTop: 6, alignSelf: 'flex-start' }}>
+                <QrCode value={qr} color={t.text} background={t.card} />
+              </View>
+            </>
+          )}
 
           {Platform.OS === 'ios' && (
             <View style={[styles.row, { marginTop: 4 }]}>

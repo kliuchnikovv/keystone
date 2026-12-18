@@ -545,33 +545,56 @@ bool decode_identify(const std::uint8_t* in, std::size_t len,
 // Open a commissioning window so another controller (Apple Home, Google Home, …)
 // can join the hub's Matter fabric directly.
 //
-// MatterShare (brain→chip): just the window duration in seconds (1..900).
-// The setup code is baked into the chip's test DAC and is known to both sides:
-//   discriminator 3840, PIN 20202021 → manual pairing code "3497-0112-332".
+// MatterShare (brain→chip): the window duration in seconds (1..900) and a
+// request id (u32 LE) that ties the chip's answer to this request.  The id is
+// not a bus sequence number: the chip answers on its own schedule (it has to
+// ask CHIP for the onboarding payload first), and the brain has to be able to
+// tell "the code for the window I opened" from "the code for an earlier one".
 //
-// MatterShareCode (chip→brain): confirmation that the window is open, with the
-// time remaining (seconds) and the null-terminated manual pairing code.  The
-// brain can reply to the app immediately with the hardcoded code rather than
-// waiting for this message, but this message lets it confirm the window is live.
-inline constexpr std::size_t   kMatterSharePayloadSize = 2;    // seconds u16 LE
+// MatterShareCode (chip→brain): the answer — the time remaining (seconds),
+// the manual pairing code ("3497-0112-332": 10 digits with two dashes) and the
+// QR payload ("MT:…" — what a controller scans).  Both are the *device's own*:
+// the accessory runs on the esp-matter test DAC (vendor 0xFFF1, product 0x8000,
+// discriminator 3840, PIN 20202021), so the manual code is the well-known
+// 3497-0112-332, but the chip reads it from CHIP rather than the brain guessing.
+//
+// Layout: expires_in u16 LE | req_id u32 LE | code_len u8 | code[code_len] | qr_len u16 LE | qr[qr_len].
+// The id is echoed back so the brain can tell the answer to its own request
+// from the answer to an earlier one.
+// The code is bounded (it is 11 digits plus dashes); the QR payload is not — it
+// carries a base38 blob plus an optional TLV — so it is length-prefixed.
+inline constexpr std::size_t   kMatterSharePayloadSize = 6;    // seconds u16 LE + req_id u32 LE
 inline constexpr std::uint16_t kMatterShareMinSeconds  = 1;
 inline constexpr std::uint16_t kMatterShareMaxSeconds  = 900;
-// The test DAC manual pairing code (11 digits, hyphen-separated: "XXXX-YYYY-ZZZ").
+// The test DAC manual pairing code (10 digits, hyphen-separated: "XXXX-YYYY-ZZZ").
 inline constexpr const char*   kMatterShareTestCode    = "3497-0112-332";
-inline constexpr std::size_t   kMatterShareCodeMaxLen  = 15;   // "3497-0112-332" + '\0'
-// MatterShareCode: expires_in u16 LE + null-terminated code (≤15 chars + '\0')
-inline constexpr std::size_t   kMatterShareCodePayloadMax = 2 + kMatterShareCodeMaxLen + 1;
+// The manual code, at most that many characters (the '\0' is not counted —
+// the code is length-prefixed on the wire).
+inline constexpr std::size_t   kMatterShareCodeMaxLen  = 15;   // room for a longer code
+// A QR payload: "MT:" + base38 of 11 bytes = 21 characters, plus room for a TLV.
+// The whole frame has to fit one bus frame (255 bytes of payload), so the QR
+// payload gets what is left after the header and the manual code.
+inline constexpr std::size_t   kMatterShareQrMaxLen    = 200;
+// MatterShareCode: expires_in u16 | req_id u32 | code_len u8 | code | qr_len u16 | qr
+inline constexpr std::size_t   kMatterShareCodePayloadMax =
+    2 + 4 + 1 + kMatterShareCodeMaxLen + 2 + kMatterShareQrMaxLen;
+static_assert(kMatterShareCodePayloadMax <= 255, "must fit one frame (kMaxPayloadSize)");
 
-EncodeResult encode_matter_share(std::uint16_t seconds,
+EncodeResult encode_matter_share(std::uint16_t seconds, std::uint32_t req_id,
                                  std::uint8_t* out, std::size_t cap) noexcept;
 bool decode_matter_share(const std::uint8_t* in, std::size_t len,
-                         std::uint16_t& seconds_out) noexcept;
+                         std::uint16_t& seconds_out, std::uint32_t& req_id_out) noexcept;
 
 struct MatterShareCodeView {
   std::uint16_t expires_in;  // seconds remaining in the window
+  std::uint32_t req_id;      // the request this answer belongs to
   const char*   code;        // null-terminated; points into the frame
+  std::size_t   code_len;    // its length, without the '\0'
+  const char*   qr;          // the "MT:…" payload, empty when the chip sent none
+  std::size_t   qr_len;
 };
-EncodeResult encode_matter_share_code(std::uint16_t expires_in, const char* code,
+EncodeResult encode_matter_share_code(std::uint16_t expires_in, std::uint32_t req_id,
+                                      const char* code, const char* qr,
                                       std::uint8_t* out, std::size_t cap) noexcept;
 bool decode_matter_share_code(const std::uint8_t* in, std::size_t len,
                               MatterShareCodeView& out) noexcept;

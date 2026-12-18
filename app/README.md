@@ -82,6 +82,14 @@ the WebSocket+JSON protocol in [../docs/app-protocol.md](../docs/app-protocol.md
   glass cards (hubs on this network / connection / token / certificate), mode chips as pills, the
   eye inside the token field, a Connect button that comes alive when the address and the token are
   filled, and the failures under the form (wrong token, unreachable + Retry, untrusted certificate).
+- `src/ui/HubScreen.tsx` — the Hub tab: the hub's own card, the location, and the **Apple Home
+  bridge card**: "Add to Apple Home" asks the hub to open a commissioning window
+  (`matter.share`), and the card then shows the **setup code to type** (Apple Home) and a **QR
+  code to scan** (`src/ui/QrCode.tsx` — the matrix from `qrcode-generator`, drawn module by
+  module with `react-native-svg`, which the app already uses for its icons) for the controllers
+  that want one (Google Home, Alexa). The window is opened on the hub's Matter co-processor,
+  which reads the device's own code out of CHIP — so the code arrives a moment later, in the
+  `matter` push, and not with the answer to the request (docs/app-protocol.md §5.4).
 - `modules/keystone-net/` — the native Expo module (Kotlin + Swift): certificate-pinned WebSocket,
   mDNS browsing and the Bluetooth scanner (`ios/KeystoneBle.swift` — the central manager is
   created lazily, when the person opens "Find devices", so iOS asks for the Bluetooth

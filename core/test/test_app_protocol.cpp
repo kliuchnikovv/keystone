@@ -579,6 +579,30 @@ TEST_CASE("the Matter state is encoded as a name, and the status carries the dev
   CHECK(std::string(matter_code_name(hubproto::MatterCode::Unsupported)) == "unsupported");
 }
 
+TEST_CASE("the commissioning window is answered at once, and its code comes later in the push") {
+  char buf[256];
+
+  // The reply to `matter.share`: only that the request was accepted — the code
+  // is the device's own and the co-processor has to ask CHIP for it.
+  JsonWriter r(buf, sizeof(buf));
+  encode_res_ok_matter_share(r, 9, 1798765432);
+  CHECK(std::string(r.c_str()) ==
+        R"({"type":"res","id":9,"ok":true,"result":{"accepted":true,"expires_at":1798765432}})");
+
+  // The push with the window in it: the code to type and the payload to scan.
+  const MatterShareInfo share{"3497-0112-332", "MT:Y.K9042C00KA0648G00", 1798765432};
+  JsonWriter p(buf, sizeof(buf));
+  encode_matter_event(p, hubproto::MatterState::Idle, 0, hubproto::MatterCode::Ok, "", share);
+  CHECK(std::string(p.c_str()) ==
+        R"({"type":"matter","state":"idle","entity":0,"code":"ok","message":"","share":{"code":"3497-0112-332","qr":"MT:Y.K9042C00KA0648G00","expires_at":1798765432}})");
+
+  // The same push without a window: the `share` part is absent, not empty.
+  JsonWriter n(buf, sizeof(buf));
+  encode_matter_event(n, hubproto::MatterState::Idle, 0, hubproto::MatterCode::Ok, "");
+  CHECK(std::string(n.c_str()) ==
+        R"({"type":"matter","state":"idle","entity":0,"code":"ok","message":""})");
+}
+
 TEST_CASE("the Matter attempt has a line to show for every state and code") {
   CHECK(std::string(matter_message(hubproto::MatterState::Done, hubproto::MatterCode::Ok)) ==
         "the device is in the hub now");

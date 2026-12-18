@@ -1073,7 +1073,31 @@ auto matter_parse(const std::string& args) {
   REQUIRE(m.kind == ClientMsg::Kind::Req);
   return matter_commission_parse(r, m.args);
 }
+
+auto share_parse(const std::string& args) {
+  const std::string frame = R"({"type":"req","id":1,"op":"matter.share","args":)" + args + "}";
+  Reader r;
+  const ClientMsg m = decode_client(r, frame.data(), frame.size());
+  REQUIRE(m.kind == ClientMsg::Kind::Req);
+  return matter_share_parse(r, m.args);
+}
 }  // namespace
+
+TEST_CASE("matter.share asks for a window of a sane length") {
+  // The length is optional; the default is five minutes.
+  auto d = share_parse(R"({})");
+  REQUIRE(d.out.ok);
+  CHECK(d.seconds == 300);
+
+  auto s = share_parse(R"({"seconds":60})");
+  REQUIRE(s.out.ok);
+  CHECK(s.seconds == 60);
+
+  // A window longer than a quarter of an hour, or shorter than a second, is
+  // not a window.
+  CHECK(share_parse(R"({"seconds":0})").out.err == Err::BadArgs);
+  CHECK(share_parse(R"({"seconds":901})").out.err == Err::BadArgs);
+}
 
 TEST_CASE("matter.commission takes the bytes the phone read, with the kind that says what they are") {
   // The enhanced advertisement of a device: opcode, version, vendor, product, discriminator, hash.

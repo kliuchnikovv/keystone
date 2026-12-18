@@ -467,8 +467,23 @@ inline const char* matter_message(hubproto::MatterState s, hubproto::MatterCode 
   return "";
 }
 
+// The commissioning window the hub opened for another controller (Apple Home,
+// Google Home, …).
+//
+// It is a separate thing from the attempt to add a device, so it has its own
+// object in the replies and in the pushes: `share` is there when a window is
+// open, and absent when there is none.
+struct MatterShareInfo {
+  const char* code;          // the manual pairing code ("3497-0112-332")
+  const char* qr;            // the "MT:…" payload a controller scans (may be empty)
+  std::int64_t expires_at;   // when the window closes (unix seconds, 0 = unknown)
+};
+
 // `matter.status`: where the attempt stands. `entity` is the device it produced (0 when there is
 // none yet), `code` says why it stopped, `message` is a short human-readable line.
+//
+// The commissioning window is a separate thing from the attempt, so it has its own
+// object: `share` is there when a window is open, and absent when there is none.
 inline void encode_res_ok_matter(JsonWriter& w, std::int64_t id, hubproto::MatterState state,
                                  std::int64_t entity, hubproto::MatterCode code,
                                  const char* message) noexcept {
@@ -481,7 +496,29 @@ inline void encode_res_ok_matter(JsonWriter& w, std::int64_t id, hubproto::Matte
       .end_object().end_object();
 }
 
+// The same, with the open commissioning window in it.
+inline void encode_res_ok_matter(JsonWriter& w, std::int64_t id, hubproto::MatterState state,
+                                 std::int64_t entity, hubproto::MatterCode code,
+                                 const char* message, const MatterShareInfo& share) noexcept {
+  w.begin_object().kv("type", "res").kv("id", id).kv("ok", true)
+      .key("result").begin_object()
+      .kv("state", matter_state_name(state))
+      .kv("entity", entity)
+      .kv("code", matter_code_name(code))
+      .kv("message", message != nullptr ? message : "")
+      .key("share").begin_object()
+      .kv("code", share.code != nullptr ? share.code : "")
+      .kv("qr", share.qr != nullptr ? share.qr : "")
+      .kv("expires_at", share.expires_at)
+      .end_object()
+      .end_object().end_object();
+}
+
 // The push every client gets when the attempt moves on: {"type":"matter", …}.
+//
+// `share` is the commissioning window the hub opened for another controller
+// (Apple Home, Google Home, …).  It is absent when there is no window: the
+// fields belong to a separate operation, not to the attempt to add a device.
 inline void encode_matter_event(JsonWriter& w, hubproto::MatterState state, std::int64_t entity,
                                 hubproto::MatterCode code, const char* message) noexcept {
   w.begin_object().kv("type", "matter")
@@ -492,13 +529,34 @@ inline void encode_matter_event(JsonWriter& w, hubproto::MatterState state, std:
       .end_object();
 }
 
+// The same push, with the commissioning window's code and QR in it.
+inline void encode_matter_event(JsonWriter& w, hubproto::MatterState state, std::int64_t entity,
+                                hubproto::MatterCode code, const char* message,
+                                const MatterShareInfo& share) noexcept {
+  w.begin_object().kv("type", "matter")
+      .kv("state", matter_state_name(state))
+      .kv("entity", entity)
+      .kv("code", matter_code_name(code))
+      .kv("message", message != nullptr ? message : "")
+      .key("share").begin_object()
+      .kv("code", share.code != nullptr ? share.code : "")
+      .kv("qr", share.qr != nullptr ? share.qr : "")
+      .kv("expires_at", share.expires_at)
+      .end_object()
+      .end_object();
+}
+
 // `matter.share`: open a commissioning window for another controller (Apple Home, …).
-// The result carries the setup code and the wall-clock time the window closes at.
+//
+// The window is opened by the Matter co-processor, which has to ask CHIP for the
+// device's own onboarding payload — so the answer comes back over the bus a
+// moment later, not with this reply.  The reply therefore only says that the
+// request was accepted; the code and the QR payload arrive in the `matter` push.
 inline void encode_res_ok_matter_share(JsonWriter& w, std::int64_t id,
-                                       const char* code, std::int64_t expires_at) noexcept {
+                                       std::int64_t expires_at) noexcept {
   w.begin_object().kv("type", "res").kv("id", id).kv("ok", true)
       .key("result").begin_object()
-      .kv("code", code != nullptr ? code : "")
+      .kv("accepted", true)
       .kv("expires_at", expires_at)
       .end_object().end_object();
 }

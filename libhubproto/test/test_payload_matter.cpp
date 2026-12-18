@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
+#include <string>
 
 #include "hubproto/frame.hpp"
 #include "hubproto/message.hpp"
@@ -94,4 +96,92 @@ TEST_CASE("MATTER_RESULT has the exact little-endian layout and round-trips") {
 
 TEST_CASE("the Matter payload fits one frame") {
   CHECK(kMatterPairHeader + kMatterMaxPayload <= kMaxPayloadSize);
+}
+
+// ---- MatterShare / MatterShareCode ------------------------------------------------
+
+TEST_CASE("MATTER_SHARE carries the duration and the request id, and round-trips") {
+  std::array<std::uint8_t, 16> buf{};
+  auto r = encode_matter_share(300, 0xDEADBEEF, buf.data(), buf.size());
+  REQUIRE(r.ok);
+  CHECK(r.len == kMatterSharePayloadSize);
+  // The bytes are spelled out here rather than masked inline: doctest refuses
+  // an expression with a bitwise '&' in it ("Expression Too Complex").
+  constexpr std::uint8_t kSecondsLo = 300 & 0xFF;
+  constexpr std::uint8_t kSecondsHi = (300 >> 8) & 0xFF;
+  CHECK(buf[0] == kSecondsLo);
+  CHECK(buf[1] == kSecondsHi);
+  CHECK(buf[2] == 0xEF);  // req_id u32 LE
+  CHECK(buf[5] == 0xDE);
+
+  std::uint16_t seconds = 0;
+  std::uint32_t req_id = 0;
+  REQUIRE(decode_matter_share(buf.data(), r.len, seconds, req_id));
+  CHECK(seconds == 300);
+  CHECK(req_id == 0xDEADBEEF);
+
+  // A duration outside 1..900 is refused on both sides.
+  CHECK_FALSE(encode_matter_share(0, 1, buf.data(), buf.size()).ok);
+  CHECK_FALSE(encode_matter_share(901, 1, buf.data(), buf.size()).ok);
+  CHECK_FALSE(encode_matter_share(300, 1, buf.data(), 4).ok);  // no room
+}
+
+TEST_CASE("MATTER_SHARE_CODE carries the code and the QR payload, and round-trips") {
+  const char* code = "3497-0112-332";
+  const char* qr = "MT:Y.K9042C00KA0648G00";
+  std::array<std::uint8_t, 128> buf{};
+  auto r = encode_matter_share_code(280, 0xDEADBEEF, code, qr, buf.data(), buf.size());
+  REQUIRE(r.ok);
+  CHECK(r.len == 2 + 4 + 1 + std::strlen(code) + 2 + std::strlen(qr));
+
+  MatterShareCodeView view{};
+  REQUIRE(decode_matter_share_code(buf.data(), r.len, view));
+  CHECK(view.expires_in == 280);
+  // The request id travels back, so the brain can tell which request this is.
+  CHECK(view.req_id == 0xDEADBEEF);
+  CHECK(view.code_len == std::strlen(code));
+  CHECK(std::string(view.code, view.code_len) == code);
+  CHECK(view.qr_len == std::strlen(qr));
+  CHECK(std::string(view.qr, view.qr_len) == qr);
+}
+
+TEST_CASE("MATTER_SHARE_CODE works without a QR payload") {
+  const char* code = "3497-0112-332";
+  std::array<std::uint8_t, 64> buf{};
+  auto r = encode_matter_share_code(60, 7, code, nullptr, buf.data(), buf.size());
+  REQUIRE(r.ok);
+
+  MatterShareCodeView view{};
+  REQUIRE(decode_matter_share_code(buf.data(), r.len, view));
+  CHECK(view.req_id == 7);
+  CHECK(view.code_len == std::strlen(code));
+  CHECK(view.qr_len == 0);
+}
+
+TEST_CASE("MATTER_SHARE_CODE refuses what it cannot carry") {
+  std::array<std::uint8_t, 64> buf{};
+  // No code at all: there is nothing to type.
+  CHECK_FALSE(encode_matter_share_code(60, 1, "", nullptr, buf.data(), buf.size()).ok);
+  CHECK_FALSE(encode_matter_share_code(60, 1, nullptr, nullptr, buf.data(), buf.size()).ok);
+  // A code longer than the manual code can be.
+  const std::string long_code(kMatterShareCodeMaxLen + 1, '1');
+  CHECK_FALSE(encode_matter_share_code(60, 1, long_code.c_str(), nullptr, buf.data(), buf.size()).ok);
+  // No room in the buffer.
+  CHECK_FALSE(encode_matter_share_code(60, 1, "3497-0112-332", nullptr, buf.data(), 8).ok);
+}
+
+TEST_CASE("MATTER_SHARE_CODE refuses a frame that does not add up") {
+  const char* code = "3497-0112-332";
+  const char* qr = "MT:Y.K9042C00KA0648G00";
+  std::array<std::uint8_t, 128> buf{};
+  auto r = encode_matter_share_code(280, 1, code, qr, buf.data(), buf.size());
+  REQUIRE(r.ok);
+
+  MatterShareCodeView view{};
+  CHECK_FALSE(decode_matter_share_code(buf.data(), 5, view));    // too short
+  CHECK_FALSE(decode_matter_share_code(buf.data(), r.len - 1, view));  // a byte missing
+  CHECK_FALSE(decode_matter_share_code(buf.data(), r.len + 1, view));  // a byte too many
+  // A code length of zero is not a code.
+  buf[6] = 0;
+  CHECK_FALSE(decode_matter_share_code(buf.data(), r.len, view));
 }

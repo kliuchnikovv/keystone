@@ -214,6 +214,20 @@ export type MatterCode =
   | 'unsupported'
   | 'timeout'
   | 'failed';
+/**
+ * The commissioning window the hub opened for another controller (Apple Home,
+ * Google Home, …).  The window is opened by the hub's Matter co-processor,
+ * which reads the device's own setup code out of CHIP — so the code arrives
+ * a moment after the request, in this part of the `matter` push.
+ */
+export interface MatterShare {
+  /** The manual pairing code to type ("3497-0112-332"). */
+  code: string;
+  /** The "MT:…" payload a controller scans; empty when the hub sent none. */
+  qr: string;
+  /** When the window closes (unix seconds, 0 when the hub does not know). */
+  expires_at: number;
+}
 export interface MatterEvent {
   type: 'matter';
   state: MatterState;
@@ -221,6 +235,8 @@ export interface MatterEvent {
   entity: number;
   code: MatterCode;
   message: string;
+  /** The open commissioning window, when there is one. */
+  share?: MatterShare;
 }
 /** The hub's own facts changed (location, today's sun): the whole object again. */
 export interface WifiNetwork {

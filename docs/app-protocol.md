@@ -194,6 +194,7 @@ so they also update the desired state (reconciler).
 | `device.ota` | `entity`, `url` (`http(s)`), `sha256` (64 hex digits) | pushes a vendor `.ota` file to a **Zigbee device** (lamp, dimmer): the hub downloads it and hands it to the coordinator, which serves it over the OTA Upgrade cluster (docs/ota.md). `res ok` means the update started; the progress arrives as `device_ota` events. Only Zigbee devices: a chip entity or an unknown id is `not_found`, a Matter-side entity `bad_args`, a second running update `busy` |
 | `matter.commission` | `kind` (0 = service data, 1 = advertisement, 2 = QR code), `payload` (hex bytes) | asks the hub to add a Matter device the phone found. Fire-and-forget like `pair`: `ok {state:"started"}` means the bytes were handed to the Matter chip; how it goes is reported by the `matter` event (§5.3). `bad_args` when the payload is not the shape the kind promises, `unsupported` when the hub has no Matter chip — or when its Matter chip is alive and has no commissioner (the hub asks once, learns this, and refuses straight away after that) |
 | `matter.status` | — | where the attempt stands: `result: {state, entity, code, message}` (§5.3) |
+| `matter.share` | `seconds` (optional, 1..900, default 300) | opens a **commissioning window** on the hub's Matter bridge, so another controller (Apple Home, Google Home, …) can join the hub's fabric — the hub itself becomes one accessory there, with every Zigbee device inside it. The window is opened by the Matter co-processor, which reads the device's own setup code out of CHIP, so the code is **not** in the answer: the reply only says the request was accepted (`result: {accepted: true, expires_at}`), and the code and the QR payload arrive a moment later in the `matter` push (§5.3). `bad_args` for a `seconds` outside 1..900 |
 | `history` | all optional: `before` (a `seq`: only events strictly older), `limit` (1..24, default 24), `entity` (only events about this device, also one that has since been removed) | a newest-first page of the event history (§5.1): `result: {now, latest, oldest, more, events}` |
 | `ota.start` | `chip` (1 = Zigbee C6, 2 = Thread C6), `url` (`http://` or `https://`), `sha256` (64 hex characters) | updates that co-processor over the UART link, exactly as the console's `ota <chip> <url> <sha256>`. The hub downloads the image itself, so the URL must be reachable **from the hub**; the client uploads nothing. One update at a time: `busy` while another runs. See §5.2 |
 | `ota.status` | — | where the update stands: `result: {state, pct, chip, message}` (§5.2) |
@@ -300,6 +301,28 @@ event, which every client receives:
 - `message`: one short line for a person — the hub's own words, so that a client that
   does not know the codes can still say something useful.
 
+A `matter` event may carry one more thing — `share`, the **commissioning window** the
+hub opened for another controller:
+
+```json
+{"type":"matter","state":"idle","entity":0,"code":"ok","message":"",
+ "share":{"code":"3497-0112-332","qr":"MT:Y.K9042C00KA0648G00","expires_at":1798765432}}
+```
+
+- `share.code`: the manual pairing code to type into the Home app (11 digits with two
+  dashes);
+- `share.qr`: the `MT:…` payload a controller scans instead of typing (Google Home,
+  Alexa, the Matter-certified apps) — empty when the hub could not read it;
+- `share.expires_at`: when the window closes (unix seconds; 0 when the hub does not
+  know — the hub's clock was never set).
+
+The `share` part is absent when there is no window. It appears in the `matter` push
+because the window is opened by the **Matter co-processor**: it has to ask CHIP for
+the device's own onboarding payload, so the code arrives a moment after the
+`matter.share` request was accepted, not with the answer to it. A client that wants
+the code of a window that is already open asks `matter.status`; the code is dead
+once `expires_at` has passed, and the hub says so by leaving `share` out.
+
 `matter.status` answers the same thing on demand (`result: {state, entity, code,
 message}`) — a client asks it when it opens the screen, so that a half-finished
 attempt is visible after a reconnect.
@@ -316,6 +339,41 @@ commissions it, the device lands in the hub's own fabric — controllable from t
 Keystone app, but invisible to Apple Home, whose fabric the phone administers. So a
 client must not promise that a device it added will appear in Apple Home; that
 needs the Home app itself (scan the QR code there).
+
+### 5.4 Putting the hub into Apple Home / Google Home
+
+This is the other direction, and it is the one a person does **once**: the hub
+itself becomes an accessory in the controller's fabric, and every Zigbee device
+appears inside it. (Adding a Matter *device* to the hub is §5.3 — the opposite
+direction.)
+
+```jsonc
+// the app asks the hub to open the window
+{ "type": "req", "id": 21, "op": "matter.share", "args": { "seconds": 300 } }
+// → { "type": "res", "id": 21, "ok": true,
+//     "result": { "accepted": true, "expires_at": 1798765432 } }
+```
+
+The reply says only that the request was accepted. The **setup code and the QR
+payload** come a moment later in the `matter` push (§5.3), because the window is
+opened on the Matter co-processor and the code is the device's own — the
+co-processor has to read it out of CHIP, and the brain cannot guess it.
+
+What the person does with it:
+
+| controller | what to do |
+|---|---|
+| Apple Home | Home app → **+** → Add Accessory → More options → type the 11-digit code. The accessory has no Bluetooth, so the phone finds it over DNS-SD (the Thread border router reflects the SRP record onto Wi-Fi) and asks for the code. |
+| Google Home, Alexa, the Matter-certified apps | **+** → Set up device → scan the QR code (`share.qr`). The manual code also works where the app offers a "enter code" field. |
+
+The window is 5 minutes by default and can be up to 15 (`seconds`, 1..900). It
+can be opened again at any time — a second `matter.share` replaces the first, and
+the code in the app is replaced with the new one.
+
+The hub is an **accessory of the hub's own fabric**, and the phone joins that
+fabric as a second administrator. The code is what proves the phone is allowed
+to; it changes if the fabric is erased (`hub.factory_reset` on the co-processor),
+and then the hub has to be commissioned again.
 
 ### 5.1 History
 

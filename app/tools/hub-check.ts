@@ -330,6 +330,18 @@ if (process.argv.includes('--mutate')) {
     const states = ['idle', 'scanning', 'commissioning', 'adding', 'done', 'failed'];
     return states.includes(res.state) ? true : `state ${res.state}`;
   });
+  await check('matter.share opens a commissioning window and refuses a length that makes no sense', async () => {
+    // The window is opened on the Matter co-processor; the answer says the
+    // request was accepted and the code comes later, in the `matter` push.
+    const res = (await c.req('matter.share', { seconds: 60 })) as { accepted?: boolean } | null;
+    if (!res) return 'no answer';
+    if (res.accepted !== true) return 'not accepted';
+    const got = [
+      await code(c.req('matter.share', { seconds: 0 })),
+      await code(c.req('matter.share', { seconds: 901 })),
+    ];
+    return got.every((x) => x === 'bad_args') ? true : got.join(',');
+  });
   if (!target) {
     console.log('  (--mutate needs a device with a writable on/off and power_w; skipped)');
   } else {

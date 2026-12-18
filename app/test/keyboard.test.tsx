@@ -42,7 +42,10 @@ describe('the sheet and the keyboard', () => {
         <input aria-label="Name" />
       </Sheet>,
     );
-    expect(sheetBox().getAttribute('style') ?? '').toContain('translateY(0px)');
+    const style = sheetBox().getAttribute('style') ?? '';
+    // No keyboard: the sheet sits on the bottom edge.
+    expect(style).toContain('bottom: 0px');
+    expect(style).toContain('translateY(0px)');
   });
 
   it('rides up when the keyboard takes the room', () => {
@@ -57,6 +60,9 @@ describe('the sheet and the keyboard', () => {
       listeners.resize?.();
     });
     const style = sheetBox().getAttribute('style') ?? '';
-    expect(style).toContain('translateY(-320px)');
+    // The sheet lifts by exactly the keyboard's height: the offset is the
+    // keyboard inset, applied as `bottom` (the slide animation is separate and
+    // settles at 0).
+    expect(style).toContain('bottom: 320px');
   });
 });

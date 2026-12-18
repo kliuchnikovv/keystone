@@ -99,11 +99,19 @@
 // The accessory (root + aggregator) and the bridge under it.
 #ifndef KS_COMMISSIONER
 extern "C" void matter_accessory_start(core::Bus* bus, std::uint8_t boot_id);
-#endif
 // Open a commissioning window on the accessory for another administrator
-// (a phone in Apple Home). See matter_accessory.cpp.
+// (a phone in Apple Home), and read the device's own setup code and QR
+// payload out of CHIP. See matter_accessory.cpp.
 extern "C" int matter_open_commissioning_window(std::uint16_t seconds);
+extern "C" bool matter_read_onboarding(char* code_buf, std::size_t code_cap,
+                                       char* qr_buf, std::size_t qr_cap);
+// The commissioning window is opened by a task of its own: CHIP's path to
+// the advertisement is deep, and the UART task this request arrives on has
+// 2.5 KB of stack (the chip died there with a load access fault).
+extern "C" void matter_share_start(core::Bus* bus);
+extern "C" void matter_share_request(std::uint16_t seconds, std::uint32_t req_id);
 #endif
+#endif  // CHIP_HAVE_CONFIG_H
 
 namespace {
 
@@ -1413,13 +1421,18 @@ void on_bus_message(void* /*ctx*/, const hubproto::Header& h,
       ESP_LOGW(kTag, "matter.share: ignoring in the commissioner image");
 #else
       std::uint16_t seconds = 300;
-      if (payload != nullptr && hubproto::decode_matter_share(payload, len, seconds)) {
-        ESP_LOGI(kTag, "matter.share: opening commissioning window for %u s", static_cast<unsigned>(seconds));
-        matter_open_commissioning_window(seconds);
-      } else {
+      std::uint32_t req_id = 0;
+      if (payload == nullptr || !hubproto::decode_matter_share(payload, len, seconds, req_id)) {
         ESP_LOGW(kTag, "matter.share: bad payload, using default 300 s");
-        matter_open_commissioning_window(300);
+        seconds = 300;
       }
+      ESP_LOGI(kTag, "matter.share: opening a commissioning window for %u s",
+               static_cast<unsigned>(seconds));
+      // The window is opened by a task of its own (matter_share.cpp's
+      // matter_accessory.cpp): CHIP's path to the advertisement does not fit
+      // into this task's stack, and the answer has to be produced off the
+      // bus's task anyway.
+      matter_share_request(seconds, req_id);
 #endif
       return;
     }
@@ -1644,7 +1657,12 @@ static int cmd_matter_share(int argc, char** argv) {
     printf("seconds must be 60..900\n");
     return 1;
   }
-  return matter_open_commissioning_window(static_cast<std::uint16_t>(sec));
+  // The window is opened by the task that owns it (see matter_share_request):
+  // CHIP's path to the advertisement does not fit into the console's stack
+  // either.  The task prints the setup code when it is done.
+  matter_share_request(static_cast<std::uint16_t>(sec), 0);
+  printf("the commissioning window is being opened; the setup code follows in the log\n");
+  return 0;
 }
 #endif  // !KS_COMMISSIONER
 #endif

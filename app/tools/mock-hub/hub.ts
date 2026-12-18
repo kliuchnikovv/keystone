@@ -268,6 +268,8 @@ export class MockHub {
   /** How many times `matter.commission.cancel` arrived. */
   matterCancelCalls = 0;
   matter: { state: MatterState; code: MatterCode; entity: number; message: string } | null = null;
+  /** The open commissioning window, when there is one. */
+  share: { code: string; qr: string; expires_at: number } | null = null;
 
   simulateMatter(state: MatterState, code: MatterCode = 'ok', entity = 0, message = ''): void {
     this.matter = { state, code, entity, message };
@@ -852,8 +854,13 @@ export class MockHub {
       }
       case 'matter.status': {
         const m = this.matter;
-        if (!m) return ok({ state: 'idle', entity: 0, code: 'ok', message: '' });
-        return ok({ state: m.state, entity: m.entity, code: m.code, message: m.message });
+        const base = m
+          ? { state: m.state, entity: m.entity, code: m.code, message: m.message }
+          : { state: 'idle', entity: 0, code: 'ok', message: '' };
+        // The open commissioning window rides along, so a client that
+        // reconnects still sees the code of a window it opened before.
+        if (this.share) return ok({ ...base, share: this.share });
+        return ok(base);
       }
       case 'matter.commission.cancel': {
         // The app says the person left the "Find devices" screen. The hub resets
@@ -868,7 +875,21 @@ export class MockHub {
         const seconds = typeof args?.seconds === 'number' ? args.seconds : 300;
         if (seconds < 1 || seconds > 900) return no('bad_args', 'seconds: 1..900');
         const expires_at = Math.floor(Date.now() / 1000) + seconds;
-        return ok({ code: '3497-0112-332', expires_at });
+        // The real hub opens the window on the Matter co-processor, which reads
+        // the device's own setup code out of CHIP — so the code arrives a
+        // moment later, in the `matter` push, and not with this reply.  The
+        // mock answers right away (so a test does not have to wait) but keeps
+        // the same shape: the reply says the request was accepted.
+        this.share = { code: '3497-0112-332', qr: 'MT:Y.K9042C00KA0648G00', expires_at };
+        this.broadcast({
+          type: 'matter',
+          state: 'idle',
+          code: 'ok',
+          entity: 0,
+          message: '',
+          share: this.share,
+        });
+        return ok({ accepted: true, expires_at });
       }
       case 'ota.start': {
         const { chip, url, sha256 } = args;

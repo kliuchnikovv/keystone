@@ -18,3 +18,8 @@ export const G = Icon;
 export const Ellipse = Icon;
 export const Polyline = Icon;
 export const Polygon = Icon;
+// react-native-qrcode-svg draws with these too (the finder patterns use a mask).
+export const Defs = Icon;
+export const Mask = Icon;
+export const Use = Icon;
+export const Text = Icon;

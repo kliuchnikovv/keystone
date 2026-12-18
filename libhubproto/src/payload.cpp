@@ -644,51 +644,77 @@ bool decode_identify(const std::uint8_t* in, std::size_t len,
 
 // ---- MatterShare / MatterShareCode ------------------------------------------
 
-EncodeResult encode_matter_share(std::uint16_t seconds,
+EncodeResult encode_matter_share(std::uint16_t seconds, std::uint32_t req_id,
                                  std::uint8_t* out, std::size_t cap) noexcept {
   if (seconds < kMatterShareMinSeconds || seconds > kMatterShareMaxSeconds) return {false, 0};
   if (out == nullptr || cap < kMatterSharePayloadSize) return {false, 0};
   out[0] = static_cast<std::uint8_t>(seconds & 0xFF);
   out[1] = static_cast<std::uint8_t>((seconds >> 8) & 0xFF);
+  out[2] = static_cast<std::uint8_t>(req_id & 0xFF);
+  out[3] = static_cast<std::uint8_t>((req_id >> 8) & 0xFF);
+  out[4] = static_cast<std::uint8_t>((req_id >> 16) & 0xFF);
+  out[5] = static_cast<std::uint8_t>((req_id >> 24) & 0xFF);
   return {true, kMatterSharePayloadSize};
 }
 
 bool decode_matter_share(const std::uint8_t* in, std::size_t len,
-                         std::uint16_t& seconds_out) noexcept {
+                         std::uint16_t& seconds_out, std::uint32_t& req_id_out) noexcept {
   if (in == nullptr || len != kMatterSharePayloadSize) return false;
   const std::uint16_t s = static_cast<std::uint16_t>(in[0] | (in[1] << 8));
   if (s < kMatterShareMinSeconds || s > kMatterShareMaxSeconds) return false;
   seconds_out = s;
+  req_id_out = static_cast<std::uint32_t>(in[2]) | (static_cast<std::uint32_t>(in[3]) << 8) |
+               (static_cast<std::uint32_t>(in[4]) << 16) | (static_cast<std::uint32_t>(in[5]) << 24);
   return true;
 }
 
-EncodeResult encode_matter_share_code(std::uint16_t expires_in, const char* code,
+EncodeResult encode_matter_share_code(std::uint16_t expires_in, std::uint32_t req_id,
+                                      const char* code, const char* qr,
                                       std::uint8_t* out, std::size_t cap) noexcept {
   if (code == nullptr) return {false, 0};
   const std::size_t code_len = std::strlen(code);
-  if (code_len > kMatterShareCodeMaxLen) return {false, 0};
-  const std::size_t total = 2 + code_len + 1;  // u16 LE + string + '\0'
+  if (code_len == 0 || code_len > kMatterShareCodeMaxLen) return {false, 0};
+  const std::size_t qr_len = qr != nullptr ? std::strlen(qr) : 0;
+  if (qr_len > kMatterShareQrMaxLen) return {false, 0};
+  // expires_in u16 | req_id u32 | code_len u8 | code | qr_len u16 | qr
+  const std::size_t total = 2 + 4 + 1 + code_len + 2 + qr_len;
   if (out == nullptr || cap < total) return {false, 0};
   out[0] = static_cast<std::uint8_t>(expires_in & 0xFF);
   out[1] = static_cast<std::uint8_t>((expires_in >> 8) & 0xFF);
-  std::memcpy(out + 2, code, code_len + 1);
+  out[2] = static_cast<std::uint8_t>(req_id & 0xFF);
+  out[3] = static_cast<std::uint8_t>((req_id >> 8) & 0xFF);
+  out[4] = static_cast<std::uint8_t>((req_id >> 16) & 0xFF);
+  out[5] = static_cast<std::uint8_t>((req_id >> 24) & 0xFF);
+  out[6] = static_cast<std::uint8_t>(code_len);
+  std::memcpy(out + 7, code, code_len);
+  std::size_t at = 7 + code_len;
+  out[at] = static_cast<std::uint8_t>(qr_len & 0xFF);
+  out[at + 1] = static_cast<std::uint8_t>((qr_len >> 8) & 0xFF);
+  at += 2;
+  if (qr_len > 0) std::memcpy(out + at, qr, qr_len);
   return {true, total};
 }
 
 bool decode_matter_share_code(const std::uint8_t* in, std::size_t len,
                               MatterShareCodeView& out) noexcept {
-  // Minimum: 2 bytes u16 + at least '\0'
-  if (in == nullptr || len < 3) return false;
+  // The shortest frame: expires_in u16 | req_id u32 | code_len u8 | code | qr_len u16 | (no qr)
+  if (in == nullptr || len < 10) return false;
   out.expires_in = static_cast<std::uint16_t>(in[0] | (in[1] << 8));
-  const char* code = reinterpret_cast<const char*>(in + 2);
-  // Verify the string is null-terminated within the payload.
-  const std::size_t max_str = len - 2;
-  bool found = false;
-  for (std::size_t i = 0; i < max_str; ++i) {
-    if (code[i] == '\0') { found = true; break; }
-  }
-  if (!found) return false;
-  out.code = code;
+  out.req_id = static_cast<std::uint32_t>(in[2]) | (static_cast<std::uint32_t>(in[3]) << 8) |
+               (static_cast<std::uint32_t>(in[4]) << 16) | (static_cast<std::uint32_t>(in[5]) << 24);
+  const std::size_t code_len = in[6];
+  if (code_len == 0 || code_len > kMatterShareCodeMaxLen) return false;
+  // expires_in(2) + req_id(4) + code_len(1) + code + qr_len(2)
+  if (len < 7 + code_len + 2) return false;
+  out.code = reinterpret_cast<const char*>(in + 7);
+  out.code_len = code_len;
+  std::size_t at = 7 + code_len;
+  const std::size_t qr_len = static_cast<std::size_t>(in[at]) | (static_cast<std::size_t>(in[at + 1]) << 8);
+  at += 2;
+  if (qr_len > kMatterShareQrMaxLen) return false;
+  if (len != at + qr_len) return false;  // the frame is exactly as long as it says
+  out.qr = reinterpret_cast<const char*>(in + at);
+  out.qr_len = qr_len;
   return true;
 }
 

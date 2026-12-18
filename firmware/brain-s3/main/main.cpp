@@ -778,14 +778,31 @@ struct MatterStatus {
 };
 MatterStatus g_matter;
 
-// How long the hub waits for the co-processor to say anything before it gives up. This is an
-// inactivity limit, not the length of the attempt: every progress report (scanning, PASE,
-// adding, the Thread attach) pushes the deadline, and the BLE scan alone may run for a minute.
-constexpr std::uint32_t kMatterTimeoutMs = 180000;
+// The commissioning window the hub opened for another controller (Apple Home,
+// Google Home, …).  The window is opened by the Matter co-processor, which
+// asks CHIP for the device's own onboarding payload and sends it back over the
+// bus — so the code is not known here when the window is opened, only when the
+// chip's answer arrives.  That is why the app's "Add to Apple Home" answers
+// right away and the code comes a moment later in the `matter` push.
+struct MatterShare {
+  bool open = false;               // a window was asked for and has not expired
+  std::uint32_t req_id = 0;        // which request the answer belongs to
+  // The code is at most kMatterShareCodeMaxLen characters plus the '\0';
+  // the QR payload at most kMatterShareQrMaxLen plus the '\0'.
+  char code[hubproto::kMatterShareCodeMaxLen + 1] = {0};  // "3497-0112-332"
+  char qr[hubproto::kMatterShareQrMaxLen + 1] = {0};      // the "MT:…" payload
+  std::int64_t expires_at = 0;     // when the window closes (unix seconds, 0 = unknown)
+};
+MatterShare g_share;
 
 // Set when the co-processor reported a new state; the main loop turns it into
 // the `matter` push for the app.
 volatile bool g_matter_dirty = false;
+
+// How long the hub waits for the co-processor to say anything before it gives up. This is an
+// inactivity limit, not the length of the attempt: every progress report (scanning, PASE,
+// adding, the Thread attach) pushes the deadline, and the BLE scan alone may run for a minute.
+constexpr std::uint32_t kMatterTimeoutMs = 180000;
 
 // The phone reads a Matter device over Bluetooth and hands the hub the bytes it read; the
 // commissioner on the Matter co-processor (chip 0x03) does the work and says how far it got.
@@ -894,6 +911,43 @@ void on_bus_forward(void* ctx, const hubproto::Header& h,
       ESP_LOGI(kTag, "matter: the co-processor reports state=%u code=%u entity=0x%04x",
                static_cast<unsigned>(res.state), static_cast<unsigned>(res.code),
                static_cast<unsigned>(res.entity_id));
+    }
+  } else if (h.type == hubproto::MsgType::MatterShareCode && h.chip_id == kMatterChipId) {
+    // The co-processor opened the commissioning window and sent the device's own
+    // setup code and QR payload.  This is what the app shows: a manual code to
+    // type into Apple Home and a QR code for the controllers that scan one.
+    hubproto::MatterShareCodeView view{};
+    if (!hubproto::decode_matter_share_code(p, len, view)) {
+      ESP_LOGW(kTag, "matter.share: the co-processor sent a %u-byte code that does not parse",
+               static_cast<unsigned>(len));
+    } else if (view.req_id != g_share.req_id) {
+      // The answer belongs to an earlier request: the app asked twice, and
+      // this is the answer to the first one.  It is dropped — the answer to
+      // the request that is current is on its way.
+      ESP_LOGW(kTag, "matter.share: the answer is for request %u, not for %u — dropped",
+               static_cast<unsigned>(view.req_id), static_cast<unsigned>(g_share.req_id));
+    } else {
+      // The code is the device's own, so it is copied as it came — the length
+      // is checked against the room in the buffer by the decoder already.
+      std::memcpy(g_share.code, view.code, view.code_len);
+      g_share.code[view.code_len] = '\0';
+      if (view.qr_len > 0) {
+        std::memcpy(g_share.qr, view.qr, view.qr_len);
+        g_share.qr[view.qr_len] = '\0';
+      } else {
+        g_share.qr[0] = '\0';
+      }
+      g_share.open = true;
+      // The chip counts the window down itself; the hub keeps the wall-clock
+      // moment the window closes so the app can show a countdown.
+      if (s_time_synced) {
+        g_share.expires_at = static_cast<std::int64_t>(time(nullptr)) + view.expires_in;
+      } else {
+        g_share.expires_at = 0;
+      }
+      g_matter_dirty = true;
+      ESP_LOGI(kTag, "matter.share: the window is open, code=%s, %u s left",
+               g_share.code, static_cast<unsigned>(view.expires_in));
     }
   } else if (h.type == hubproto::MsgType::Command && h.chip_id == kThreadChipId) {
     // A Matter controller (Apple Home...) asked for this: the hub's intent.
@@ -3980,11 +4034,20 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
       }
     }
   } else if (!std::strcmp(op, "matter.status")) {
-    // A result of its own shape: sent right away.
-    static char mb[256];
+    // A result of its own shape: sent right away.  The open commissioning
+    // window rides along, so a client that reconnects still sees the code of
+    // a window it opened before.
+    static char mb[512];
     core::JsonWriter mw(mb, sizeof(mb));
-    core::app::encode_res_ok_matter(mw, in.id, g_matter.state, g_matter.entity, g_matter.code,
-                                     core::app::matter_message(g_matter.state, g_matter.code));
+    if (g_share.open) {
+      const core::app::MatterShareInfo share{g_share.code, g_share.qr, g_share.expires_at};
+      core::app::encode_res_ok_matter(mw, in.id, g_matter.state, g_matter.entity, g_matter.code,
+                                       core::app::matter_message(g_matter.state, g_matter.code),
+                                       share);
+    } else {
+      core::app::encode_res_ok_matter(mw, in.id, g_matter.state, g_matter.entity, g_matter.code,
+                                       core::app::matter_message(g_matter.state, g_matter.code));
+    }
     if (mw.ok()) {
       hub_send(in.fd, mb, mw.size());
       return;
@@ -4012,33 +4075,50 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
     ESP_LOGI(kTag, "app: matter.commission.cancel -> the Matter co-processor");
   } else if (!std::strcmp(op, "matter.share")) {
     // Open a commissioning window on the Matter bridge so another controller
-    // (Apple Home, Google Home, …) can join the hub's fabric.  The setup code
-    // is baked into the firmware's test DAC and is deterministic, so we reply
-    // immediately with the code and expiry rather than waiting for confirmation.
+    // (Apple Home, Google Home, …) can join the hub's fabric.
+    //
+    // The window is opened by the co-processor, and the setup code is the
+    // device's own — the co-processor has to ask CHIP for it, so the code is
+    // not known here.  The reply therefore only says that the request was
+    // accepted; the code and the QR payload arrive a moment later in the
+    // `matter` push (see on_bus_forward's MatterShareCode branch).
     const auto sreq = core::app::matter_share_parse(reader, m.args);
     o = sreq.out;
     if (o.ok) {
+      // A request id ties the chip's answer to this request: the chip answers
+      // on its own schedule, and a second "Add to Apple Home" must not be
+      // confused with the first one.
+      g_share.req_id = g_share.req_id + 1;
+      g_share.open = false;  // the code of the previous window is stale now
+      g_share.code[0] = '\0';
+      g_share.qr[0] = '\0';
       hubproto::Header sh{};
       sh.version = hubproto::kProtocolVersion;
       sh.type = hubproto::MsgType::MatterShare;
       sh.chip_id = kMatterChipId;
       sh.seq = 0;
       std::uint8_t spay[hubproto::kMatterSharePayloadSize];
-      const auto spe = hubproto::encode_matter_share(sreq.seconds, spay, sizeof(spay));
-      bus.publish(sh, spe.ok ? spay : nullptr, spe.ok ? spe.written : 0);
-      const std::int64_t expires_at = s_time_synced
-          ? static_cast<std::int64_t>(time(nullptr)) + sreq.seconds : 0;
-      static char smb[128];
-      core::JsonWriter smw(smb, sizeof(smb));
-      core::app::encode_res_ok_matter_share(smw, in.id,
-                                            hubproto::kMatterShareTestCode, expires_at);
-      if (smw.ok()) {
-        hub_send(in.fd, smb, smw.size());
-        ESP_LOGI(kTag, "app: matter.share seconds=%u code=%s -> the Matter co-processor",
-                 static_cast<unsigned>(sreq.seconds), hubproto::kMatterShareTestCode);
-        return;
+      const auto spe = hubproto::encode_matter_share(sreq.seconds, g_share.req_id, spay, sizeof(spay));
+      if (!spe.ok) {
+        o = Outcome::fail(Err::Internal, "matter.share does not fit a frame");
+      } else if (!bus.publish(sh, spay, spe.len)) {
+        o = Outcome::fail(Err::Internal, "the Matter co-processor is not reachable");
+      } else {
+        // The wall-clock moment the window closes: the co-processor counts the
+        // window down itself, and its answer corrects this if it differs.
+        g_share.expires_at = s_time_synced
+            ? static_cast<std::int64_t>(time(nullptr)) + sreq.seconds : 0;
+        static char smb[128];
+        core::JsonWriter smw(smb, sizeof(smb));
+        core::app::encode_res_ok_matter_share(smw, in.id, g_share.expires_at);
+        if (smw.ok()) {
+          hub_send(in.fd, smb, smw.size());
+          ESP_LOGI(kTag, "app: matter.share seconds=%u req=%u -> the Matter co-processor",
+                   static_cast<unsigned>(sreq.seconds), static_cast<unsigned>(g_share.req_id));
+          return;
+        }
+        o = Outcome::fail(Err::Internal, "matter.share reply too large");
       }
-      o = Outcome::fail(Err::Internal, "matter.share reply too large");
     }
   } else if (!std::strcmp(op, "ota.start")) {
     // Update a co-processor over the UART link, exactly as the `ota` console command does.
@@ -5165,12 +5245,41 @@ extern "C" void app_main(void) {
           ESP_LOGI(kTag, "matter: %s (%s), entity 0x%04x", core::app::matter_state_name(g_matter.state),
                    core::app::matter_code_name(g_matter.code), static_cast<unsigned>(g_matter.entity));
           if (hub_client_count() > 0) {
-            char b[192];
+            // The window's code is only worth showing while the window is open;
+            // once it has closed, the code is dead and the app says so.
+            const core::app::MatterShareInfo share{
+                g_share.code, g_share.qr, g_share.expires_at};
+            char b[512];
             core::JsonWriter w(b, sizeof(b));
-            core::app::encode_matter_event(w, g_matter.state, g_matter.entity, g_matter.code,
-                                            core::app::matter_message(g_matter.state, g_matter.code));
+            if (g_share.open) {
+              core::app::encode_matter_event(w, g_matter.state, g_matter.entity, g_matter.code,
+                                              core::app::matter_message(g_matter.state, g_matter.code),
+                                              share);
+            } else {
+              core::app::encode_matter_event(w, g_matter.state, g_matter.entity, g_matter.code,
+                                              core::app::matter_message(g_matter.state, g_matter.code));
+            }
             if (w.ok()) hub_broadcast(b, w.size());
           }
+        }
+      }
+      // The commissioning window closed: the code is dead, so the app must not
+      // keep offering it.  The chip counts the window down itself; the hub
+      // notices the wall-clock moment it ends.
+      if (g_share.open && g_share.expires_at != 0 && s_time_synced &&
+          static_cast<std::int64_t>(time(nullptr)) >= g_share.expires_at) {
+        g_share.open = false;
+        g_share.code[0] = '\0';
+        g_share.qr[0] = '\0';
+        g_share.expires_at = 0;
+        g_matter_dirty = true;
+        ESP_LOGI(kTag, "matter.share: the commissioning window has closed");
+        if (hub_client_count() > 0) {
+          char b[512];
+          core::JsonWriter w(b, sizeof(b));
+          core::app::encode_matter_event(w, g_matter.state, g_matter.entity, g_matter.code,
+                                          core::app::matter_message(g_matter.state, g_matter.code));
+          if (w.ok()) hub_broadcast(b, w.size());
         }
       }
       history_push(scene_store, t);

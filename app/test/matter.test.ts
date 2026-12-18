@@ -1,5 +1,5 @@
 // What a Matter device says about itself, and how the app reads it.
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   MATTER_ENHANCED_COMPANY_ID,
   MATTER_PAYLOAD_MANUFACTURER,
@@ -231,10 +231,10 @@ describe('matter.share: open a commissioning window from the mock hub', () => {
     await hub.close();
   });
 
-  it('returns a code and expires_at for a valid seconds value', async () => {
+  it('accepts the request and says when the window closes', async () => {
     const before = Math.floor(Date.now() / 1000);
-    const res = await c.req('matter.share', { seconds: 60 }) as { code: string; expires_at: number };
-    expect(res.code).toBe('3497-0112-332');
+    const res = await c.req('matter.share', { seconds: 60 }) as { accepted: boolean; expires_at: number };
+    expect(res.accepted).toBe(true);
     expect(res.expires_at).toBeGreaterThanOrEqual(before + 60);
   });
 
@@ -248,5 +248,17 @@ describe('matter.share: open a commissioning window from the mock hub', () => {
     const { HubError } = await import('../src/protocol/client.js');
     await expect(c.req('matter.share', { seconds: 0 })).rejects.toBeInstanceOf(HubError);
     await expect(c.req('matter.share', { seconds: 901 })).rejects.toBeInstanceOf(HubError);
+  });
+
+  it('sends the setup code and the QR payload in the matter push', async () => {
+    await c.req('matter.share', { seconds: 60 });
+    // The push is what the app shows; the code comes from the co-processor,
+    // so it is not in the reply.
+    await vi.waitFor(() => {
+      const m = c.getSnapshot().matter;
+      expect(m?.share?.code).toBe('3497-0112-332');
+      expect(m?.share?.qr).toBe('MT:Y.K9042C00KA0648G00');
+      expect(m?.share?.expires_at).toBeGreaterThan(0);
+    });
   });
 });
