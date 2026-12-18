@@ -39,11 +39,11 @@ afterEach(() => {
   cleanup();
 });
 
-describe('the Apple Home bridge card', () => {
+describe('the Matter bridge card', () => {
   it('asks the hub to open the window', async () => {
     const request = vi.fn().mockResolvedValue({ accepted: true, expires_at: 0 });
     render(<MatterBridgeCard home={state()} commands={commands(request)} />);
-    fireEvent.click(screen.getByText('Add to Apple Home'));
+    fireEvent.click(screen.getByText('Add to Apple / Google Home'));
     await waitFor(() => expect(request).toHaveBeenCalledWith('matter.share', { seconds: 300 }));
   });
 
@@ -84,7 +84,7 @@ describe('the Apple Home bridge card', () => {
 
   it('says the window is opening while the code is on its way', () => {
     render(<MatterBridgeCard home={state()} commands={commands()} />);
-    expect(screen.getByText('Add to Apple Home')).toBeTruthy();
+    expect(screen.getByText('Add to Apple / Google Home')).toBeTruthy();
     // No code yet: the button is still there.
     expect(screen.queryByLabelText('QR code to scan')).toBeNull();
   });

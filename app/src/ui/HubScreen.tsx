@@ -151,15 +151,15 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
   const openHome = () => void Linking.openURL('x-apple-com-home://');
 
   return (
-    <View accessibilityLabel="Apple Home bridge" style={[styles.card, { backgroundColor: t.card, borderColor: t.border, borderRadius: t.cardRadius }]}>
+    <View accessibilityLabel="Matter bridge" style={[styles.card, { backgroundColor: t.card, borderColor: t.border, borderRadius: t.cardRadius }]}>
       <View style={styles.chipHead}>
-        <Text style={[styles.h2, { color: t.text }]}>Apple Home bridge</Text>
+        <Text style={[styles.h2, { color: t.text }]}>Matter bridge</Text>
         {s && <Text style={{ color: tone[s.tone], fontWeight: '600' }}>● {s.status}</Text>}
         {!chip && <Text style={{ color: t.muted }}>Not seen yet</Text>}
       </View>
 
       <Text style={{ color: t.muted, fontSize: 13 }}>
-        Add this hub to Apple Home once — all Zigbee devices will appear inside it automatically.
+        Add this hub to Apple Home or Google Home once — all devices paired with the hub will appear inside the controller automatically.
       </Text>
 
       {!windowOpen ? (
@@ -172,7 +172,7 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
           )}
           <View style={[styles.row, { marginTop: 6 }]}>
             <Button
-              label={opening ? 'Opening window…' : 'Add to Apple Home'}
+              label={opening ? 'Opening window…' : 'Add to Apple / Google Home'}
               disabled={opening || !chipReady}
               onPress={() => void openWindow()}
             />
@@ -186,7 +186,7 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
       ) : (
         <>
           <Text style={[styles.step, { color: t.muted }]}>
-            Home app → + → Add Accessory → More options → enter code:
+            Apple Home app → + → Add Accessory → More options → enter code:
           </Text>
 
           <Pressable
