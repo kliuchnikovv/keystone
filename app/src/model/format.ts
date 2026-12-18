@@ -124,13 +124,17 @@ export function describeAck(status: AckStatus): string | null {
 /** A message for a command/request that failed outright. */
 export function describeError(e: unknown): string {
   if (e instanceof HubError) {
+    // The hub often packs a real reason into `message` (e.g. "the Matter
+    // co-processor is not reachable"). Tack it on when it is a different
+    // string from the code itself, so the banner is useful, not just terse.
+    const detail = e.message && e.message !== e.code ? ` — ${e.message}` : '';
     switch (e.code) {
       case 'disconnected':
         return 'Not connected to the hub';
       case 'closed':
         return 'Connection closed';
       case 'timeout':
-        return 'The hub did not answer in time';
+        return `The hub did not answer in time${detail}`;
       case 'read_only':
         return "This value can't be changed";
       case 'bad_args':
@@ -140,9 +144,16 @@ export function describeError(e: unknown): string {
       case 'table_full':
         return 'The hub has no room for more';
       case 'unsupported':
-        return 'The hub does not support this yet';
+        return `The hub does not support this yet${detail}`;
+      case 'internal':
+        // Without a message, "internal" is uselessly vague; with one it is often clear
+        // enough to act on ("the Matter co-processor is not reachable"). HubError's own
+        // constructor defaults message to the code, so treat an echo of the code as "none".
+        return detail ? `The hub: ${e.message}` : 'The hub had an internal error';
+      case 'busy':
+        return detail ? `The hub is busy — ${e.message}` : 'The hub is busy, try again';
       default:
-        return `The hub reported: ${e.code}`;
+        return `The hub reported: ${e.code}${detail}`;
     }
   }
   return e instanceof Error ? e.message : 'Something went wrong';

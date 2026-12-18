@@ -61,7 +61,17 @@ describe('messages for failures', () => {
     expect(describeError(new HubError('read_only'))).toContain("can't be changed");
     expect(describeError(new HubError('bad_args', 'value does not fit u8'))).toBe('Invalid value: value does not fit u8');
     expect(describeError(new HubError('bad_args'))).toBe('Invalid value');
-    expect(describeError(new HubError('internal'))).toBe('The hub reported: internal');
+    // `internal` bare is vague; with a message the hub's reason reaches the banner.
+    expect(describeError(new HubError('internal'))).toBe('The hub had an internal error');
+    expect(describeError(new HubError('internal', 'the Matter co-processor is not reachable'))).toBe(
+      'The hub: the Matter co-processor is not reachable',
+    );
+    // A real reason tacked onto codes that often ship one.
+    expect(describeError(new HubError('timeout'))).toBe('The hub did not answer in time');
+    expect(describeError(new HubError('timeout', 'matter.status'))).toBe(
+      'The hub did not answer in time — matter.status',
+    );
+    expect(describeError(new HubError('busy', 'queue full'))).toContain('queue full');
     expect(describeError(new Error('boom'))).toBe('boom');
     expect(describeError('?')).toBe('Something went wrong');
   });
