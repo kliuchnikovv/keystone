@@ -104,7 +104,6 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
     undefined,
   );
   const [opening, setOpening] = useState(false);
-  const [shareError, setShareError] = useState<string | null>(null);
   const now = useNow(1000);
 
   // The hub's `matter` push carries the code of the window that is open now.
@@ -139,12 +138,11 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
 
   const openWindow = useCallback(async () => {
     setOpening(true);
-    setShareError(null);
-    const res = await commands.request('matter.share', { seconds: SHARE_WINDOW_S });
+    // On failure, `commands.request` already flashes the hub's own reason as a
+    // toast ("The hub is busy, try again", "…did not answer in time") — one
+    // banner is enough, so no inline duplicate here.
+    await commands.request('matter.share', { seconds: SHARE_WINDOW_S });
     setOpening(false);
-    if (res === null) {
-      setShareError('Could not open the commissioning window.');
-    }
   }, [commands]);
 
   const shareCode = () => void Share.share({ message: code, title: 'Matter setup code' });
@@ -164,7 +162,6 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
 
       {!windowOpen ? (
         <>
-          {shareError && <Text style={{ color: t.bad, fontSize: 12 }}>{shareError}</Text>}
           {opening && (
             <Text style={{ color: t.muted, fontSize: 12, marginTop: 6 }}>
               Opening the window on the bridge…

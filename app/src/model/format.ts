@@ -149,6 +149,9 @@ export function describeError(e: unknown): string {
         // Without a message, "internal" is uselessly vague; with one it is often clear
         // enough to act on ("the Matter co-processor is not reachable"). HubError's own
         // constructor defaults message to the code, so treat an echo of the code as "none".
+        // The hub also uses `internal: "busy, retry"` for queue backpressure — HubClient
+        // retries that once silently, so this banner only shows when the retry also lost.
+        if (/^busy/i.test(e.message)) return 'The hub is busy, try again';
         return detail ? `The hub: ${e.message}` : 'The hub had an internal error';
       case 'busy':
         return detail ? `The hub is busy — ${e.message}` : 'The hub is busy, try again';

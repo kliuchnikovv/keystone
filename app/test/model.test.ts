@@ -66,6 +66,8 @@ describe('messages for failures', () => {
     expect(describeError(new HubError('internal', 'the Matter co-processor is not reachable'))).toBe(
       'The hub: the Matter co-processor is not reachable',
     );
+    // The hub's queue-backpressure string is a special case, not server jargon in the banner.
+    expect(describeError(new HubError('internal', 'busy, retry'))).toBe('The hub is busy, try again');
     // A real reason tacked onto codes that often ship one.
     expect(describeError(new HubError('timeout'))).toBe('The hub did not answer in time');
     expect(describeError(new HubError('timeout', 'matter.status'))).toBe(

@@ -279,12 +279,34 @@ export class HubClient {
 
   /** Set an attribute. Resolves with the chip's CMD_ACK status (or rejects on a protocol error). */
   cmd(entity: number, attr: number, value: Value): Promise<AckStatus> {
-    return this.request<AckStatus>('cmd', (id) => ({ type: 'cmd', id, entity, attr, value }));
+    return this.retryOnBusy(() =>
+      this.request<AckStatus>('cmd', (id) => ({ type: 'cmd', id, entity, attr, value })),
+    );
   }
 
   /** Management request (`rule.add`, `name.set`, …). Resolves with `result` (or `{}`). */
   req(op: string, args?: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.request<Record<string, unknown>>('req', (id) => ({ type: 'req', id, op, ...(args ? { args } : {}) }));
+    return this.retryOnBusy(() =>
+      this.request<Record<string, unknown>>('req', (id) => ({ type: 'req', id, op, ...(args ? { args } : {}) })),
+    );
+  }
+
+  /**
+   * The hub's main-loop queue is small, and a burst of requests at reconnect can get
+   * one `internal: busy, retry` back: that is the server literally asking us to retry.
+   * One silent retry with a short pause turns the burst into something the person
+   * never sees. More than one retry means the queue is wedged, so the error flows.
+   */
+  private async retryOnBusy<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (e) {
+      if (e instanceof HubError && e.code === 'internal' && /^busy/i.test(e.message)) {
+        await new Promise((r) => setTimeout(r, 400));
+        return fn();
+      }
+      throw e;
+    }
   }
 
   /**
