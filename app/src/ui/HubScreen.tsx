@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Linking, Platform, Pressable, ScrollView, Share, StyleSheet, Text, View } from './kit';
 import type { Commands } from '../hooks/useCommands';
 import { useGeofence, presenceRequest } from '../hooks/useGeofence';
@@ -125,16 +125,22 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
   // then, so it is shown either way and only the countdown is left out.
   const windowOpen = code.length > 0;
 
+  // `commands` is a fresh object every render of HomeBody (useCommands returns an
+  // object literal), and HomeBody re-renders on every push from the hub. Depending
+  // on `[commands]` here would re-fire `matter.status` several times per second
+  // and flood the hub's response queue — so capture it in a ref and run once.
+  const commandsRef = useRef(commands);
+  commandsRef.current = commands;
   useEffect(() => {
     let alive = true;
-    void commands.request('matter.status').then((res) => {
+    void commandsRef.current.request('matter.status').then((res) => {
       if (!alive || res === null) return;
       const s = res.share as { code?: string; qr?: string; expires_at?: number } | undefined;
       if (!s || !s.code) return;
       setAsked({ code: s.code, qr: s.qr ?? '', expires_at: s.expires_at ?? 0 });
     });
     return () => { alive = false; };
-  }, [commands]);
+  }, []);
 
   const openWindow = useCallback(async () => {
     setOpening(true);
