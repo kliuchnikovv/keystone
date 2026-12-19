@@ -65,7 +65,7 @@ describe('the Matter bridge card', () => {
     expect(screen.getByText(/Window closes in \d+s/)).toBeTruthy();
   });
 
-  it('shows a QR code to scan for the controllers that want one', async () => {
+  it('keeps the QR off the Apple Home tab until asked, so a second phone can be shown it', async () => {
     const expires_at = Math.floor(Date.now() / 1000) + 300;
     const home = state({
       matter: {
@@ -78,8 +78,29 @@ describe('the Matter bridge card', () => {
       },
     });
     render(<MatterBridgeCard home={home} commands={commands()} />);
-    // The push lands in an effect, so the QR shows on the next tick.
-    await waitFor(() => expect(screen.getByLabelText('QR code to scan')).toBeTruthy());
+    // Apple Home is the default tab on this test platform; the QR starts hidden.
+    await waitFor(() => expect(screen.getByText('3497-0112-332')).toBeTruthy());
+    expect(screen.queryByLabelText('QR code to scan')).toBeNull();
+    fireEvent.click(screen.getByLabelText('Show QR for another phone'));
+    expect(screen.getByLabelText('QR code to scan')).toBeTruthy();
+  });
+
+  it('shows the QR on the Google Home tab (the controller that scans one)', async () => {
+    const expires_at = Math.floor(Date.now() / 1000) + 300;
+    const home = state({
+      matter: {
+        type: 'matter',
+        state: 'idle',
+        code: 'ok',
+        entity: 0,
+        message: '',
+        share: { code: '3497-0112-332', qr: 'MT:Y.K9042C00KA0648G00', expires_at },
+      },
+    });
+    render(<MatterBridgeCard home={home} commands={commands()} />);
+    await waitFor(() => expect(screen.getByText('3497-0112-332')).toBeTruthy());
+    fireEvent.click(screen.getByLabelText('For Google Home'));
+    expect(screen.getByLabelText('QR code to scan')).toBeTruthy();
   });
 
   it('says the window is opening while the code is on its way', () => {

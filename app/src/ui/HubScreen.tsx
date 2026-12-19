@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Linking, Platform, Pressable, ScrollView, Share, StyleSheet, Text, View } from './kit';
+import { Platform, Pressable, ScrollView, Share, StyleSheet, Text, View } from './kit';
 import type { Commands } from '../hooks/useCommands';
 import { useGeofence, presenceRequest } from '../hooks/useGeofence';
 import { describeLocation, locationRequest } from '../model/automation';
@@ -152,7 +152,16 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
   }, [commands]);
 
   const shareCode = () => void Share.share({ message: code, title: 'Matter setup code' });
-  const openHome = () => void Linking.openURL('x-apple-com-home://');
+
+  // Which controller the person is adding the hub to.  Apple Home is the
+  // default on iOS, Google Home on Android — but either tab works for either
+  // phone, because this is about the controller that will own the hub, not
+  // about which phone you are looking at right now.
+  const [target, setTarget] = useState<'apple' | 'google'>(Platform.OS === 'android' ? 'google' : 'apple');
+  // The QR is useful for scanning from *another* device — a second phone in
+  // the house, or a tablet.  The same device cannot scan its own screen, so
+  // keep it out of the way until asked for.
+  const [showQr, setShowQr] = useState(false);
 
   return (
     <View accessibilityLabel="Matter bridge" style={[styles.card, { backgroundColor: t.card, borderColor: t.border, borderRadius: t.cardRadius }]}>
@@ -188,39 +197,107 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
         </>
       ) : (
         <>
-          <Text style={[styles.step, { color: t.muted }]}>
-            Apple Home app → + → Add Accessory → More options → enter code:
-          </Text>
-
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Copy setup code"
-            onPress={shareCode}
-            style={[styles.codeBox, { backgroundColor: t.bg, borderColor: t.border }]}
-          >
-            <Text selectable style={[styles.code, { color: t.text }]}>{code}</Text>
-            <Text style={{ color: t.accent, fontSize: 13 }}>Share</Text>
-          </Pressable>
-
           <Text style={{ color: t.muted, fontSize: 12 }}>
             {expiresAt > 0 ? `Window closes in ${secondsLeft}s` : 'The window is open — the hub does not know the time yet'}
           </Text>
 
-          {qr.length > 0 && (
-            <>
-              <Text style={{ color: t.muted, fontSize: 13, marginTop: 10 }}>
-                Google Home → + → Set up device → scan this:
+          <View style={[styles.row, styles.targetTabs]} accessibilityRole="tablist">
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityLabel="For Apple Home"
+              accessibilityState={{ selected: target === 'apple' }}
+              onPress={() => setTarget('apple')}
+              style={[
+                styles.targetTab,
+                { borderColor: t.border },
+                target === 'apple' && { backgroundColor: t.accent, borderColor: t.accent },
+              ]}
+            >
+              <Text style={{ color: target === 'apple' ? t.accentInk : t.text, fontWeight: '600', fontSize: 13 }}>
+                Apple Home
               </Text>
-              <View style={{ marginTop: 6, alignSelf: 'flex-start' }}>
-                <QrCode value={qr} color={t.text} background={t.card} />
-              </View>
-            </>
-          )}
+            </Pressable>
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityLabel="For Google Home"
+              accessibilityState={{ selected: target === 'google' }}
+              onPress={() => setTarget('google')}
+              style={[
+                styles.targetTab,
+                { borderColor: t.border },
+                target === 'google' && { backgroundColor: t.accent, borderColor: t.accent },
+              ]}
+            >
+              <Text style={{ color: target === 'google' ? t.accentInk : t.text, fontWeight: '600', fontSize: 13 }}>
+                Google Home
+              </Text>
+            </Pressable>
+          </View>
 
-          {Platform.OS === 'ios' && (
-            <View style={[styles.row, { marginTop: 4 }]}>
-              <Button size="compact" label="Open Apple Home" onPress={openHome} />
-            </View>
+          {target === 'apple' ? (
+            <>
+              <Text style={[styles.step, { color: t.muted }]}>
+                Open the Home app → + → Add Accessory → More Options → Enter Code:
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Copy setup code"
+                onPress={shareCode}
+                style={[styles.codeBox, { backgroundColor: t.bg, borderColor: t.border }]}
+              >
+                <Text selectable style={[styles.code, { color: t.text }]}>{code}</Text>
+                <Text style={{ color: t.accent, fontSize: 13 }}>Share</Text>
+              </Pressable>
+              {qr.length > 0 && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={showQr ? 'Hide QR code' : 'Show QR for another phone'}
+                  onPress={() => setShowQr((v) => !v)}
+                  style={{ marginTop: 10, alignSelf: 'flex-start' }}
+                >
+                  <Text style={{ color: t.accent, fontSize: 13, fontWeight: '600' }}>
+                    {showQr ? 'Hide QR' : 'Show QR for another phone ▸'}
+                  </Text>
+                </Pressable>
+              )}
+              {showQr && qr.length > 0 && (
+                <View style={{ marginTop: 8, alignSelf: 'flex-start' }}>
+                  <Text style={{ color: t.muted, fontSize: 12, marginBottom: 6 }}>
+                    Scan with another iPhone or iPad: open its Home app → + → Add Accessory → point its camera at this screen.
+                  </Text>
+                  <QrCode value={qr} color={t.text} background={t.card} />
+                </View>
+              )}
+            </>
+          ) : (
+            <>
+              {qr.length > 0 ? (
+                <>
+                  <Text style={[styles.step, { color: t.muted }]}>
+                    Open Google Home on {Platform.OS === 'android' ? 'another phone' : 'your Android phone'} → + → Set up device → New device → scan this QR with its camera:
+                  </Text>
+                  <View style={{ marginTop: 6, alignSelf: 'flex-start' }}>
+                    <QrCode value={qr} color={t.text} background={t.card} />
+                  </View>
+                  <Text style={{ color: t.muted, fontSize: 12, marginTop: 8 }}>
+                    Or enter the code manually:
+                  </Text>
+                </>
+              ) : (
+                <Text style={[styles.step, { color: t.muted }]}>
+                  Open Google Home on {Platform.OS === 'android' ? 'another phone' : 'your Android phone'} → + → Set up device → New device → enter the code below.
+                </Text>
+              )}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Copy setup code"
+                onPress={shareCode}
+                style={[styles.codeBox, { backgroundColor: t.bg, borderColor: t.border }]}
+              >
+                <Text selectable style={[styles.code, { color: t.text }]}>{code}</Text>
+                <Text style={{ color: t.accent, fontSize: 13 }}>Share</Text>
+              </Pressable>
+            </>
           )}
         </>
       )}
@@ -346,6 +423,8 @@ const styles = StyleSheet.create({
   codeBox: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
              borderWidth: 1, borderRadius: radius.field, paddingHorizontal: 14, paddingVertical: 10, marginTop: 4 },
   code: { fontSize: 22, fontWeight: '700', letterSpacing: 2, fontVariant: ['tabular-nums'] },
+  targetTabs: { justifyContent: 'flex-start', marginTop: 10 },
+  targetTab: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 8 },
   modeRow: { flexDirection: 'row', gap: 10, marginTop: 10 },
   mode: { flex: 1, borderWidth: 1, borderRadius: radius.card, paddingHorizontal: 12, paddingVertical: 10, gap: 2 },
   swatches: { flexDirection: 'row', gap: 4, marginBottom: 6 },
