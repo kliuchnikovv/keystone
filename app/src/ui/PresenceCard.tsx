@@ -27,13 +27,22 @@ import { useTheme } from './theme';
 export function PresenceCard({ home, commands }: { home: HomeState; commands: Commands }) {
   const t = useTheme();
   const [error, setError] = useState<string | null>(null);
+  // The round-trip to the hub is 100–400 ms over Wi-Fi and 1–3 s over the relay;
+  // without a visible pending state the chip looks stuck.
+  const [pending, setPending] = useState<'home' | 'away' | null>(null);
   const state = presenceState(home.entities);
   const title = presenceTitle(home.entities.find((e) => e.device === 'phone'));
 
   const report = async (homeNow: boolean) => {
+    if (pending !== null) return;
     setError(null);
-    const r = await commands.request('presence.report', presenceReportArgs(PRESENCE_PHONE_NAME, homeNow));
-    if (r === null) setError('The hub did not accept the report.');
+    setPending(homeNow ? 'home' : 'away');
+    try {
+      const r = await commands.request('presence.report', presenceReportArgs(PRESENCE_PHONE_NAME, homeNow));
+      if (r === null) setError('The hub did not accept the report.');
+    } finally {
+      setPending(null);
+    }
   };
 
   return (
@@ -57,15 +66,17 @@ export function PresenceCard({ home, commands }: { home: HomeState; commands: Co
       <View style={styles.row}>
         <ChipRow>
           <Chip
-            label="I'm home"
+            label={pending === 'home' ? 'Reporting…' : "I'm home"}
             a11y="I am home"
             selected={state === 'home'}
+            disabled={pending !== null}
             onPress={() => void report(true)}
           />
           <Chip
-            label="I'm away"
+            label={pending === 'away' ? 'Reporting…' : "I'm away"}
             a11y="I am away"
             selected={state === 'away'}
+            disabled={pending !== null}
             onPress={() => void report(false)}
           />
         </ChipRow>

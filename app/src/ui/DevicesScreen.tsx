@@ -29,15 +29,19 @@ export function DevicesScreen({
   temperatureUnit?: 'C' | 'F';
 }) {
   const t = useTheme();
-  const allRooms = groupByRoom(sortedDevices(home.entities));
+  // The phone's presence is not something that belongs on the devices list —
+  // it is an input, not a device the person adds or controls.  It has its own
+  // card on the Hub screen (PresenceCard).
+  const visible = home.entities.filter((e) => e.device !== 'phone');
+  const allRooms = groupByRoom(sortedDevices(visible));
   // The rooms at the top as chips; null means all of them.
   const [activeRoom, setActiveRoom] = useState<string | null>(null);
   const rooms = activeRoom === null ? allRooms : allRooms.filter((r) => r.room === activeRoom);
   const roomNames = allRooms.map((r) => r.room).filter((r): r is string => r !== null);
   const [openId, setOpenId] = useState<number | null>(null);
   const now = useNow(1000);
-  const activity = useEntityActivity(home.entities, home.savedAt);
-  const open = home.entities.find((e) => e.id === openId) ?? null;
+  const activity = useEntityActivity(visible, home.savedAt);
+  const open = visible.find((e) => e.id === openId) ?? null;
 
   return (
     <>
@@ -267,8 +271,10 @@ function isWideCard(e: Entity): boolean {
 function Greeting({ home }: { home: HomeState }) {
   const t = useTheme();
   const name = home.hub?.name ?? 'Home';
-  const rooms = roomCount(home.entities);
-  const count = home.entities.length;
+  // Keep the counts honest: the phone presence is not a device.
+  const visible = home.entities.filter((e) => e.device !== 'phone');
+  const rooms = roomCount(visible);
+  const count = visible.length;
   // "1 room · 1 device" says nothing the screen does not already show.
   const worthCounting = rooms > 1 || count > 1;
   return (

@@ -31,15 +31,20 @@ const BUTTON_GEOM: Record<ButtonKind, Record<ButtonSize, { padV: number; padH: n
   },
 };
 
-export function Chip({ label, selected, onPress, a11y }: { label: string; selected: boolean; onPress(): void; a11y?: string }) {
+export function Chip({ label, selected, onPress, a11y, disabled }: { label: string; selected: boolean; onPress(): void; a11y?: string; disabled?: boolean }) {
   const t = useTheme();
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={a11y ?? label}
-      accessibilityState={{ selected }}
+      accessibilityState={{ selected, disabled: !!disabled }}
       onPress={onPress}
-      style={[styles.chip, { borderColor: selected ? t.accent : t.border, backgroundColor: selected ? t.accent : 'transparent' }]}
+      disabled={disabled}
+      style={[
+        styles.chip,
+        { borderColor: selected ? t.accent : t.border, backgroundColor: selected ? t.accent : 'transparent' },
+        disabled && { opacity: 0.5 },
+      ]}
     >
       <Text style={{ color: selected ? t.onAccent : t.text, fontWeight: selected ? '700' : '500', fontSize: 12.5 }}>{label}</Text>
     </Pressable>
