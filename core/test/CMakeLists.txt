@@ -27,6 +27,7 @@ add_executable(core_tests
   test_matter_onboarding.cpp
   test_wifi_policy.cpp
   test_setup_mode.cpp
+  test_ble_onboarding.cpp
   test_json.cpp
   test_app_protocol.cpp
   test_app_requests.cpp
