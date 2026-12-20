@@ -94,15 +94,10 @@ const ble_gatt_svc_def kSvcs[] = {
 // ---- Advertising ------------------------------------------------------------
 
 void advertise() {
+  // Legacy BLE advert is 31 B. Flags (3) + 128-bit UUID (18) = 21 B, so the
+  // name ("Keystone-XXXX", 15 B with headers) is pushed into the scan response.
   ble_hs_adv_fields fields = {};
   fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-
-  // Complete local name — what a BLE scanner shows ("Keystone-XXXX").
-  fields.name = reinterpret_cast<const std::uint8_t*>(g_name);
-  fields.name_len = static_cast<std::uint8_t>(std::strlen(g_name));
-  fields.name_is_complete = 1;
-
-  // Advertise our service UUID so the app's scanner can filter.
   fields.uuids128 = const_cast<ble_uuid128_t*>(&kSvcSetupUuid);
   fields.num_uuids128 = 1;
   fields.uuids128_is_complete = 1;
@@ -110,6 +105,16 @@ void advertise() {
   int rc = ble_gap_adv_set_fields(&fields);
   if (rc != 0) {
     ESP_LOGE(kTag, "set adv fields: rc=%d", rc);
+    return;
+  }
+
+  ble_hs_adv_fields rsp = {};
+  rsp.name = reinterpret_cast<const std::uint8_t*>(g_name);
+  rsp.name_len = static_cast<std::uint8_t>(std::strlen(g_name));
+  rsp.name_is_complete = 1;
+  rc = ble_gap_adv_rsp_set_fields(&rsp);
+  if (rc != 0) {
+    ESP_LOGE(kTag, "set rsp fields: rc=%d", rc);
     return;
   }
 
