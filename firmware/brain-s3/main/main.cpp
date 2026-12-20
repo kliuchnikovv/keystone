@@ -77,6 +77,7 @@
 #include "core/setup_mode.hpp"
 #include "core/button_hold.hpp"
 #include "driver/gpio.h"
+#include "ble_setup.hpp"
 #include "core/thread_dataset.hpp"
 #include "core/wifi_policy.hpp"
 #include "esp_heap_caps.h"
@@ -4602,12 +4603,19 @@ void setup_ap_set(bool up) {
       const bool have = restore_webtoken(tok, sizeof(tok));
       if (!appsrv::start(have ? tok : nullptr, &app_hub_info, restore_webplain())) ESP_LOGE(kTag, "setup: the app server did not start");
     }
+    // BLE setup service goes up with the AP: a phone that cannot join the AP (or doesn't
+    // want to switch networks) can still commission the hub over Bluetooth (see
+    // docs/ble-onboarding.md). Reads HubInfo today; stage 3b adds scan/apply/abort.
+    ble_setup::set_hub_name(ssid);
+    if (appsrv::tls_available()) ble_setup::set_fingerprint(appsrv::cert_fingerprint());
+    ble_setup::start();
     ESP_LOGW(kTag, "setup: access point %s is open (the code is on the label; `setup` shows it)", ssid);
   } else {
     esp_wifi_set_mode(WIFI_MODE_STA);
     appsrv::set_setup_code(nullptr);
     char tok[core::app::kMaxToken + 1] = {};
     if (!restore_webtoken(tok, sizeof(tok))) appsrv::stop();  // nothing but setup clients could have used it
+    ble_setup::stop();
     ESP_LOGI(kTag, "setup: access point closed");
   }
   g_ap_up = up;

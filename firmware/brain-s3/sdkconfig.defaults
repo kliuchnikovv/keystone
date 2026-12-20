@@ -79,3 +79,17 @@ CONFIG_WAMR_ENABLE_APP_FRAMEWORK=n
 # intact, the hub keeps running. Without this the only way out of a hung
 # callback is to abandon the executor thread and leak the plugin's heap.
 CONFIG_WAMR_ENABLE_INSTRUCTION_METERING=y
+
+# BLE for first-time setup over GATT (docs/ble-onboarding.md). NimBLE is
+# linked in but its stack is only brought up while the hub is in setup
+# mode (ble_setup::start/stop), so the usual runtime pays no RAM for it.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_LE_MAX_CONNECTIONS=1
+CONFIG_BT_LE_LL_ISO=n
+CONFIG_BT_LE_FEAT_LL_PRIVACY=n
+CONFIG_BT_LE_FEAT_LL_EXT_ADV=n
+CONFIG_BT_LE_FEAT_LL_PERIODIC_ADV=n
+CONFIG_BT_LE_FEAT_LL_PERIODIC_ADV_SYNC=n
+CONFIG_BT_LE_ERROR_SIM_ENABLED=n
