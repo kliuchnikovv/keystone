@@ -48,6 +48,7 @@
     "@expo/metro-runtime": "57.0.16",
     "expo": "57.0.27",
     "expo-camera": "~57.0.6",
+    "expo-clipboard": "~57.0.2",
     "expo-crypto": "~57.0.3",
     "expo-dev-client": "~57.0.19",
     "expo-file-system": "~57.0.7",

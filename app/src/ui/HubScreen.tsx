@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Platform, Pressable, ScrollView, Share, StyleSheet, Text, View } from './kit';
+import * as Clipboard from 'expo-clipboard';
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from './kit';
 import type { Commands } from '../hooks/useCommands';
 import { useGeofence, presenceRequest } from '../hooks/useGeofence';
 import { canOpenAppleHomeAddAccessory, openAppleHomeAddAccessory } from '../native/appleHome';
@@ -152,7 +153,9 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
     setOpening(false);
   }, [commands]);
 
-  const shareCode = () => void Share.share({ message: code, title: 'Matter setup code' });
+  const copyCode = () => {
+    void Clipboard.setStringAsync(code).then(() => commands.notify('Code copied'));
+  };
 
   // "Open Apple Home" calls Apple's own Add Accessory sheet. Without the
   // restricted MatterSupport entitlement we can't hand the payload to the
@@ -276,11 +279,11 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Copy setup code"
-                onPress={shareCode}
+                onPress={copyCode}
                 style={[styles.codeBox, { backgroundColor: t.bg, borderColor: t.border }]}
               >
                 <Text selectable style={[styles.code, { color: t.text }]}>{code}</Text>
-                <Text style={{ color: t.accent, fontSize: 13 }}>Share</Text>
+                <Text style={{ color: t.accent, fontSize: 13 }}>Copy</Text>
               </Pressable>
               {qr.length > 0 && (
                 <Pressable
@@ -305,6 +308,14 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
             </>
           ) : (
             <>
+              <View style={{ padding: 10, borderRadius: 10, borderWidth: 1, borderColor: t.warn, backgroundColor: t.bg, marginBottom: 8 }}>
+                <Text style={{ color: t.text, fontSize: 12.5, fontWeight: '600', marginBottom: 2 }}>
+                  Needs a Google hub on this Wi-Fi
+                </Text>
+                <Text style={{ color: t.muted, fontSize: 12 }}>
+                  Google Home can only commission Matter devices through a Nest Hub, Nest Wifi Pro, Google TV Streamer, or a Google/Nest speaker. Without one, Google will refuse to add the hub — use the Apple Home tab if you have an iPhone/iPad on iOS 16.1+.
+                </Text>
+              </View>
               {qr.length > 0 ? (
                 <>
                   <Text style={[styles.step, { color: t.muted }]}>
@@ -325,11 +336,11 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Copy setup code"
-                onPress={shareCode}
+                onPress={copyCode}
                 style={[styles.codeBox, { backgroundColor: t.bg, borderColor: t.border }]}
               >
                 <Text selectable style={[styles.code, { color: t.text }]}>{code}</Text>
-                <Text style={{ color: t.accent, fontSize: 13 }}>Share</Text>
+                <Text style={{ color: t.accent, fontSize: 13 }}>Copy</Text>
               </Pressable>
             </>
           )}
