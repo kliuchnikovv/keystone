@@ -152,6 +152,21 @@ TEST_CASE("a scan frame returns 0 when even the envelope does not fit") {
   CHECK(write_scan_frame(buf, sizeof(buf), 0, true, nullptr, 0, taken) == 0);
 }
 
+TEST_CASE("a scan frame refuses to make zero progress when the caller asked for networks") {
+  // Buffer fits the envelope but not one network. We must NOT return taken==0, n>0: the
+  // documented consume-loop (`i += taken`) would spin forever on that answer.
+  Network nets[2] = {
+      {"somewhat-long-ssid-name", -60, "wpa2"},
+      {"another", -70, "wpa2"},
+  };
+  // Tight buffer: ~60 bytes holds the envelope with an empty array, but no network entry.
+  char buf[64];
+  std::size_t taken = 999;
+  const std::size_t n = write_scan_frame(buf, sizeof(buf), 0, false, nets, 2, taken);
+  CHECK(n == 0);
+  CHECK(taken == 0);
+}
+
 TEST_CASE("apply request requires valid ssid, password and token") {
   Reader r;
   ApplyRequest req;

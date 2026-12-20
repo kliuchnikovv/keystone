@@ -75,6 +75,8 @@
 #include "core/presence.hpp"
 #include "core/sun.hpp"
 #include "core/setup_mode.hpp"
+#include "core/button_hold.hpp"
+#include "driver/gpio.h"
 #include "core/thread_dataset.hpp"
 #include "core/wifi_policy.hpp"
 #include "esp_heap_caps.h"
@@ -4629,6 +4631,39 @@ void setup_service(std::uint32_t now) {
   if (want != g_ap_up) setup_ap_set(want);
 }
 
+// ---- BOOT button: hold 5 s to open setup mode ---------------------------------------------------
+//
+// GPIO0 on the ESP32-S3-Zero is wired to the BOOT button with a pull-up: pressed reads LOW.
+// A dedicated task polls it at 20 Hz and feeds a core::ButtonHold (host-tested). On a stable
+// 5-second hold we set g_setup_force = 1, exactly what the console `setup on` command does.
+// After the hold the button must be released before it can fire again; cross-session state
+// sits in the state machine, not in globals.
+inline constexpr gpio_num_t kSetupButtonGpio = GPIO_NUM_0;
+inline constexpr std::uint32_t kSetupButtonPollMs = 50;      // 20 Hz
+inline constexpr std::uint32_t kSetupButtonHoldMs = 5000;    // 5 s
+inline constexpr std::uint32_t kSetupButtonDebounceMs = 100; // 2 ticks
+
+void setup_button_task(void*) {
+  gpio_config_t cfg = {};
+  cfg.pin_bit_mask = 1ULL << kSetupButtonGpio;
+  cfg.mode = GPIO_MODE_INPUT;
+  cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+  cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+  cfg.intr_type = GPIO_INTR_DISABLE;
+  gpio_config(&cfg);
+  core::ButtonHold hold(kSetupButtonHoldMs / kSetupButtonPollMs,
+                        kSetupButtonDebounceMs / kSetupButtonPollMs);
+  while (true) {
+    const bool pressed = gpio_get_level(kSetupButtonGpio) == 0;  // pulled up, active-low
+    if (hold.tick(pressed)) {
+      ESP_LOGW(kTag, "setup: BOOT held %u s → opening setup mode",
+               static_cast<unsigned>(kSetupButtonHoldMs / 1000u));
+      g_setup_force = 1;
+    }
+    vTaskDelay(pdMS_TO_TICKS(kSetupButtonPollMs));
+  }
+}
+
 // setup [on|off]: the first-time setup access point. Shows the state and the code (the console is physical access).
 int cmd_setup(int argc, char** argv) {
   const char* code = setup_code();
@@ -4687,6 +4722,9 @@ extern "C" void app_main(void) {
   // Heavy Wi-Fi driver init + config + start.
   wifi_start_driver();
 
+  // BOOT button → setup mode (long press). Independent of everything else; only touches
+  // the already-atomic g_setup_force, which the main loop picks up in setup_service().
+  xTaskCreate(setup_button_task, "setup_btn", 2048, nullptr, 2, nullptr);
 
   // Event history first: everything below may emit.
   g_ev_mu = xSemaphoreCreateMutex();

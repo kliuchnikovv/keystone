@@ -135,7 +135,13 @@ inline std::size_t write_scan_frame(char* buf,
   };
 
   // Try all, then shrink on overflow. Caller gets `taken = n_included` of the chosen fit.
+  // A frame with `taken == 0` when `count > 0` would be an empty-array envelope that still
+  // succeeded — but it tells the caller "nothing was consumed", which, with the documented
+  // consume-what-fit loop (`i += taken`), would be an infinite loop. In that case we refuse:
+  // return 0 so the caller stops and either grows the buffer or skips the entry. A terminal
+  // frame (no networks left, `count == 0`) legitimately reports `taken == 0, n > 0`.
   for (std::size_t n_try = count + 1; n_try-- > 0;) {
+    if (count > 0 && n_try == 0) break;  // would mislead the caller — see note above
     const std::size_t n = build(n_try);
     if (n > 0) {
       taken = n_try;
