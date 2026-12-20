@@ -2,6 +2,7 @@ import CoreBluetooth
 import CryptoKit
 import ExpoModulesCore
 import Foundation
+import MatterSupport
 import Security
 
 // Certificate-pinned WebSocket and mDNS discovery for the Keystone hub.
@@ -343,6 +344,25 @@ public final class KeystoneNetModule: Module {
 
     Function("geofenceStatus") { () -> [String: Any?] in
       return ["authorization": self.geofence?.authorizationStatus() ?? "notDetermined"]
+    }
+
+    // Open Apple Home's own "Add Accessory" flow and let it discover the hub.
+    //
+    // `setupPayload` is left nil on purpose: the entitlement
+    // `com.apple.developer.matter.allow-setup-payload` that would let us hand
+    // the payload to the system is restricted to Matter ecosystem partners and
+    // is refused for free personal dev teams ("Personal development teams do
+    // not support the Matter Allow Setup Payload capability"). Without it the
+    // system shows its stock scanner / manual-code sheet; the hub's own
+    // `_matterc._udp` advertisement (reflected to the LAN by the Thread BR)
+    // lets Home find it as an in-network device so no QR scan is needed.
+    AsyncFunction("openAppleHomeAddAccessory") { (ecosystemName: String, homeName: String) async throws in
+      let topology = MatterAddDeviceRequest.Topology(
+        ecosystemName: ecosystemName,
+        homes: [MatterAddDeviceRequest.Home(displayName: homeName)]
+      )
+      let request = MatterAddDeviceRequest(topology: topology)
+      try await request.perform()
     }
 
     Function("requestLocationPermission") {

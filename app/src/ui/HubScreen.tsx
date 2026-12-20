@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Platform, Pressable, ScrollView, Share, StyleSheet, Text, View } from './kit';
 import type { Commands } from '../hooks/useCommands';
 import { useGeofence, presenceRequest } from '../hooks/useGeofence';
+import { canOpenAppleHomeAddAccessory, openAppleHomeAddAccessory } from '../native/appleHome';
 import { describeLocation, locationRequest } from '../model/automation';
 import { chipRows, chipSummary } from '../model/health';
 import { locatePhone } from '../native/position';
@@ -153,6 +154,27 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
 
   const shareCode = () => void Share.share({ message: code, title: 'Matter setup code' });
 
+  // "Open Apple Home" calls Apple's own Add Accessory sheet. Without the
+  // restricted MatterSupport entitlement we can't hand the payload to the
+  // system, so the sheet shows the stock scanner / manual-code UI — but the
+  // hub's `_matterc._udp` advertisement (reflected to the LAN by the Thread
+  // BR) lets Home find it as an in-network device, usually without a scan.
+  const [openingAppleHome, setOpeningAppleHome] = useState(false);
+  const canOpenAppleHome = canOpenAppleHomeAddAccessory();
+  const openAppleHomeSheet = async () => {
+    setOpeningAppleHome(true);
+    try {
+      const homeName = home.hub?.name ?? 'Keystone';
+      await openAppleHomeAddAccessory('Keystone', homeName);
+    } catch (e) {
+      // System shows its own error UI on cancel/failure; log and move on.
+      // eslint-disable-next-line no-console
+      console.warn('Apple Home Add Accessory failed:', e instanceof Error ? e.message : e);
+    } finally {
+      setOpeningAppleHome(false);
+    }
+  };
+
   // Which controller the person is adding the hub to.  Apple Home is the
   // default on iOS, Google Home on Android — but either tab works for either
   // phone, because this is about the controller that will own the hub, not
@@ -236,8 +258,20 @@ export function MatterBridgeCard({ home, commands }: { home: HomeState; commands
 
           {target === 'apple' ? (
             <>
+              {canOpenAppleHome && Platform.OS === 'ios' && (
+                <View style={[styles.row, { marginTop: 4 }]}>
+                  <Button
+                    label={openingAppleHome ? 'Opening Apple Home…' : 'Open Apple Home'}
+                    a11y="Open Apple Home's Add Accessory sheet"
+                    disabled={openingAppleHome}
+                    onPress={() => void openAppleHomeSheet()}
+                  />
+                </View>
+              )}
               <Text style={[styles.step, { color: t.muted }]}>
-                Open the Home app → + → Add Accessory → More Options → Enter Code:
+                {canOpenAppleHome && Platform.OS === 'ios'
+                  ? 'Or by hand: open Home → + → Add Accessory → More Options → Enter Code:'
+                  : 'Open the Home app → + → Add Accessory → More Options → Enter Code:'}
               </Text>
               <Pressable
                 accessibilityRole="button"

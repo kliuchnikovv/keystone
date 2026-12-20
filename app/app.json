@@ -57,6 +57,7 @@
     "icon": "./assets/icon.png",
     "plugins": [
       "./plugins/withSceneLifecycle.cjs",
+      "./plugins/withMatterSupport.cjs",
       [
         "expo-location",
         {

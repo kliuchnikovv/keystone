@@ -103,6 +103,13 @@ export interface KeystoneNetModule {
   geofenceStatus(): { authorization: string };
   /** Ask for the location permission the geofence needs. */
   requestLocationPermission(): void;
+  /**
+   * Open Apple Home's own "Add Accessory" sheet (iOS only). The system finds
+   * the hub on the LAN by its `_matterc._udp` advertisement and lets the
+   * person add it without typing the code. Resolves on success, rejects on
+   * cancel or failure. Android throws `unsupported`.
+   */
+  openAppleHomeAddAccessory(ecosystemName: string, homeName: string): Promise<void>;
   addListener(event: 'onSocketEvent', listener: (e: NativeSocketEvent) => void): NativeSubscription;
   addListener(event: 'onHubFound', listener: (h: NativeHub) => void): NativeSubscription;
   addListener(event: 'onHubLost', listener: (h: { instance: string }) => void): NativeSubscription;

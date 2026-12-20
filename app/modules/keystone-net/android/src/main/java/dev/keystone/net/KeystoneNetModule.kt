@@ -109,6 +109,12 @@ class KeystoneNetModule : Module() {
     Function("geofenceStatus") { mapOf<String, Any?>("authorization" to geofenceStatus()) }
     Function("requestLocationPermission") { requestLocationPermission() }
 
+    // Apple's MatterSupport has no Android equivalent — the UI falls back to
+    // the manual QR / code flow on this platform.
+    AsyncFunction("openAppleHomeAddAccessory") { _: String, _: String ->
+      throw java.lang.UnsupportedOperationException("Apple Home hand-off is iOS only")
+    }
+
     OnDestroy {
       stopDiscovery()
       conns.values.forEach { it.ws.cancel() }
