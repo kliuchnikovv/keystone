@@ -6,8 +6,10 @@ import { Pressable, Share, StyleSheet, Text, View } from './kit';
 import type { Commands } from '../hooks/useCommands';
 import type { HubConnection } from '../hooks/useHub';
 import type { HomeState } from '../protocol/store';
+import { encodeHubInvite } from '../model/hubInvite';
 import { DEFAULT_RELAY_HOST, relayClientUrl, relayTunnelUrlFromParts } from '../settings';
 import { Button, ErrorText, Input } from './controls';
+import { QrCode } from './QrCode';
 import { ConfirmDialog, Sheet } from './Sheet';
 import { radius, useTheme } from './theme';
 
@@ -133,10 +135,11 @@ export function FirmwareCard({ home, client, commands }: { home: HomeState; clie
   );
 }
 
-export function AccessCard({ client, commands, onTokenChange, onUseRelay }: { client: HubConnection; commands: Commands; onTokenChange?(token: string): Promise<void>; onUseRelay?(url: string): void }) {
+export function AccessCard({ client, commands, hubUrl, onTokenChange, onUseRelay }: { client: HubConnection; commands: Commands; hubUrl?: string; onTokenChange?(token: string): Promise<void>; onUseRelay?(url: string): void }) {
   const t = useTheme();
   const [info, setInfo] = useState<{ token: string; fingerprint: string; remote: boolean; relay_url: string } | null>(null);
   const [showToken, setShowToken] = useState(false);
+  const [showFamilyQr, setShowFamilyQr] = useState(false);
   const [open, setOpen] = useState(false);
   const [relayHost, setRelayHost] = useState(DEFAULT_RELAY_HOST);
   const [relayId, setRelayId] = useState('');
@@ -147,6 +150,15 @@ export function AccessCard({ client, commands, onTokenChange, onUseRelay }: { cl
   const [error, setError] = useState<string | null>(null);
   // The hub's own address ends in /tunnel/<id>; the app talks to the client side.
   const clientUrl = info?.relay_url ? relayClientUrl(info.relay_url) : '';
+  const inviteUrl = hubUrl || clientUrl;
+  const familyQr =
+    info && info.token && inviteUrl
+      ? encodeHubInvite({
+          url: inviteUrl,
+          token: info.token,
+          ...(info.fingerprint ? { fingerprint: info.fingerprint } : {}),
+        })
+      : '';
 
   const load = useCallback(async () => {
     try {
@@ -223,6 +235,29 @@ export function AccessCard({ client, commands, onTokenChange, onUseRelay }: { cl
           {info?.fingerprint ? `${info.fingerprint.slice(0, 17)}…` : 'no TLS'}
         </Text>
       </View>
+
+      {familyQr !== '' && (
+        <View style={{ marginTop: 6 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={showFamilyQr ? 'Hide family QR code' : 'Show QR for another phone'}
+            onPress={() => setShowFamilyQr((v) => !v)}
+            style={{ alignSelf: 'flex-start', paddingVertical: 4 }}
+          >
+            <Text style={{ color: t.accent, fontSize: 13, fontWeight: '600' }}>
+              {showFamilyQr ? 'Hide family QR' : 'Show QR for another phone ▸'}
+            </Text>
+          </Pressable>
+          {showFamilyQr && (
+            <View style={{ marginTop: 8, alignItems: 'center', gap: 8 }}>
+              <QrCode value={familyQr} color={t.text} background={t.card} />
+              <Text style={{ color: t.muted, fontSize: 12, textAlign: 'center' }}>
+                On the other phone, open Keystone → Connect → Scan hub QR.
+              </Text>
+            </View>
+          )}
+        </View>
+      )}
 
       <View style={styles.kv}>
         <Text style={{ color: t.muted }}>Remote access</Text>

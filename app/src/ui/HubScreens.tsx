@@ -66,19 +66,21 @@ export function WifiScreen({ home, commands, onBack }: { home: HomeState; comman
 export function RemoteAccessScreen({
   client,
   commands,
+  hubUrl,
   onTokenChange,
   onUseRelay,
   onBack,
 }: {
   client: HubConnection;
   commands: Commands;
+  hubUrl?: string;
   onTokenChange?(token: string): Promise<void>;
   onUseRelay?(url: string): void;
   onBack(): void;
 }) {
   return (
     <HubSubScreen title="Remote access" onBack={onBack}>
-      <AccessCard client={client} commands={commands} {...(onTokenChange ? { onTokenChange } : {})} {...(onUseRelay ? { onUseRelay } : {})} />
+      <AccessCard client={client} commands={commands} {...(hubUrl ? { hubUrl } : {})} {...(onTokenChange ? { onTokenChange } : {})} {...(onUseRelay ? { onUseRelay } : {})} />
     </HubSubScreen>
   );
 }

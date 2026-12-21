@@ -1,9 +1,11 @@
 // The way in: find the hub, prove it is yours, remember it.
 // Same language as the room mock — panes of glass, warm accents, quiet labels.
 import { useEffect, useRef, useState, type ElementRef, type ReactNode } from 'react';
-import { 
+import { CameraView, useCameraPermissions } from 'expo-camera';
+import {
   ActivityIndicator,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   SafeAreaView,
@@ -14,6 +16,7 @@ import {
   View,
  } from './kit';
 import type { Discovery } from '../hooks/useDiscovery';
+import { parseHubInvite } from '../model/hubInvite';
 import { hubUrl } from '../native/discovery';
 import { normalizeFingerprint } from '../protocol/fingerprint';
 import {
@@ -85,6 +88,8 @@ export function ConnectScreen({
   const [fingerprint, setFingerprint] = useState(initial?.fingerprint ?? '');
   const [touched, setTouched] = useState(false);
   const [showToken, setShowToken] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [scanningQr, setScanningQr] = useState(false);
   const [mode, setMode] = useState<Mode>(() => initialMode(initial?.url ?? ''));
   const tokenRef = useRef<ElementRef<typeof TextInput>>(null);
 
@@ -129,8 +134,11 @@ export function ConnectScreen({
     if (ready && !connecting) onSave(candidate);
   };
 
-  // A rejected token: put the cursor where the fix belongs.
+  // A rejected token or certificate: reveal the manual fields and focus where the fix belongs.
   useEffect(() => {
+    if (failure === 'token' || failure === 'certificate') {
+      setShowAdvanced(true);
+    }
     if (failure === 'token') tokenRef.current?.focus();
   }, [failure]);
 
@@ -309,69 +317,84 @@ export function ConnectScreen({
             )}
           </Card>
 
-          <Card title="Token" icon="chip">
-            <View style={[styles.secretBox, { backgroundColor: t.bg, borderColor: t.border }]}>
-              <TextInput
-                ref={tokenRef}
-                accessibilityLabel="Token"
-                style={[styles.secret, styles.mono, { color: t.text }]}
-                value={token}
-                onChangeText={setToken}
-                placeholder="at least 8 characters"
-                placeholderTextColor={t.muted}
-                autoCapitalize="none"
-                autoCorrect={false}
-                secureTextEntry={!showToken}
-                editable={!connecting}
-                onSubmitEditing={submit}
-              />
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={showToken ? 'Hide token' : 'Show token'}
-                onPress={() => setShowToken((s) => !s)}
-                style={styles.eye}
-                hitSlop={8}
-              >
-                <Glyph name={showToken ? 'eyeOff' : 'eye'} size={18} color={t.muted} />
-              </Pressable>
-            </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={showAdvanced ? 'Hide advanced credentials' : 'Show advanced credentials'}
+            onPress={() => setShowAdvanced((v) => !v)}
+            style={styles.advancedToggle}
+          >
+            <Text style={[styles.advancedToggleText, { color: t.muted }]}>
+              {showAdvanced ? 'Hide token & certificate ▾' : 'Enter token & certificate manually ▸'}
+            </Text>
+          </Pressable>
 
-            {problem === 'token' && (touched || token !== '') && (
-              <Text accessibilityRole="alert" style={[styles.err, { color: t.bad }]}>
-                The token is at least 8 characters
-              </Text>
-            )}
-          </Card>
+          {showAdvanced && (
+            <>
+              <Card title="Token" icon="chip">
+                <View style={[styles.secretBox, { backgroundColor: t.bg, borderColor: t.border }]}>
+                  <TextInput
+                    ref={tokenRef}
+                    accessibilityLabel="Token"
+                    style={[styles.secret, styles.mono, { color: t.text }]}
+                    value={token}
+                    onChangeText={setToken}
+                    placeholder="at least 8 characters"
+                    placeholderTextColor={t.muted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    secureTextEntry={!showToken}
+                    editable={!connecting}
+                    onSubmitEditing={submit}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={showToken ? 'Hide token' : 'Show token'}
+                    onPress={() => setShowToken((s) => !s)}
+                    style={styles.eye}
+                    hitSlop={8}
+                  >
+                    <Glyph name={showToken ? 'eyeOff' : 'eye'} size={18} color={t.muted} />
+                  </Pressable>
+                </View>
 
-          {isRelay && url.trim() !== '' && (
-            <Note
-              title="What changed for you."
-              text="The address and the token used to be typed by hand. The app fills them in — one tap."
-            />
-          )}
+                {problem === 'token' && (touched || token !== '') && (
+                  <Text accessibilityRole="alert" style={[styles.err, { color: t.bad }]}>
+                    The token is at least 8 characters
+                  </Text>
+                )}
+              </Card>
 
-          {secure && mode === 'local' && (
-            <Card title="Certificate fingerprint (SHA-256)" icon="signal">
-              <TextInput
-                accessibilityLabel="Certificate fingerprint"
-                style={input}
-                value={fingerprint}
-                onChangeText={setFingerprint}
-                placeholder="AA:BB:CC:… as shown by `webtoken` on the hub"
-                placeholderTextColor={t.muted}
-                autoCapitalize="characters"
-                autoCorrect={false}
-                editable={!connecting}
-              />
-              {problem === 'fingerprint' && (touched || fingerprint !== '') && (
-                <Text accessibilityRole="alert" style={[styles.err, { color: t.bad }]}>
-                  That is not a SHA-256 fingerprint (32 bytes of hex)
-                </Text>
+              {isRelay && url.trim() !== '' && (
+                <Note
+                  title="What changed for you."
+                  text="The address and the token used to be typed by hand. The app fills them in — one tap."
+                />
               )}
-              <Text style={[styles.hint, { color: t.muted }]}>
-                Needed when the hub uses its own certificate. Compare it with what the hub console prints. On the web, leave it empty and accept the certificate once in the browser instead.
-              </Text>
-            </Card>
+
+              {secure && mode === 'local' && (
+                <Card title="Certificate fingerprint (SHA-256)" icon="signal">
+                  <TextInput
+                    accessibilityLabel="Certificate fingerprint"
+                    style={input}
+                    value={fingerprint}
+                    onChangeText={setFingerprint}
+                    placeholder="AA:BB:CC:… as shown by `webtoken` on the hub"
+                    placeholderTextColor={t.muted}
+                    autoCapitalize="characters"
+                    autoCorrect={false}
+                    editable={!connecting}
+                  />
+                  {problem === 'fingerprint' && (touched || fingerprint !== '') && (
+                    <Text accessibilityRole="alert" style={[styles.err, { color: t.bad }]}>
+                      That is not a SHA-256 fingerprint (32 bytes of hex)
+                    </Text>
+                  )}
+                  <Text style={[styles.hint, { color: t.muted }]}>
+                    Needed when the hub uses its own certificate. Compare it with what the hub console prints. On the web, leave it empty and accept the certificate once in the browser instead.
+                  </Text>
+                </Card>
+              )}
+            </>
           )}
 
           {candidate.url !== '' && isPlaintext(candidate.url) && mode === 'local' && (
@@ -404,6 +427,18 @@ export function ConnectScreen({
           <Text style={[styles.buttonText, { color: t.onPrimary }]}>{connecting ? 'Connecting…' : 'Connect'}</Text>
         </Pressable>
 
+        {Platform.OS !== 'web' && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Scan hub QR"
+            onPress={() => setScanningQr(true)}
+            style={styles.setup}
+          >
+            <Text style={[styles.setupText, { color: t.accent }]}>Scan hub QR</Text>
+            <Text style={[styles.setupHint, { color: t.muted }]}>Join a hub from another family phone</Text>
+          </Pressable>
+        )}
+
         {onSetup && (
           <Pressable accessibilityRole="button" accessibilityLabel="Set up a new hub" onPress={onSetup} style={styles.setup}>
             <Text style={[styles.setupText, { color: t.accent }]}>Set up a new hub</Text>
@@ -411,8 +446,101 @@ export function ConnectScreen({
           </Pressable>
         )}
       </ScrollView>
+      {Platform.OS !== 'web' && (
+        <ScanHubQrModal
+          visible={scanningQr}
+          onClose={() => setScanningQr(false)}
+          onScanned={(s) => {
+            setScanningQr(false);
+            setUrl(s.url);
+            setToken(s.token);
+            setFingerprint(s.fingerprint ?? '');
+            onSave(s);
+          }}
+        />
+      )}
       </KeyboardAvoidingView>
     </SafeAreaView>
+  );
+}
+
+/** Full-screen QR scanner modal for joining a hub shared from another phone. */
+function ScanHubQrModal({
+  visible,
+  onClose,
+  onScanned,
+}: {
+  visible: boolean;
+  onClose(): void;
+  onScanned(s: Settings): void;
+}) {
+  const t = useTheme();
+  const [permission, requestPermission] = useCameraPermissions();
+  const [wrong, setWrong] = useState(false);
+
+  if (!visible) return null;
+
+  return (
+    <Modal visible animationType="slide" onRequestClose={onClose}>
+      <SafeAreaView style={[styles.screen, { backgroundColor: t.bg }]}>
+        <ScreenHeader
+          title="Scan hub QR"
+          left={
+            <Pressable accessibilityRole="button" accessibilityLabel="Back" onPress={onClose} style={styles.back} hitSlop={8}>
+              <Glyph name="back" size={22} color={t.accent} />
+            </Pressable>
+          }
+        />
+        {permission && !permission.granted ? (
+          <View style={styles.page}>
+            <Note
+              tone="quiet"
+              title="The camera is not allowed."
+              text="Keystone needs the camera to scan the QR code shown on another family phone."
+            />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Allow the camera"
+              onPress={() => void requestPermission()}
+              style={[styles.button, { backgroundColor: t.primary }]}
+            >
+              <Text style={[styles.buttonText, { color: t.onPrimary }]}>Allow the camera</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <View style={styles.camera}>
+            <CameraView
+              style={StyleSheet.absoluteFill}
+              facing="back"
+              barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
+              onBarcodeScanned={(res) => {
+                const invited = parseHubInvite(res.data);
+                if (!invited) {
+                  setWrong(true);
+                  return;
+                }
+                setWrong(false);
+                onScanned(invited);
+              }}
+            />
+            <View style={styles.cameraHint}>
+              <Text style={styles.cameraHintText}>
+                Open the other phone → Settings → Hub → Remote access → Show QR for another phone.
+              </Text>
+            </View>
+            {wrong ? (
+              <View style={styles.cameraWrong}>
+                <Note
+                  tone="quiet"
+                  title="That is not a Keystone hub QR code."
+                  text="Scan the QR shown under Remote access → Show QR for another phone."
+                />
+              </View>
+            ) : null}
+          </View>
+        )}
+      </SafeAreaView>
+    </Modal>
   );
 }
 
@@ -506,8 +634,14 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   buttonText: { fontSize: 15, fontWeight: '600' },
-  setup: { marginTop: space.lg, alignItems: 'center', paddingVertical: 8 },
+  advancedToggle: { marginTop: space.md, alignSelf: 'flex-start', paddingVertical: 6 },
+  advancedToggleText: { fontSize: 12.5, fontWeight: '600' },
+  setup: { marginTop: space.md, alignItems: 'center', paddingVertical: 8 },
   setupText: { fontSize: 13, fontWeight: '600' },
   setupHint: { fontSize: 11, marginTop: 2 },
   back: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center', borderRadius: radius.field },
+  camera: { flex: 1, overflow: 'hidden' },
+  cameraHint: { position: 'absolute', top: 14, left: 16, right: 16, backgroundColor: 'rgba(0,0,0,0.6)', padding: 12, borderRadius: 12 },
+  cameraHintText: { color: '#fff', fontSize: 13, textAlign: 'center', lineHeight: 18 },
+  cameraWrong: { position: 'absolute', bottom: 24, left: 16, right: 16 },
 });

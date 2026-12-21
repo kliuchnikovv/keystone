@@ -177,6 +177,7 @@ export function HomeBody({
       <RemoteAccessScreen
         client={client}
         commands={commands}
+        hubUrl={settings.url}
         onBack={() => setSub('none')}
         {...(onTokenChange ? { onTokenChange } : {})}
         {...(onUseRelay ? { onUseRelay } : {})}
