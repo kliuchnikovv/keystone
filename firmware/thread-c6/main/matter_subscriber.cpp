@@ -501,4 +501,38 @@ bool unpair(std::uint16_t entity_id) {
   return true;
 }
 
+bool identify(std::uint16_t entity_id, std::uint16_t seconds) {
+  if (!g_started.load()) return false;
+  std::uint64_t node_id = 0;
+  std::uint16_t endpoint = 1;
+  bool found = false;
+
+  if (g_mu != nullptr) xSemaphoreTake(g_mu, portMAX_DELAY);
+  for (std::size_t i = 0; i < kSlots && !found; ++i) {
+    if (!g_slots[i].used) continue;
+    for (std::uint8_t e = 0; e < g_slots[i].entity_count; ++e) {
+      if (g_slots[i].entities[e].id == entity_id) {
+        node_id = g_slots[i].node_id;
+        if (g_slots[i].entities[e].attr_count > 0 &&
+            g_slots[i].entities[e].attrs[0].endpoint != 0) {
+          endpoint = g_slots[i].entities[e].attrs[0].endpoint;
+        }
+        found = true;
+        break;
+      }
+    }
+  }
+  if (g_mu != nullptr) xSemaphoreGive(g_mu);
+
+  if (!found) {
+    ESP_LOGW(kTag, "identify: entity 0x%04x is not a Matter device",
+             static_cast<unsigned>(entity_id));
+    return false;
+  }
+  ESP_LOGI(kTag, "identify: entity 0x%04x -> node 0x%016llx ep %u for %u s",
+           static_cast<unsigned>(entity_id), static_cast<unsigned long long>(node_id),
+           static_cast<unsigned>(endpoint), static_cast<unsigned>(seconds));
+  return matter_subscription::identify(node_id, endpoint, seconds);
+}
+
 }  // namespace matter_subscriber

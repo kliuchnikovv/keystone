@@ -60,4 +60,8 @@ std::size_t start(core::Bus* bus, const Node* nodes, std::size_t count);
 // Stop retrying and drop reports for a node that was removed (unpaired).
 void remove_node(std::uint64_t node_id);
 
+// Invoke the Identify command (blink) on a commissioned Matter node using the
+// server image's CHIP controller and active fabric.
+bool identify(std::uint64_t node_id, std::uint16_t endpoint, std::uint16_t seconds);
+
 }  // namespace matter_subscription

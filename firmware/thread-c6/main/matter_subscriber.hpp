@@ -46,4 +46,7 @@ void on_query();
 // entity of that node so the brain and the Matter bridge drop it immediately.
 bool unpair(std::uint16_t entity_id);
 
+// Make a commissioned Matter device identify itself (blink) from the server image.
+bool identify(std::uint16_t entity_id, std::uint16_t seconds);
+
 }  // namespace matter_subscriber

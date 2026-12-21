@@ -1465,10 +1465,13 @@ void on_bus_message(void* /*ctx*/, const hubproto::Header& h,
           // subscription and undeclare its entities so the brain and the bridge
           // drop it immediately (even without swapping to the commissioner slot).
           matter_subscriber::unpair(arg);
+        } else if (attr == hubproto::kChipMetaIdentify) {
+          // Invoke Identify (blink) directly from the server image's CHIP controller.
+          matter_subscriber::identify(arg, 10);
         } else {
-          // This image is the Thread border router: it has no CHIP controller
-          // for other meta ops (such as identify).
-          ESP_LOGW(kTag, "the brain asked for a Matter meta op (%u) — this image has no commissioner",
+          // This image is the Thread border router: it has no commissioner for
+          // other meta ops (such as pairing).
+          ESP_LOGW(kTag, "the brain asked for a Matter meta op (%u) — not handled in server image",
                    static_cast<unsigned>(attr));
         }
 #endif

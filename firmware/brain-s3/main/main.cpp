@@ -843,6 +843,14 @@ void on_bus_forward(void* ctx, const hubproto::Header& h,
       (h.type == hubproto::MsgType::Declare ||
        h.type == hubproto::MsgType::State ||
        h.type == hubproto::MsgType::Undeclare)) {  // a device left: drop its Matter endpoint
+    if (h.chip_id == kMatterChipId && h.type == hubproto::MsgType::Undeclare &&
+        g_matter_undeclare_q != nullptr) {
+      // Actual single-device removal (unpair): schedule forgetting its name, room
+      // and desired state on the main loop — NOT in g_gone_q, which also fires
+      // on chip reboot / HELLO resyncs.
+      const std::uint16_t entity_id = h.entity_id;
+      xQueueSend(g_matter_undeclare_q, &entity_id, 0);
+    }
     hubproto::Header mirror = h;
     mirror.chip_id = kThreadChipId;
     if (h.type == hubproto::MsgType::Declare) {
@@ -3197,6 +3205,7 @@ void app_on_state(void* /*ctx*/, std::uint16_t entity, std::uint8_t attr, const 
 // The coordinator drops the entities on the task that delivered its message (the
 // UART RX task), so the news is queued for the main loop, which owns the clients.
 QueueHandle_t g_gone_q = nullptr;
+QueueHandle_t g_matter_undeclare_q = nullptr;
 std::atomic<bool> g_gone_resync{false};
 
 void app_on_entity_gone(void* /*ctx*/, std::uint16_t entity) noexcept {
@@ -4943,6 +4952,7 @@ extern "C" void app_main(void) {
   g_dev_ota_q = xQueueCreate(16, sizeof(DevOtaEvent));
   // The entities that went away: the coordinator drops them on the UART RX task.
   g_gone_q = xQueueCreate(32, sizeof(std::uint16_t));
+  g_matter_undeclare_q = xQueueCreate(16, sizeof(std::uint16_t));
   g_app_pending_mu = xSemaphoreCreateMutex();
   {
     char tok[core::app::kMaxToken + 1] = {};
@@ -5228,22 +5238,24 @@ extern "C" void app_main(void) {
         if (w.ok()) hub_broadcast(b, w.size());
       }
       // The entities that went away (a chip started a fresh declaration cycle).
-      // The client drops them from its list.
+      // The client drops them from its list. Do NOT forget Matter names/rooms
+      // here: clear_chip() fires on thread-c6 reboot / HELLO resyncs too, when
+      // the devices are still paired and will be re-declared immediately.
       std::uint16_t gone = 0;
       while (g_gone_q != nullptr && xQueueReceive(g_gone_q, &gone, 0) == pdTRUE) {
-        // A Matter device that left the hub must not keep its name, its room
-        // or its desired state: its id is handed to the next node that joins,
-        // so a stale entry would attach itself to a different device. (Zigbee
-        // names are kept on purpose: a re-paired device gets its id back and
-        // should get its name back too.)
-        if ((gone >> 8) == kMatterChipId) {
-          forget_matter_entities(&gone, 1);
-        }
         if (hub_client_count() == 0) continue;
         char b[64];
         core::JsonWriter w(b, sizeof(b));
         core::app::encode_entity_removed(w, gone);
         if (w.ok()) hub_broadcast(b, w.size());
+      }
+      // Matter devices explicitly unpaired (UNDECLARE from chip 0x03): forget
+      // their name, room and desired state so a recycled 0x03xx id never
+      // inherits them.
+      std::uint16_t unpaired = 0;
+      while (g_matter_undeclare_q != nullptr &&
+             xQueueReceive(g_matter_undeclare_q, &unpaired, 0) == pdTRUE) {
+        forget_matter_entities(&unpaired, 1);
       }
       // The firmware session of a Zigbee device (the chip reports the phase).
       DevOtaEvent de;

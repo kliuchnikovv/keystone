@@ -44,6 +44,7 @@
 #include <app/server/Server.h>
 #include <credentials/FabricTable.h>
 #include <esp_matter.h>
+#include <esp_matter_controller_cluster_command.h>
 #include <esp_matter_controller_subscribe_command.h>
 #include <esp_matter_controller_utils.h>
 #include <inet/IPAddress.h>
@@ -93,6 +94,15 @@ constexpr TickType_t kRetryIntervalMs = 30000;
 // task has to be there to bring it back.
 constexpr TickType_t kRetryIdleMs = 60000;
 
+// Safety valve for g_in_flight: CASE establishment times out around 35 s, so if
+// neither on_established nor on_connect_failure fired after 90 s, allow a retry.
+constexpr TickType_t kInFlightTimeoutMs = 90000;
+
+// If a node is marked subscribed but delivers no attribute reports for 10 min
+// (far beyond kMaxInterval = 60 s), force a re-subscribe using the latest
+// SRP/NVS address.
+constexpr TickType_t kStaleReportMs = 10 * 60 * 1000;
+
 // The queue between CHIP's callbacks and this module's task. A report is a
 // few bytes, and a full queue means a slow worker, not a lost subscription:
 // the next report brings the same value again.
@@ -134,6 +144,8 @@ std::atomic<bool> g_subscribed[kMaxNodes];
 // retry_task does not stack overlapping attempts (CASE timeout is ~35 s while
 // retry_task wakes every 30 s).
 std::atomic<bool> g_in_flight[kMaxNodes];
+std::atomic<TickType_t> g_in_flight_since[kMaxNodes];
+std::atomic<TickType_t> g_last_report_tick[kMaxNodes];
 
 // ---- publishing into the hub bus ---------------------------------------------------------
 
@@ -208,6 +220,10 @@ void on_attribute_report(std::uint64_t node_id, const chip::app::ConcreteDataAtt
   if (xQueueSend(g_queue, &report, 0) != pdTRUE) {
     ESP_LOGW(kTag, "attribute report dropped: the request queue is full");
   }
+  const int idx = index_of(node_id);
+  if (idx >= 0) {
+    g_last_report_tick[idx].store(xTaskGetTickCount());
+  }
 }
 
 // ---- the subscription state ------------------------------------------------------------------
@@ -239,6 +255,8 @@ void mark_subscribed(std::uint64_t node_id) {
   if (index < 0) return;
   g_subscribed[index].store(true);
   g_in_flight[index].store(false);
+  g_in_flight_since[index].store(0);
+  g_last_report_tick[index].store(xTaskGetTickCount());
 }
 
 void mark_unsubscribed(std::uint64_t node_id) {
@@ -246,6 +264,7 @@ void mark_unsubscribed(std::uint64_t node_id) {
   if (index < 0) return;
   g_subscribed[index].store(false);
   g_in_flight[index].store(false);
+  g_in_flight_since[index].store(0);
 }
 
 // ---- opening the session ----------------------------------------------------------------------
@@ -334,8 +353,8 @@ bool build_fallback_addr(std::uint64_t node_id, const std::uint8_t ipv6[16],
   return true;
 }
 
-// Subscribe to one node.
-void subscribe_node(const Node& node) {
+// Subscribe to one node. Returns true if the command was submitted to CHIP.
+bool subscribe_node(const Node& node) {
   using chip::app::AttributePathParams;
   using chip::app::EventPathParams;
   using chip::Platform::ScopedMemoryBufferWithSize;
@@ -345,7 +364,7 @@ void subscribe_node(const Node& node) {
   if (count == 0) {
     ESP_LOGW(kTag, "node 0x%016llx has no attributes to subscribe to",
              static_cast<unsigned long long>(node.node_id));
-    return;
+    return false;
   }
 
   ScopedMemoryBufferWithSize<AttributePathParams> paths;
@@ -353,7 +372,7 @@ void subscribe_node(const Node& node) {
   paths.Alloc(count);
   if (paths.Get() == nullptr) {
     ESP_LOGE(kTag, "no memory for the subscription paths");
-    return;
+    return false;
   }
   std::size_t n = 0;
   for (std::uint8_t e = 0; e < node.entity_count; ++e) {
@@ -386,7 +405,7 @@ void subscribe_node(const Node& node) {
       +on_established, +on_terminated, +on_connect_failure, /*keep_subscription=*/true);
   if (cmd == nullptr) {
     ESP_LOGE(kTag, "no memory for the subscription command");
-    return;
+    return false;
   }
   const esp_err_t err = [&] {
     esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
@@ -395,7 +414,9 @@ void subscribe_node(const Node& node) {
   if (err != ESP_OK) {
     ESP_LOGE(kTag, "cannot subscribe: %s", esp_err_to_name(err));
     mark_unsubscribed(node.node_id);
+    return false;
   }
+  return true;
 }
 
 // Open a CASE session to the node and subscribe, with the live SRP address (or
@@ -504,8 +525,12 @@ void open_and_subscribe(std::size_t slot_index, const Node& node) {
 
   if (slot_index < kMaxNodes) {
     g_in_flight[slot_index].store(true);
+    g_in_flight_since[slot_index].store(xTaskGetTickCount());
   }
-  subscribe_node(node);
+  if (!subscribe_node(node) && slot_index < kMaxNodes) {
+    g_in_flight[slot_index].store(false);
+    g_in_flight_since[slot_index].store(0);
+  }
 }
 
 // ---- the worker -------------------------------------------------------------------------------
@@ -548,8 +573,22 @@ void handle_report(const Report& report) {
     // The device marked the reading invalid (a temperature of 0x8000, say).
     // The hub's units reject it, and an invalid reading is better than a
     // wrong one.
+    ESP_LOGW(kTag, "rejected report node=0x%016llx ep=%u cluster=0x%04lx attr=0x%04lx -> hub_attr=0x%02x (kind=%u)",
+             static_cast<unsigned long long>(report.node_id),
+             static_cast<unsigned>(report.endpoint),
+             static_cast<unsigned long>(report.cluster),
+             static_cast<unsigned long>(report.path),
+             static_cast<unsigned>(match.attr),
+             static_cast<unsigned>(report.kind));
     return;
   }
+  ESP_LOGI(kTag, "report node=0x%016llx ep=%u cluster=0x%04lx attr=0x%04lx -> entity=0x%04x hub_attr=0x%02x",
+           static_cast<unsigned long long>(report.node_id),
+           static_cast<unsigned>(report.endpoint),
+           static_cast<unsigned long>(report.cluster),
+           static_cast<unsigned long>(report.path),
+           static_cast<unsigned>(match.entity_id),
+           static_cast<unsigned>(match.attr));
   publish_state(match.entity_id, match.attr, value);
 }
 
@@ -586,7 +625,29 @@ void retry_task(void* /*arg*/) {
       if (g_mu != nullptr) xSemaphoreGive(g_mu);
 
       if (s_retry_node.node_id == 0) continue;
-      if (g_subscribed[i].load() || g_in_flight[i].load()) continue;
+      const TickType_t now = xTaskGetTickCount();
+      if (g_in_flight[i].load()) {
+        const TickType_t since = g_in_flight_since[i].load();
+        if (since != 0 && (now - since) >= pdMS_TO_TICKS(kInFlightTimeoutMs)) {
+          ESP_LOGW(kTag, "subscription attempt to node 0x%016llx timed out; retrying",
+                   static_cast<unsigned long long>(s_retry_node.node_id));
+          g_in_flight[i].store(false);
+          g_in_flight_since[i].store(0);
+        } else {
+          continue;
+        }
+      }
+      if (g_subscribed[i].load()) {
+        const TickType_t last = g_last_report_tick[i].load();
+        if (last != 0 && (now - last) >= pdMS_TO_TICKS(kStaleReportMs)) {
+          ESP_LOGW(kTag, "node 0x%016llx has sent no reports for %u s; re-subscribing",
+                   static_cast<unsigned long long>(s_retry_node.node_id),
+                   static_cast<unsigned>((now - last) * portTICK_PERIOD_MS / 1000));
+          g_subscribed[i].store(false);
+        } else {
+          continue;
+        }
+      }
       retry_any = true;
       ESP_LOGI(kTag, "retrying the subscription to node 0x%016llx",
                static_cast<unsigned long long>(s_retry_node.node_id));
@@ -646,12 +707,101 @@ void remove_node(std::uint64_t node_id) {
       g_nodes[i] = Node{};
       g_subscribed[i].store(false);
       g_in_flight[i].store(false);
+      g_in_flight_since[i].store(0);
+      g_last_report_tick[i].store(0);
       ESP_LOGI(kTag, "removed Matter node 0x%016llx from subscriptions",
                static_cast<unsigned long long>(node_id));
       break;
     }
   }
   if (g_mu != nullptr) xSemaphoreGive(g_mu);
+}
+
+bool identify(std::uint64_t node_id, std::uint16_t endpoint, std::uint16_t seconds) {
+  if (!g_started || node_id == 0) return false;
+
+  chip::FabricIndex fabric = chip::kUndefinedFabricIndex;
+  {
+    esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
+    const chip::FabricTable& table = chip::Server::GetInstance().GetFabricTable();
+    for (const auto& f : table) {
+      const chip::FabricIndex index = f.GetFabricIndex();
+      if (index == chip::kUndefinedFabricIndex) continue;
+      fabric = index;
+      break;
+    }
+  }
+  if (fabric == chip::kUndefinedFabricIndex) {
+    ESP_LOGW(kTag, "identify: hub is in no fabric yet (node 0x%016llx)",
+             static_cast<unsigned long long>(node_id));
+    return false;
+  }
+  esp_matter::controller::set_fabric_index(fabric);
+
+  // If we have a live SRP address (or saved NVS address), hand it as fallback
+  // so Thread devices in .default.service.arpa. are reachable even without an
+  // active CASE session.
+  Node node_copy{};
+  bool have_node = false;
+  if (g_mu != nullptr) xSemaphoreTake(g_mu, portMAX_DELAY);
+  for (std::size_t i = 0; i < g_node_count; ++i) {
+    if (g_nodes[i].node_id == node_id) {
+      node_copy = g_nodes[i];
+      have_node = true;
+      break;
+    }
+  }
+  if (g_mu != nullptr) xSemaphoreGive(g_mu);
+
+  std::uint8_t fb_ipv6[16] = {};
+  std::uint16_t fb_port = 0;
+  bool fb_used = false;
+  if (lookup_srp(node_id, fb_ipv6, fb_port)) {
+    fb_used = true;
+  } else if (have_node && node_copy.addr_used) {
+    std::memcpy(fb_ipv6, node_copy.addr_ipv6, 16);
+    fb_port = node_copy.addr_port;
+    fb_used = true;
+  }
+  chip::AddressResolve::ResolveResult fallback;
+  const bool have_fallback = fb_used && build_fallback_addr(node_id, fb_ipv6, fb_port, fallback);
+  if (have_fallback) {
+    const chip::ScopedNodeId peer(node_id, fabric);
+    chip::Optional<chip::AddressResolve::ResolveResult> fallback_opt(fallback);
+    esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
+    auto* mgr = chip::Server::GetInstance().GetCASESessionManager();
+#if CHIP_DEVICE_CONFIG_ENABLE_AUTOMATIC_CASE_RETRIES
+    mgr->FindOrEstablishSession(peer, nullptr, nullptr, /*attemptCount=*/1, /*onRetry=*/nullptr,
+                                chip::TransportPayloadCapability::kMRPPayload, fallback_opt);
+#else
+    mgr->FindOrEstablishSession(peer, nullptr, nullptr,
+                                chip::TransportPayloadCapability::kMRPPayload, fallback_opt);
+#endif
+  }
+
+  core::matter::WritePlan plan = core::matter::to_matter_identify(seconds);
+  plan.endpoint = endpoint;
+  char json[32] = {};
+  std::snprintf(json, sizeof(json), "{\"0\":U16:%u}", static_cast<unsigned>(seconds));
+
+  esp_err_t err = ESP_FAIL;
+  {
+    esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
+    err = esp_matter::controller::send_invoke_cluster_command(
+        node_id, plan.endpoint, plan.cluster, plan.id, json);
+  }
+  if (err == ESP_OK) {
+    ESP_LOGI(kTag, "identify: sent to node 0x%016llx ep %u for %u s",
+             static_cast<unsigned long long>(node_id),
+             static_cast<unsigned>(plan.endpoint),
+             static_cast<unsigned>(seconds));
+    return true;
+  }
+  ESP_LOGW(kTag, "identify: node 0x%016llx ep %u failed: %s",
+           static_cast<unsigned long long>(node_id),
+           static_cast<unsigned>(plan.endpoint),
+           esp_err_to_name(err));
+  return false;
 }
 
 }  // namespace matter_subscription
