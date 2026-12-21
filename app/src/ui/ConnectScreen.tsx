@@ -1,6 +1,6 @@
 // The way in: find the hub, prove it is yours, remember it.
 // Same language as the room mock — panes of glass, warm accents, quiet labels.
-import { useEffect, useRef, useState, type ElementRef, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import {
   ActivityIndicator,
@@ -87,11 +87,8 @@ export function ConnectScreen({
   const [token, setToken] = useState(initial?.token ?? '');
   const [fingerprint, setFingerprint] = useState(initial?.fingerprint ?? '');
   const [touched, setTouched] = useState(false);
-  const [showToken, setShowToken] = useState(false);
-  const [showAdvanced, setShowAdvanced] = useState(false);
   const [scanningQr, setScanningQr] = useState(false);
   const [mode, setMode] = useState<Mode>(() => initialMode(initial?.url ?? ''));
-  const tokenRef = useRef<ElementRef<typeof TextInput>>(null);
 
   // Cloud mode fields
   const [cloudServer, setCloudServer] = useState('');
@@ -134,16 +131,8 @@ export function ConnectScreen({
     if (ready && !connecting) onSave(candidate);
   };
 
-  // A rejected token or certificate: reveal the manual fields and focus where the fix belongs.
-  useEffect(() => {
-    if (failure === 'token' || failure === 'certificate') {
-      setShowAdvanced(true);
-    }
-    if (failure === 'token') tokenRef.current?.focus();
-  }, [failure]);
-
   const input = [styles.input, { color: t.text, backgroundColor: t.bg, borderColor: t.border }];
-  // An address and a token are read, not read aloud: they wear the monospace face.
+  // An address is read, not read aloud: it wears the monospace face.
   const monoInput = [...input, styles.mono];
   const muted = connecting ? 0.5 : 1;
 
@@ -317,84 +306,11 @@ export function ConnectScreen({
             )}
           </Card>
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={showAdvanced ? 'Hide advanced credentials' : 'Show advanced credentials'}
-            onPress={() => setShowAdvanced((v) => !v)}
-            style={styles.advancedToggle}
-          >
-            <Text style={[styles.advancedToggleText, { color: t.muted }]}>
-              {showAdvanced ? 'Hide token & certificate ▾' : 'Enter token & certificate manually ▸'}
-            </Text>
-          </Pressable>
-
-          {showAdvanced && (
-            <>
-              <Card title="Token" icon="chip">
-                <View style={[styles.secretBox, { backgroundColor: t.bg, borderColor: t.border }]}>
-                  <TextInput
-                    ref={tokenRef}
-                    accessibilityLabel="Token"
-                    style={[styles.secret, styles.mono, { color: t.text }]}
-                    value={token}
-                    onChangeText={setToken}
-                    placeholder="at least 8 characters"
-                    placeholderTextColor={t.muted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    secureTextEntry={!showToken}
-                    editable={!connecting}
-                    onSubmitEditing={submit}
-                  />
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={showToken ? 'Hide token' : 'Show token'}
-                    onPress={() => setShowToken((s) => !s)}
-                    style={styles.eye}
-                    hitSlop={8}
-                  >
-                    <Glyph name={showToken ? 'eyeOff' : 'eye'} size={18} color={t.muted} />
-                  </Pressable>
-                </View>
-
-                {problem === 'token' && (touched || token !== '') && (
-                  <Text accessibilityRole="alert" style={[styles.err, { color: t.bad }]}>
-                    The token is at least 8 characters
-                  </Text>
-                )}
-              </Card>
-
-              {isRelay && url.trim() !== '' && (
-                <Note
-                  title="What changed for you."
-                  text="The address and the token used to be typed by hand. The app fills them in — one tap."
-                />
-              )}
-
-              {secure && mode === 'local' && (
-                <Card title="Certificate fingerprint (SHA-256)" icon="signal">
-                  <TextInput
-                    accessibilityLabel="Certificate fingerprint"
-                    style={input}
-                    value={fingerprint}
-                    onChangeText={setFingerprint}
-                    placeholder="AA:BB:CC:… as shown by `webtoken` on the hub"
-                    placeholderTextColor={t.muted}
-                    autoCapitalize="characters"
-                    autoCorrect={false}
-                    editable={!connecting}
-                  />
-                  {problem === 'fingerprint' && (touched || fingerprint !== '') && (
-                    <Text accessibilityRole="alert" style={[styles.err, { color: t.bad }]}>
-                      That is not a SHA-256 fingerprint (32 bytes of hex)
-                    </Text>
-                  )}
-                  <Text style={[styles.hint, { color: t.muted }]}>
-                    Needed when the hub uses its own certificate. Compare it with what the hub console prints. On the web, leave it empty and accept the certificate once in the browser instead.
-                  </Text>
-                </Card>
-              )}
-            </>
+          {isRelay && url.trim() !== '' && (
+            <Note
+              title="What changed for you."
+              text="The address and the token used to be typed by hand. The app fills them in — one tap."
+            />
           )}
 
           {candidate.url !== '' && isPlaintext(candidate.url) && mode === 'local' && (
@@ -634,8 +550,6 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   buttonText: { fontSize: 15, fontWeight: '600' },
-  advancedToggle: { marginTop: space.md, alignSelf: 'flex-start', paddingVertical: 6 },
-  advancedToggleText: { fontSize: 12.5, fontWeight: '600' },
   setup: { marginTop: space.md, alignItems: 'center', paddingVertical: 8 },
   setupText: { fontSize: 13, fontWeight: '600' },
   setupHint: { fontSize: 11, marginTop: 2 },
