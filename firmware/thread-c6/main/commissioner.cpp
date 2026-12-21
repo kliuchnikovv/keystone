@@ -1289,7 +1289,7 @@ void handle_identify(const Request& req) {
   plan.endpoint = node->identify_endpoint;
 
   char json[32] = {};
-  std::snprintf(json, sizeof(json), "{\"0\":U16:%u}", static_cast<unsigned>(req.seconds));
+  std::snprintf(json, sizeof(json), "{\"0:U16\":%u}", static_cast<unsigned>(req.seconds));
 
   esp_err_t err = ESP_FAIL;
   {

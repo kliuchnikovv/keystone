@@ -995,7 +995,7 @@ bool identify(std::uint64_t node_id, std::uint16_t endpoint, std::uint16_t secon
   core::matter::WritePlan plan = core::matter::to_matter_identify(seconds);
   plan.endpoint = endpoint;
   char json[32] = {};
-  std::snprintf(json, sizeof(json), "{\"0\":U16:%u}", static_cast<unsigned>(seconds));
+  std::snprintf(json, sizeof(json), "{\"0:U16\":%u}", static_cast<unsigned>(seconds));
 
   esp_err_t err = ESP_FAIL;
   {
