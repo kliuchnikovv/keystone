@@ -130,7 +130,14 @@ struct Report {
   std::uint64_t unsigned_value = 0;
 };
 
+struct IdentifyReq {
+  std::uint64_t node_id = 0;
+  std::uint16_t endpoint = 1;
+  std::uint16_t seconds = 10;
+};
+
 QueueHandle_t g_queue = nullptr;
+QueueHandle_t g_identify_q = nullptr;
 SemaphoreHandle_t g_mu = nullptr;
 core::Bus* g_bus = nullptr;
 bool g_started = false;
@@ -815,10 +822,85 @@ void handle_report(const Report& report) {
   publish_state(match.entity_id, match.attr, value);
 }
 
+void identify_impl(const IdentifyReq& req) {
+  const std::uint64_t node_id = req.node_id;
+  const std::uint16_t endpoint = req.endpoint;
+  const std::uint16_t seconds = req.seconds;
+
+  const chip::FabricIndex fabric = ensure_controller_fabric();
+  if (fabric == chip::kUndefinedFabricIndex) {
+    ESP_LOGW(kTag, "identify: controller fabric unavailable (node 0x%016llx)",
+             static_cast<unsigned long long>(node_id));
+    return;
+  }
+  esp_matter::controller::set_fabric_index(fabric);
+
+  // If we have a live SRP address (or saved NVS address), hand it as fallback
+  // so Thread devices in .default.service.arpa. are reachable even without an
+  // active CASE session. Copy only the address fields to keep stack usage tiny.
+  std::uint8_t fb_ipv6[16] = {};
+  std::uint16_t fb_port = 0;
+  bool fb_used = lookup_srp(node_id, fb_ipv6, fb_port);
+  if (!fb_used) {
+    if (g_mu != nullptr) xSemaphoreTake(g_mu, portMAX_DELAY);
+    for (std::size_t i = 0; i < g_node_count; ++i) {
+      if (g_nodes[i].node_id == node_id && g_nodes[i].addr_used) {
+        std::memcpy(fb_ipv6, g_nodes[i].addr_ipv6, 16);
+        fb_port = g_nodes[i].addr_port;
+        fb_used = true;
+        break;
+      }
+    }
+    if (g_mu != nullptr) xSemaphoreGive(g_mu);
+  }
+  chip::AddressResolve::ResolveResult fallback;
+  const bool have_fallback = fb_used && build_fallback_addr(node_id, fb_ipv6, fb_port, fallback);
+  if (have_fallback) {
+    const chip::ScopedNodeId peer(node_id, fabric);
+    chip::Optional<chip::AddressResolve::ResolveResult> fallback_opt(fallback);
+    esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
+    auto* mgr = chip::Server::GetInstance().GetCASESessionManager();
+#if CHIP_DEVICE_CONFIG_ENABLE_AUTOMATIC_CASE_RETRIES
+    mgr->FindOrEstablishSession(peer, nullptr, nullptr, /*attemptCount=*/1, /*onRetry=*/nullptr,
+                                chip::TransportPayloadCapability::kMRPPayload, fallback_opt);
+#else
+    mgr->FindOrEstablishSession(peer, nullptr, nullptr,
+                                chip::TransportPayloadCapability::kMRPPayload, fallback_opt);
+#endif
+  }
+
+  core::matter::WritePlan plan = core::matter::to_matter_identify(seconds);
+  plan.endpoint = endpoint;
+  char json[32] = {};
+  std::snprintf(json, sizeof(json), "{\"0:U16\":%u}", static_cast<unsigned>(seconds));
+
+  esp_err_t err = ESP_FAIL;
+  {
+    esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
+    err = esp_matter::controller::send_invoke_cluster_command(
+        node_id, plan.endpoint, plan.cluster, plan.id, json);
+  }
+  if (err == ESP_OK) {
+    ESP_LOGI(kTag, "identify: sent to node 0x%016llx ep %u for %u s",
+             static_cast<unsigned long long>(node_id),
+             static_cast<unsigned>(plan.endpoint),
+             static_cast<unsigned>(seconds));
+  } else {
+    ESP_LOGW(kTag, "identify: node 0x%016llx ep %u failed: %s",
+             static_cast<unsigned long long>(node_id),
+             static_cast<unsigned>(plan.endpoint),
+             esp_err_to_name(err));
+  }
+}
+
 void worker_task(void* /*arg*/) {
   for (;;) {
+    IdentifyReq ireq;
+    while (g_identify_q != nullptr && xQueueReceive(g_identify_q, &ireq, 0) == pdTRUE) {
+      identify_impl(ireq);
+    }
     Report report;
-    if (xQueueReceive(g_queue, &report, portMAX_DELAY) == pdTRUE) {
+    if (xQueueReceive(g_queue, &report, pdMS_TO_TICKS(100)) == pdTRUE) {
       handle_report(report);
     }
   }
@@ -899,11 +981,12 @@ std::size_t start(core::Bus* bus, const Node* nodes, std::size_t count) {
   std::memcpy(g_nodes, nodes, sizeof(Node) * g_node_count);
 
   g_queue = xQueueCreate(kQueueLength, sizeof(Report));
-  if (g_queue == nullptr) {
-    ESP_LOGE(kTag, "no memory for the report queue");
+  g_identify_q = xQueueCreate(4, sizeof(IdentifyReq));
+  if (g_queue == nullptr || g_identify_q == nullptr) {
+    ESP_LOGE(kTag, "no memory for the subscription queues");
     return 0;
   }
-  if (xTaskCreate(worker_task, "matter_sub", 3072, nullptr, 4, nullptr) != pdPASS) {
+  if (xTaskCreate(worker_task, "matter_sub", 6144, nullptr, 4, nullptr) != pdPASS) {
     ESP_LOGE(kTag, "could not create the subscription worker");
     return 0;
   }
@@ -941,80 +1024,14 @@ void remove_node(std::uint64_t node_id) {
 }
 
 bool identify(std::uint64_t node_id, std::uint16_t endpoint, std::uint16_t seconds) {
-  if (!g_started || node_id == 0) return false;
-
-  const chip::FabricIndex fabric = ensure_controller_fabric();
-  if (fabric == chip::kUndefinedFabricIndex) {
-    ESP_LOGW(kTag, "identify: controller fabric unavailable (node 0x%016llx)",
+  if (!g_started || node_id == 0 || g_identify_q == nullptr) return false;
+  const IdentifyReq req{node_id, endpoint, seconds};
+  if (xQueueSend(g_identify_q, &req, 0) != pdTRUE) {
+    ESP_LOGW(kTag, "identify: queue full for node 0x%016llx",
              static_cast<unsigned long long>(node_id));
     return false;
   }
-  esp_matter::controller::set_fabric_index(fabric);
-
-  // If we have a live SRP address (or saved NVS address), hand it as fallback
-  // so Thread devices in .default.service.arpa. are reachable even without an
-  // active CASE session.
-  Node node_copy{};
-  bool have_node = false;
-  if (g_mu != nullptr) xSemaphoreTake(g_mu, portMAX_DELAY);
-  for (std::size_t i = 0; i < g_node_count; ++i) {
-    if (g_nodes[i].node_id == node_id) {
-      node_copy = g_nodes[i];
-      have_node = true;
-      break;
-    }
-  }
-  if (g_mu != nullptr) xSemaphoreGive(g_mu);
-
-  std::uint8_t fb_ipv6[16] = {};
-  std::uint16_t fb_port = 0;
-  bool fb_used = false;
-  if (lookup_srp(node_id, fb_ipv6, fb_port)) {
-    fb_used = true;
-  } else if (have_node && node_copy.addr_used) {
-    std::memcpy(fb_ipv6, node_copy.addr_ipv6, 16);
-    fb_port = node_copy.addr_port;
-    fb_used = true;
-  }
-  chip::AddressResolve::ResolveResult fallback;
-  const bool have_fallback = fb_used && build_fallback_addr(node_id, fb_ipv6, fb_port, fallback);
-  if (have_fallback) {
-    const chip::ScopedNodeId peer(node_id, fabric);
-    chip::Optional<chip::AddressResolve::ResolveResult> fallback_opt(fallback);
-    esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
-    auto* mgr = chip::Server::GetInstance().GetCASESessionManager();
-#if CHIP_DEVICE_CONFIG_ENABLE_AUTOMATIC_CASE_RETRIES
-    mgr->FindOrEstablishSession(peer, nullptr, nullptr, /*attemptCount=*/1, /*onRetry=*/nullptr,
-                                chip::TransportPayloadCapability::kMRPPayload, fallback_opt);
-#else
-    mgr->FindOrEstablishSession(peer, nullptr, nullptr,
-                                chip::TransportPayloadCapability::kMRPPayload, fallback_opt);
-#endif
-  }
-
-  core::matter::WritePlan plan = core::matter::to_matter_identify(seconds);
-  plan.endpoint = endpoint;
-  char json[32] = {};
-  std::snprintf(json, sizeof(json), "{\"0:U16\":%u}", static_cast<unsigned>(seconds));
-
-  esp_err_t err = ESP_FAIL;
-  {
-    esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
-    err = esp_matter::controller::send_invoke_cluster_command(
-        node_id, plan.endpoint, plan.cluster, plan.id, json);
-  }
-  if (err == ESP_OK) {
-    ESP_LOGI(kTag, "identify: sent to node 0x%016llx ep %u for %u s",
-             static_cast<unsigned long long>(node_id),
-             static_cast<unsigned>(plan.endpoint),
-             static_cast<unsigned>(seconds));
-    return true;
-  }
-  ESP_LOGW(kTag, "identify: node 0x%016llx ep %u failed: %s",
-           static_cast<unsigned long long>(node_id),
-           static_cast<unsigned>(plan.endpoint),
-           esp_err_to_name(err));
-  return false;
+  return true;
 }
 
 }  // namespace matter_subscription
