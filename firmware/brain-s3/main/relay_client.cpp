@@ -7,6 +7,7 @@
 #include "esp_attr.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
@@ -532,9 +533,22 @@ bool configure(const char* url, const char* secret) {
       from_baked = true;
     }
   }
+  bool generated = false;
   if (sec[0] == '\0') {
-    nvs_close(h);
-    return false;
+    // No secret in NVS and none baked into the firmware: generate a random
+    // 256-bit secret so the hub can self-register on a TOFU-enabled relay
+    // without asking the end user for a secret.
+    std::uint8_t rnd[32] = {};
+    esp_fill_random(rnd, sizeof(rnd));
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (std::size_t i = 0; i < sizeof(rnd) && i * 2 + 1 < sizeof(sec); ++i) {
+      sec[i * 2] = kHex[(rnd[i] >> 4) & 0x0F];
+      sec[i * 2 + 1] = kHex[rnd[i] & 0x0F];
+    }
+    sec[sizeof(rnd) * 2] = '\0';
+    generated = true;
+    from_baked = false;
+    ESP_LOGI(kTag, "generated random relay secret (TOFU)");
   }
   if (std::strlen(url) >= sizeof(g_url)) {
     nvs_close(h);
@@ -543,6 +557,8 @@ bool configure(const char* url, const char* secret) {
   nvs_set_str(h, "relay_url", url);
   if (manual) {
     nvs_set_str(h, "relay_sec", secret);
+  } else if (generated) {
+    nvs_set_str(h, "relay_sec", sec);
   } else if (from_baked) {
     // The baked secret stays where it is: in the firmware image.
     nvs_erase_key(h, "relay_sec");

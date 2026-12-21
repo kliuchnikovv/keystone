@@ -16,10 +16,15 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -133,6 +138,9 @@ type relay struct {
 	secret         string
 	master         string
 	hubSecrets     map[string]string
+	tofuEnabled    bool
+	tofuFile       string
+	tofuSecrets    map[string]string
 	statusToken    string
 	allowedOrigins []string
 	maxClients     int
@@ -147,6 +155,7 @@ func newRelay(secret, statusToken string, allowedOrigins []string, maxClients, m
 	return &relay{
 		secret:         secret,
 		hubSecrets:     map[string]string{},
+		tofuSecrets:    map[string]string{},
 		statusToken:    statusToken,
 		allowedOrigins: allowedOrigins,
 		maxClients:     maxClients,
@@ -154,6 +163,48 @@ func newRelay(secret, statusToken string, allowedOrigins []string, maxClients, m
 		limiter:        NewAuthLimiter(AuthFailures, AuthWindow, AuthBlock),
 		hubs:           make(map[string]*hub),
 	}
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// enableTOFU turns on trust-on-first-use registration for hubs that generate their
+// own random secret (>=16 chars). If path is non-empty, claims are loaded from
+// and persisted to that JSON file.
+func (r *relay) enableTOFU(path string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.tofuEnabled = true
+	r.tofuFile = path
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	loaded := map[string]string{}
+	if err := json.Unmarshal(raw, &loaded); err == nil {
+		r.tofuSecrets = loaded
+	}
+}
+
+// saveTOFULocked persists tofuSecrets atomically. Caller holds r.mu.
+func (r *relay) saveTOFULocked() {
+	if r.tofuFile == "" {
+		return
+	}
+	data, err := json.MarshalIndent(r.tofuSecrets, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := r.tofuFile + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, r.tofuFile)
 }
 
 // setHubSecrets gives some hubs a secret of their own.
@@ -184,9 +235,29 @@ func (r *relay) secretFor(hubID string) (string, bool) {
 }
 
 // secretMatches checks what a hub presented against the secret that belongs to it.
+// When TOFU is enabled and no explicit per-hub/master/shared secret matched, a new
+// hubID may claim itself on first connect with a secret of at least 16 characters.
 func (r *relay) secretMatches(hubID, presented string) bool {
-	expected, ok := r.secretFor(hubID)
-	return ok && SecretMatches(presented, expected)
+	if expected, ok := r.secretFor(hubID); ok && SecretMatches(presented, expected) {
+		return true
+	}
+	if !r.tofuEnabled || len(presented) < 16 {
+		return false
+	}
+	hash := sha256Hex(presented)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if stored, exists := r.tofuSecrets[hubID]; exists {
+		return subtle.ConstantTimeCompare([]byte(stored), []byte(hash)) == 1
+	}
+	if len(r.tofuSecrets) >= r.maxHubs {
+		r.log("tofu", fmt.Sprintf("refused %s: max hubs (%d) reached", hubID, r.maxHubs))
+		return false
+	}
+	r.tofuSecrets[hubID] = hash
+	r.saveTOFULocked()
+	r.log("tofu", fmt.Sprintf("registered hub %s (%d/%d)", hubID, len(r.tofuSecrets), r.maxHubs))
+	return true
 }
 
 func (r *relay) log(tag, msg string) {

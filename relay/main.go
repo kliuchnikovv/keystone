@@ -65,12 +65,14 @@ func main() {
 	master := os.Getenv("RELAY_MASTER_SECRET")
 	// Some hubs have a secret of their own, given as a pair.
 	hubSecrets := ParseHubSecrets(os.Getenv("RELAY_HUB_SECRETS"))
-	if sec == "" && master == "" && len(hubSecrets) == 0 {
+	tofu := os.Getenv("RELAY_TOFU") == "1" || strings.EqualFold(os.Getenv("RELAY_TOFU"), "true")
+	tofuFile := os.Getenv("RELAY_TOFU_FILE")
+	if sec == "" && master == "" && len(hubSecrets) == 0 && !tofu {
 		fmt.Fprintln(os.Stderr,
 			"relay: no secret at all. Set RELAY_MASTER_SECRET (the relay derives every "+
-				"hub's secret from it), RELAY_SECRET (one secret for every hub) or "+
-				"RELAY_HUB_SECRETS (\"id:secret,...\", one pair per hub) - without one, "+
-				"anybody could register a tunnel under your hub id.")
+				"hub's secret from it), RELAY_SECRET (one secret for every hub), "+
+				"RELAY_HUB_SECRETS (\"id:secret,...\", one pair per hub) or RELAY_TOFU=1 "+
+				"(trust-on-first-use per hub).")
 		os.Exit(2)
 	}
 	if len(sec) < 16 && sec != "" {
@@ -84,6 +86,14 @@ func main() {
 	r := newRelay(sec, statusToken, origins, *maxClients, *maxHubs)
 	r.setMaster(master)
 	r.setHubSecrets(hubSecrets)
+	if tofu {
+		r.enableTOFU(tofuFile)
+		if tofuFile != "" {
+			r.log("relay", "TOFU: enabled (persisted to "+tofuFile+")")
+		} else {
+			r.log("relay", "TOFU: enabled (in-memory)")
+		}
+	}
 
 	srv := &http.Server{
 		Addr:              fmt.Sprintf("0.0.0.0:%d", listenPort),

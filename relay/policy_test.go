@@ -264,3 +264,27 @@ func contains(haystack, needle string) bool {
 		return false
 	})()
 }
+
+func TestTOFURegistration(t *testing.T) {
+	r := newRelay("", "", nil, 3, 2)
+	r.enableTOFU("")
+
+	if r.secretMatches("hub-a", "short") {
+		t.Fatalf("expected short secret to be rejected")
+	}
+	if !r.secretMatches("hub-a", "0123456789abcdef0123456789abcdef") {
+		t.Fatalf("expected first TOFU registration to succeed")
+	}
+	if !r.secretMatches("hub-a", "0123456789abcdef0123456789abcdef") {
+		t.Fatalf("expected reconnect with same secret to succeed")
+	}
+	if r.secretMatches("hub-a", "fedcba9876543210fedcba9876543210") {
+		t.Fatalf("expected wrong secret for claimed hub to fail")
+	}
+	if !r.secretMatches("hub-b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+		t.Fatalf("expected second hub within maxHubs to succeed")
+	}
+	if r.secretMatches("hub-c", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") {
+		t.Fatalf("expected third hub beyond maxHubs=2 to be rejected")
+	}
+}
