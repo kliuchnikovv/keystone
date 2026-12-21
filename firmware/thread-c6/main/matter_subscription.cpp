@@ -42,14 +42,21 @@
 
 #include <app/CASESessionManager.h>
 #include <app/server/Server.h>
+#include <credentials/CHIPCert.h>
 #include <credentials/FabricTable.h>
+#include <credentials/GroupDataProvider.h>
+#include <crypto/CHIPCryptoPAL.h>
 #include <esp_matter.h>
 #include <esp_matter_controller_cluster_command.h>
 #include <esp_matter_controller_subscribe_command.h>
 #include <esp_matter_controller_utils.h>
 #include <inet/IPAddress.h>
+#include <lib/asn1/ASN1.h>
 #include <lib/core/TLVReader.h>
 #include <lib/support/CHIPMem.h>
+#include <lib/support/PersistentStorageMacros.h>
+#include <lib/support/ScopedMemoryBuffer.h>
+#include <lib/support/TestGroupData.h>
 #include <transport/raw/PeerAddress.h>
 
 #include <atomic>
@@ -187,45 +194,6 @@ void publish_state(std::uint16_t entity, std::uint8_t attr, const hubproto::Valu
 // host tests cover. It takes the node's entities with their hub ids, which is
 // exactly the shape this module keeps them in.
 
-// ---- the CHIP callback ------------------------------------------------------------------------
-
-// The report arrives on CHIP's own task. It is decoded here — the TLV reader
-// dies with the callback — and handed to the worker through the queue.
-void on_attribute_report(std::uint64_t node_id, const chip::app::ConcreteDataAttributePath& path,
-                         chip::TLV::TLVReader* data, const chip::app::StatusIB& status) {
-  if (data == nullptr || status.ToChipError() != CHIP_NO_ERROR) return;
-
-  Report report;
-  report.node_id = node_id;
-  report.endpoint = path.mEndpointId;
-  report.cluster = path.mClusterId;
-  report.path = path.mAttributeId;
-
-  const chip::TLV::TLVType type = data->GetType();
-  if (type == chip::TLV::kTLVType_Boolean) {
-    report.kind = 1;
-    if (data->Get(report.boolean) != CHIP_NO_ERROR) return;
-  } else if (type == chip::TLV::kTLVType_SignedInteger) {
-    report.kind = 2;
-    if (data->Get(report.signed_value) != CHIP_NO_ERROR) return;
-  } else if (type == chip::TLV::kTLVType_UnsignedInteger) {
-    report.kind = 3;
-    if (data->Get(report.unsigned_value) != CHIP_NO_ERROR) return;
-  } else {
-    // A string, a list, an enum8 that came as something else: nothing the
-    // hub models.
-    return;
-  }
-
-  if (xQueueSend(g_queue, &report, 0) != pdTRUE) {
-    ESP_LOGW(kTag, "attribute report dropped: the request queue is full");
-  }
-  const int idx = index_of(node_id);
-  if (idx >= 0) {
-    g_last_report_tick[idx].store(xTaskGetTickCount());
-  }
-}
-
 // ---- the subscription state ------------------------------------------------------------------
 //
 // A Matter sensor is sleepy: it answers a DNS-SD query minutes later, so the
@@ -265,6 +233,282 @@ void mark_unsubscribed(std::uint64_t node_id) {
   g_subscribed[index].store(false);
   g_in_flight[index].store(false);
   g_in_flight_since[index].store(0);
+}
+
+// ---- the CHIP callback ------------------------------------------------------------------------
+
+// The report arrives on CHIP's own task. It is decoded here — the TLV reader
+// dies with the callback — and handed to the worker through the queue.
+void on_attribute_report(std::uint64_t node_id, const chip::app::ConcreteDataAttributePath& path,
+                         chip::TLV::TLVReader* data, const chip::app::StatusIB& status) {
+  if (data == nullptr || status.ToChipError() != CHIP_NO_ERROR) return;
+
+  Report report;
+  report.node_id = node_id;
+  report.endpoint = path.mEndpointId;
+  report.cluster = path.mClusterId;
+  report.path = path.mAttributeId;
+
+  const chip::TLV::TLVType type = data->GetType();
+  if (type == chip::TLV::kTLVType_Boolean) {
+    report.kind = 1;
+    if (data->Get(report.boolean) != CHIP_NO_ERROR) return;
+  } else if (type == chip::TLV::kTLVType_SignedInteger) {
+    report.kind = 2;
+    if (data->Get(report.signed_value) != CHIP_NO_ERROR) return;
+  } else if (type == chip::TLV::kTLVType_UnsignedInteger) {
+    report.kind = 3;
+    if (data->Get(report.unsigned_value) != CHIP_NO_ERROR) return;
+  } else {
+    // A string, a list, an enum8 that came as something else: nothing the
+    // hub models.
+    return;
+  }
+
+  if (xQueueSend(g_queue, &report, 0) != pdTRUE) {
+    ESP_LOGW(kTag, "attribute report dropped: the request queue is full");
+  }
+  const int idx = index_of(node_id);
+  if (idx >= 0) {
+    g_last_report_tick[idx].store(xTaskGetTickCount());
+  }
+}
+
+// ---- controller fabric in the server image ----------------------------------------------------
+//
+// Devices commissioned by this hub belong to the commissioner's fabric
+// (FabricId = 1, NodeId = 112233 — see commissioner_mode.cpp), NOT to any
+// external admin fabric (Apple Home, Home Assistant, ...) that the Matter
+// Bridge accessory joined.
+//
+// In esp-matter, setup_commissioner() adds that fabric with an ephemeral
+// operational keypair (AddNewPendingFabricWithProvidedOpKey), so its private
+// key is not persisted in OperationalKeystore; after rebooting into the server
+// image, chip::Server's FabricTable only has the external admin fabrics.
+//
+// The commissioner's Root CA / ICA cert and ICA keypair *are* persisted in the
+// shared chip-kvs NVS by ExampleOperationalCredentialsIssuer. So we load them
+// here, issue a fresh operational NOC for (kControllerFabricId, kControllerNodeId),
+// install it into Server::GetFabricTable() with AdvertiseIdentity::No (so the
+// bridge does not advertise an extra mDNS identity), and configure its default
+// IPK so CASE Sigma1/Sigma2 matches the commissioned devices.
+constexpr chip::NodeId kControllerNodeId = 112233;
+constexpr chip::FabricId kControllerFabricId = 1;
+constexpr std::uint16_t kControllerVendorId = 0xFFF1;
+std::atomic<chip::FabricIndex> g_controller_fabric{chip::kUndefinedFabricIndex};
+
+chip::FabricIndex init_controller_fabric_impl() {
+
+  esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
+  auto& server = chip::Server::GetInstance();
+  chip::FabricTable& table = server.GetFabricTable();
+  chip::PersistentStorageDelegate& storage = server.GetPersistentStorage();
+
+  // Read the commissioner's persisted RCAC, ICAC (DER X.509) and ICA keypair.
+  chip::Platform::ScopedMemoryBuffer<std::uint8_t> rcac_der;
+  chip::Platform::ScopedMemoryBuffer<std::uint8_t> icac_der;
+  chip::Platform::ScopedMemoryBuffer<std::uint8_t> noc_der;
+  chip::Platform::ScopedMemoryBuffer<std::uint8_t> rcac_tlv;
+  chip::Platform::ScopedMemoryBuffer<std::uint8_t> icac_tlv;
+  chip::Platform::ScopedMemoryBuffer<std::uint8_t> noc_tlv;
+  if (!rcac_der.Alloc(chip::Credentials::kMaxDERCertLength) ||
+      !icac_der.Alloc(chip::Credentials::kMaxDERCertLength) ||
+      !noc_der.Alloc(chip::Credentials::kMaxDERCertLength) ||
+      !rcac_tlv.Alloc(chip::Credentials::kMaxCHIPCertLength) ||
+      !icac_tlv.Alloc(chip::Credentials::kMaxCHIPCertLength) ||
+      !noc_tlv.Alloc(chip::Credentials::kMaxCHIPCertLength)) {
+    ESP_LOGE(kTag, "controller fabric: out of memory for cert buffers");
+    return chip::kUndefinedFabricIndex;
+  }
+
+  constexpr char kRcacKey[] = "ExampleCARootCert";
+  constexpr char kIcacKey[] = "ExampleCAIntermediateCert";
+  constexpr char kIcaKeypairKey[] = "ExampleOpCredsICAKey";
+
+  std::uint16_t rcac_der_len = chip::Credentials::kMaxDERCertLength;
+  std::uint16_t icac_der_len = chip::Credentials::kMaxDERCertLength;
+  CHIP_ERROR err = CHIP_NO_ERROR;
+  PERSISTENT_KEY_OP(static_cast<std::uint64_t>(0), kRcacKey, key,
+                    err = storage.SyncGetKeyValue(key, rcac_der.Get(), rcac_der_len));
+  if (err != CHIP_NO_ERROR) {
+    ESP_LOGW(kTag, "controller fabric: no persisted RCAC in NVS (%s)", chip::ErrorStr(err));
+    return chip::kUndefinedFabricIndex;
+  }
+  PERSISTENT_KEY_OP(static_cast<std::uint64_t>(0), kIcacKey, key,
+                    err = storage.SyncGetKeyValue(key, icac_der.Get(), icac_der_len));
+  if (err != CHIP_NO_ERROR) {
+    ESP_LOGW(kTag, "controller fabric: no persisted ICAC in NVS (%s)", chip::ErrorStr(err));
+    return chip::kUndefinedFabricIndex;
+  }
+
+  chip::Crypto::P256SerializedKeypair serialized_ica;
+  std::uint16_t ica_key_len = static_cast<std::uint16_t>(serialized_ica.Capacity());
+  PERSISTENT_KEY_OP(static_cast<std::uint64_t>(0), kIcaKeypairKey, key,
+                    err = storage.SyncGetKeyValue(key, serialized_ica.Bytes(), ica_key_len));
+  if (err != CHIP_NO_ERROR || serialized_ica.SetLength(ica_key_len) != CHIP_NO_ERROR) {
+    ESP_LOGW(kTag, "controller fabric: no persisted ICA key in NVS (%s)", chip::ErrorStr(err));
+    return chip::kUndefinedFabricIndex;
+  }
+
+  chip::Crypto::P256Keypair ica_key;
+  err = ica_key.Deserialize(serialized_ica);
+  if (err != CHIP_NO_ERROR) {
+    ESP_LOGE(kTag, "controller fabric: cannot deserialize ICA key (%s)", chip::ErrorStr(err));
+    return chip::kUndefinedFabricIndex;
+  }
+
+  chip::Crypto::P256Keypair op_key;
+  err = op_key.Initialize(chip::Crypto::ECPKeyTarget::ECDSA);
+  if (err != CHIP_NO_ERROR) {
+    ESP_LOGE(kTag, "controller fabric: cannot generate operational key (%s)", chip::ErrorStr(err));
+    return chip::kUndefinedFabricIndex;
+  }
+
+  chip::Credentials::ChipDN icac_dn;
+  const chip::ByteSpan rcac_der_span(rcac_der.Get(), rcac_der_len);
+  const chip::ByteSpan icac_der_span(icac_der.Get(), icac_der_len);
+  err = chip::Credentials::ExtractSubjectDNFromX509Cert(icac_der_span, icac_dn);
+  if (err != CHIP_NO_ERROR) {
+    ESP_LOGE(kTag, "controller fabric: bad ICAC DN (%s)", chip::ErrorStr(err));
+    return chip::kUndefinedFabricIndex;
+  }
+
+  chip::Credentials::ChipDN noc_dn;
+  err = noc_dn.AddAttribute_MatterFabricId(kControllerFabricId);
+  if (err == CHIP_NO_ERROR) err = noc_dn.AddAttribute_MatterNodeId(kControllerNodeId);
+  if (err != CHIP_NO_ERROR) {
+    ESP_LOGE(kTag, "controller fabric: cannot build NOC DN (%s)", chip::ErrorStr(err));
+    return chip::kUndefinedFabricIndex;
+  }
+
+  chip::ASN1::ASN1UniversalTime effective{};
+  effective.Year = 2021;
+  effective.Month = 1;
+  effective.Day = 1;
+  std::uint32_t now_epoch = 0;
+  constexpr std::uint32_t kValiditySec = 365u * 24u * 60u * 60u * 10u;
+  err = chip::Credentials::ASN1ToChipEpochTime(effective, now_epoch);
+  if (err != CHIP_NO_ERROR) {
+    ESP_LOGE(kTag, "controller fabric: epoch time failed (%s)", chip::ErrorStr(err));
+    return chip::kUndefinedFabricIndex;
+  }
+
+  chip::MutableByteSpan noc_der_span(noc_der.Get(), chip::Credentials::kMaxDERCertLength);
+  chip::Credentials::X509CertRequestParams noc_req = {
+      /*SerialNumber=*/1, now_epoch, now_epoch + kValiditySec, noc_dn, icac_dn};
+  err = chip::Credentials::NewNodeOperationalX509Cert(noc_req, op_key.Pubkey(), ica_key,
+                                                      noc_der_span);
+  if (err != CHIP_NO_ERROR) {
+    ESP_LOGE(kTag, "controller fabric: cannot sign NOC (%s)", chip::ErrorStr(err));
+    return chip::kUndefinedFabricIndex;
+  }
+
+  chip::MutableByteSpan rcac_tlv_span(rcac_tlv.Get(), chip::Credentials::kMaxCHIPCertLength);
+  chip::MutableByteSpan icac_tlv_span(icac_tlv.Get(), chip::Credentials::kMaxCHIPCertLength);
+  chip::MutableByteSpan noc_tlv_span(noc_tlv.Get(), chip::Credentials::kMaxCHIPCertLength);
+  if ((err = chip::Credentials::ConvertX509CertToChipCert(rcac_der_span, rcac_tlv_span)) !=
+          CHIP_NO_ERROR ||
+      (err = chip::Credentials::ConvertX509CertToChipCert(icac_der_span, icac_tlv_span)) !=
+          CHIP_NO_ERROR ||
+      (err = chip::Credentials::ConvertX509CertToChipCert(noc_der_span, noc_tlv_span)) !=
+          CHIP_NO_ERROR) {
+    ESP_LOGE(kTag, "controller fabric: X509->CHIP cert conversion failed (%s)",
+             chip::ErrorStr(err));
+    return chip::kUndefinedFabricIndex;
+  }
+
+  chip::Credentials::P256PublicKeySpan root_pub_span;
+  err = chip::Credentials::ExtractPublicKeyFromChipCert(rcac_tlv_span, root_pub_span);
+  if (err != CHIP_NO_ERROR) {
+    ESP_LOGE(kTag, "controller fabric: cannot extract root pubkey (%s)", chip::ErrorStr(err));
+    return chip::kUndefinedFabricIndex;
+  }
+  chip::Crypto::P256PublicKey root_pub(root_pub_span);
+
+  const chip::FabricInfo* existing = table.FindFabric(root_pub, kControllerFabricId);
+  chip::FabricIndex fabric_index = chip::kUndefinedFabricIndex;
+  if (existing != nullptr) {
+    fabric_index = existing->GetFabricIndex();
+    err = table.UpdatePendingFabricWithProvidedOpKey(
+        fabric_index, noc_tlv_span, icac_tlv_span, &op_key,
+        /*isExistingOpKeyExternallyOwned=*/false,
+        chip::FabricTable::AdvertiseIdentity::No);
+  } else {
+    err = table.AddNewPendingTrustedRootCert(rcac_tlv_span);
+    if (err == CHIP_NO_ERROR) {
+      err = table.AddNewPendingFabricWithProvidedOpKey(
+          noc_tlv_span, icac_tlv_span, kControllerVendorId, &op_key,
+          /*isExistingOpKeyExternallyOwned=*/false, &fabric_index,
+          chip::FabricTable::AdvertiseIdentity::No);
+    }
+  }
+  if (err == CHIP_NO_ERROR) {
+    err = table.CommitPendingFabricData();
+  } else {
+    table.RevertPendingFabricData();
+  }
+  if (err != CHIP_NO_ERROR || fabric_index == chip::kUndefinedFabricIndex) {
+    ESP_LOGE(kTag, "controller fabric: cannot install into FabricTable (%s)", chip::ErrorStr(err));
+    return chip::kUndefinedFabricIndex;
+  }
+
+  // Install the commissioner's default IPK for this fabric so CASE DestinationID
+  // matches what the commissioned devices hold.
+  const chip::FabricInfo* info = table.FindFabricWithIndex(fabric_index);
+  if (info != nullptr) {
+    std::uint8_t cfid_bytes[sizeof(std::uint64_t)] = {};
+    chip::MutableByteSpan cfid_span(cfid_bytes);
+    if (info->GetCompressedFabricIdBytes(cfid_span) == CHIP_NO_ERROR) {
+      auto* gdp = chip::Credentials::GetGroupDataProvider();
+      if (gdp != nullptr) {
+        const CHIP_ERROR ipk_err = chip::Credentials::SetSingleIpkEpochKey(
+            gdp, fabric_index, chip::GroupTesting::DefaultIpkValue::GetDefaultIpk(), cfid_span);
+        if (ipk_err != CHIP_NO_ERROR) {
+          ESP_LOGW(kTag, "controller fabric: SetSingleIpkEpochKey failed (%s)",
+                   chip::ErrorStr(ipk_err));
+        }
+      }
+    }
+    ESP_LOGI(kTag, "controller fabric ready: index=%u compressed=0x%016llx fabric=%llu node=%llu",
+             static_cast<unsigned>(fabric_index),
+             static_cast<unsigned long long>(info->GetCompressedFabricId()),
+             static_cast<unsigned long long>(info->GetFabricId()),
+             static_cast<unsigned long long>(info->GetNodeId()));
+  }
+
+  g_controller_fabric.store(fabric_index);
+  return fabric_index;
+}
+
+// Run init_controller_fabric_impl() on a temporary task with an 8 KB stack
+// (ECDSA signing + X.509/CHIP cert conversion + FabricTable commit exceed the
+// 3 KB stack of retry_task / main_task), then free the stack immediately.
+chip::FabricIndex ensure_controller_fabric() {
+  const chip::FabricIndex cached = g_controller_fabric.load();
+  if (cached != chip::kUndefinedFabricIndex) return cached;
+
+  struct Ctx {
+    SemaphoreHandle_t done = nullptr;
+    chip::FabricIndex result = chip::kUndefinedFabricIndex;
+  };
+  Ctx ctx;
+  ctx.done = xSemaphoreCreateBinary();
+  if (ctx.done == nullptr) return chip::kUndefinedFabricIndex;
+
+  auto runner = [](void* arg) {
+    auto* c = static_cast<Ctx*>(arg);
+    c->result = init_controller_fabric_impl();
+    xSemaphoreGive(c->done);
+    vTaskDelete(nullptr);
+  };
+  if (xTaskCreate(runner, "matter_fab", 8192, &ctx, 4, nullptr) != pdPASS) {
+    vSemaphoreDelete(ctx.done);
+    ESP_LOGE(kTag, "controller fabric: cannot spawn init task");
+    return chip::kUndefinedFabricIndex;
+  }
+  xSemaphoreTake(ctx.done, portMAX_DELAY);
+  vSemaphoreDelete(ctx.done);
+  return ctx.result;
 }
 
 // ---- opening the session ----------------------------------------------------------------------
@@ -454,38 +698,17 @@ void open_and_subscribe(std::size_t slot_index, const Node& node) {
              static_cast<unsigned>(fb_port));
   }
 
-  // The fabric index: the fabric the device was commissioned into. The
-  // commissioner added it to fabric 1, and the server image runs in the same
-  // fabric — it is the hub's accessory, and both images keep their fabric in
-  // the same NVS.
-  //
-  // The index is read from the running server's fabric table and then handed
-  // to esp_matter::controller::set_fabric_index(). That call is not optional:
-  // the SDK's subscribe_command asks the CASE manager for a session with
-  // `ScopedNodeId(node_id, get_fabric_index())`, and get_fabric_index() is
-  // whatever set_fabric_index() was told. Without the call it stays 0
-  // (kUndefinedFabricIndex) and the session is refused with
-  // CHIP_ERROR_INVALID_FABRIC_INDEX — the very first version of this code did
-  // exactly that.
-  chip::FabricIndex fabric = chip::kUndefinedFabricIndex;
-  {
-    esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
-    const chip::FabricTable& table = chip::Server::GetInstance().GetFabricTable();
-    for (const auto& f : table) {
-      const chip::FabricIndex index = f.GetFabricIndex();
-      if (index == chip::kUndefinedFabricIndex) continue;
-      fabric = index;
-      break;
-    }
-  }
+  // Use the hub's own controller fabric (FabricId = 1, NodeId = 112233) — NOT
+  // the first fabric in Server::GetFabricTable(), which belongs to an external
+  // admin (Apple Home / Home Assistant) that the commissioned sensor does not
+  // trust (NoSharedTrustRoots / CHIP:0xC9).
+  const chip::FabricIndex fabric = ensure_controller_fabric();
   if (fabric == chip::kUndefinedFabricIndex) {
-    // No fabric at all: the server image has not been added to one yet (the
-    // phone in Apple Home has not done its part). There is nothing to talk to.
-    ESP_LOGW(kTag, "this hub is in no fabric yet: cannot reach node 0x%016llx",
+    ESP_LOGW(kTag, "controller fabric unavailable: cannot reach node 0x%016llx",
              static_cast<unsigned long long>(node.node_id));
     return;
   }
-  // Tell the controller's command layer which fabric to use (see above).
+  // Tell the controller's command layer which fabric to use.
   esp_matter::controller::set_fabric_index(fabric);
   ESP_LOGI(kTag, "the Matter fabric index is %u", static_cast<unsigned>(fabric));
 
@@ -720,19 +943,9 @@ void remove_node(std::uint64_t node_id) {
 bool identify(std::uint64_t node_id, std::uint16_t endpoint, std::uint16_t seconds) {
   if (!g_started || node_id == 0) return false;
 
-  chip::FabricIndex fabric = chip::kUndefinedFabricIndex;
-  {
-    esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
-    const chip::FabricTable& table = chip::Server::GetInstance().GetFabricTable();
-    for (const auto& f : table) {
-      const chip::FabricIndex index = f.GetFabricIndex();
-      if (index == chip::kUndefinedFabricIndex) continue;
-      fabric = index;
-      break;
-    }
-  }
+  const chip::FabricIndex fabric = ensure_controller_fabric();
   if (fabric == chip::kUndefinedFabricIndex) {
-    ESP_LOGW(kTag, "identify: hub is in no fabric yet (node 0x%016llx)",
+    ESP_LOGW(kTag, "identify: controller fabric unavailable (node 0x%016llx)",
              static_cast<unsigned long long>(node_id));
     return false;
   }
