@@ -71,6 +71,16 @@ export interface NativePresenceEvent {
   error?: string;
 }
 
+/** Events from the BLE hub-onboarding GATT client (service 8e4f0001-...). */
+export type NativeBleSetupEvent =
+  | { kind: 'connected'; id: string; name?: string | null }
+  | { kind: 'ready' }
+  | { kind: 'info'; data: string }
+  | { kind: 'scanFrame'; data: string }
+  | { kind: 'applyStatus'; data: string }
+  | { kind: 'disconnected'; reason?: string | null }
+  | { kind: 'error'; message: string };
+
 export interface KeystoneNetModule {
   /** Open `url` (wss://) trusting only the certificate whose SHA-256 is `fingerprint`. */
   connect(id: string, url: string, fingerprint: string): void;
@@ -89,6 +99,13 @@ export interface KeystoneNetModule {
   stopBleScan(): void;
   /** What the Bluetooth stack says about itself, without starting a scan. */
   bleStatus(): NativeBleStatus;
+  /** Connect to a Keystone hub in BLE setup mode (service 8e4f0001-...). */
+  bleSetupConnect?(peripheralId: string): void;
+  bleSetupReadInfo?(): void;
+  bleSetupScanWifi?(): void;
+  bleSetupApply?(json: string): void;
+  bleSetupAbort?(): void;
+  bleSetupDisconnect?(): void;
   /**
    * Watch a circular zone and say when the phone enters or leaves it.
    *
@@ -115,5 +132,6 @@ export interface KeystoneNetModule {
   addListener(event: 'onHubLost', listener: (h: { instance: string }) => void): NativeSubscription;
   addListener(event: 'onBleAdvertisement', listener: (a: NativeBleAdvertisement) => void): NativeSubscription;
   addListener(event: 'onBleState', listener: (s: NativeBleStatus) => void): NativeSubscription;
+  addListener(event: 'onBleSetupEvent', listener: (e: NativeBleSetupEvent) => void): NativeSubscription;
   addListener(event: 'onPresence', listener: (p: NativePresenceEvent) => void): NativeSubscription;
 }

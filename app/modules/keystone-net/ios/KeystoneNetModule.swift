@@ -225,6 +225,7 @@ public final class KeystoneNetModule: Module {
   private var sockets: [String: PinnedSocket] = [:]
   private var browser: HubBrowser?
   private var ble: BleScanner?
+  private var bleSetup: BleSetupClient?
   private var geofence: GeofenceWatcher?
   private let lock = NSLock()
 
@@ -239,7 +240,7 @@ public final class KeystoneNetModule: Module {
 
   public func definition() -> ModuleDefinition {
     Name("KeystoneNet")
-    Events("onSocketEvent", "onHubFound", "onHubLost", "onBleAdvertisement", "onBleState", "onPresence")
+    Events("onSocketEvent", "onHubFound", "onHubLost", "onBleAdvertisement", "onBleState", "onBleSetupEvent", "onPresence")
 
     Function("connect") { (id: String, url: String, fingerprint: String) in
       guard let pin = parsePin(fingerprint), let u = URL(string: url) else {
@@ -318,6 +319,49 @@ public final class KeystoneNetModule: Module {
       ]
     }
 
+    // ---- BLE hub onboarding (service 8e4f0001-...) ---------------------------------
+
+    Function("bleSetupConnect") { (peripheralId: String) in
+      DispatchQueue.main.async {
+        if self.bleSetup == nil {
+          self.bleSetup = BleSetupClient(onEvent: { [weak self] ev in
+            self?.sendEvent("onBleSetupEvent", ev)
+          })
+        }
+        self.bleSetup?.connect(peripheralId: peripheralId)
+      }
+    }
+
+    Function("bleSetupReadInfo") {
+      DispatchQueue.main.async {
+        self.bleSetup?.readInfo()
+      }
+    }
+
+    Function("bleSetupScanWifi") {
+      DispatchQueue.main.async {
+        self.bleSetup?.scanWifi()
+      }
+    }
+
+    Function("bleSetupApply") { (json: String) in
+      DispatchQueue.main.async {
+        self.bleSetup?.apply(json: json)
+      }
+    }
+
+    Function("bleSetupAbort") {
+      DispatchQueue.main.async {
+        self.bleSetup?.abort()
+      }
+    }
+
+    Function("bleSetupDisconnect") {
+      DispatchQueue.main.async {
+        self.bleSetup?.disconnect()
+      }
+    }
+
     // ---- presence: the geofence that says "I am home" ------------------------------
     //
     // The region monitoring lives in the native code, not in JS: iOS kills the
@@ -382,6 +426,8 @@ public final class KeystoneNetModule: Module {
         self.browser = nil
         self.ble?.stop()
         self.ble = nil
+        self.bleSetup?.disconnect()
+        self.bleSetup = nil
         self.geofence?.stop()
         self.geofence = nil
       }

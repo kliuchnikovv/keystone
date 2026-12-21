@@ -7,6 +7,8 @@ import { useHome, useHubClient, type HubConnection } from './src/hooks/useHub';
 import { createThemeStore } from './src/palette';
 import { createSettingsStore, type Settings } from './src/settings';
 import { defaultStore } from './src/storage';
+import { keystoneNet } from './src/native/module';
+import { BleSetupScreen } from './src/ui/BleSetupScreen';
 import { ConnectScreen, type ConnectFailure } from './src/ui/ConnectScreen';
 import { GEIST_FONTS } from './src/ui/fonts';
 import { Home, HomeBody } from './src/ui/Home';
@@ -105,6 +107,7 @@ export default function App() {
   const [pending, setPending] = useState<Settings | null>(null);
   const [editing, setEditing] = useState(false);
   const [settingUp, setSettingUp] = useState(false);
+  const [useApSetup, setUseApSetup] = useState(false);
   // The theme mode is the app's own look — a setting of the phone.
   const [mode, setModeState] = useState<ThemeMode>('system');
   // Geist: while it loads the app waits; if it fails, the app renders anyway
@@ -172,15 +175,36 @@ export default function App() {
         <ActivityIndicator />
       </View>
     ) : settingUp ? (
-      <SetupScreen
-        onCancel={() => setSettingUp(false)}
-        onDone={(s) => {
-          setSettingUp(false);
-          setEditing(false);
-          setPending(null);
-          void store.save(s).then(() => setSettings(s));
-        }}
-      />
+      !useApSetup && keystoneNet()?.bleSetupConnect ? (
+        <BleSetupScreen
+          onCancel={() => {
+            setSettingUp(false);
+            setUseApSetup(false);
+          }}
+          onFallbackAp={() => setUseApSetup(true)}
+          onDone={(s) => {
+            setSettingUp(false);
+            setUseApSetup(false);
+            setEditing(false);
+            setPending(null);
+            void store.save(s).then(() => setSettings(s));
+          }}
+        />
+      ) : (
+        <SetupScreen
+          onCancel={() => {
+            setSettingUp(false);
+            setUseApSetup(false);
+          }}
+          onDone={(s) => {
+            setSettingUp(false);
+            setUseApSetup(false);
+            setEditing(false);
+            setPending(null);
+            void store.save(s).then(() => setSettings(s));
+          }}
+        />
+      )
     ) : settings === null || editing || pending !== null ? (
       <ConnectFlow
         initial={settings}
