@@ -17,6 +17,7 @@ export interface SettingsScreenProps {
   onOpenHistory(): void;
   onOpenWifi(): void;
   onOpenRemoteAccess(): void;
+  onOpenAccess?(): void;
   onOpenFirmware(): void;
   onOpenLocation(): void;
   onOpenDisplay?(): void;
@@ -85,6 +86,7 @@ export function SettingsScreen({
   onOpenHistory,
   onOpenWifi,
   onOpenRemoteAccess,
+  onOpenAccess,
   onOpenFirmware,
   onOpenLocation,
   onOpenDisplay,
@@ -138,6 +140,9 @@ export function SettingsScreen({
       <SettingsRow glyph="history" label="History" onPress={onOpenHistory} a11y="History" />
       <SettingsRow glyph="wifi" label="Wi-Fi" value={wifi} onPress={onOpenWifi} a11y="Wi-Fi" />
       <SettingsRow glyph="signal" label="Remote access" onPress={onOpenRemoteAccess} a11y="Remote access" />
+      {onOpenAccess ? (
+        <SettingsRow glyph="home" label="Access & family" onPress={onOpenAccess} a11y="Access & family" />
+      ) : null}
 
       <Text style={[styles.label, { color: t.muted }]}>DEVICE</Text>
       <SettingsRow glyph="bolt" label="Firmware updates" onPress={onOpenFirmware} a11y="Firmware updates" />

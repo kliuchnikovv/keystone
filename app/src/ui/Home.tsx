@@ -17,7 +17,7 @@ import { FindDevicesScreen } from './FindDevicesScreen';
 import { Glyph, type GlyphName } from './Glyph';
 import { HistoryScreen } from './HistoryScreen';
 import { HubScreen } from './HubScreen';
-import { FirmwareScreen, LocationScreen, RemoteAccessScreen, WifiScreen } from './HubScreens';
+import { AccessSettingsScreen, FirmwareScreen, LocationScreen, RemoteAccessScreen, WifiScreen } from './HubScreens';
 import { PluginsScreen } from './PluginsScreen';
 import { SettingsScreen } from './SettingsScreen';
 import { useTheme, type ThemeMode } from './theme';
@@ -39,6 +39,7 @@ export type SubScreen =
   | 'history'
   | 'wifi'
   | 'remoteAccess'
+  | 'access'
   | 'firmware'
   | 'location'
   | 'display'
@@ -182,6 +183,14 @@ export function HomeBody({
         {...(onTokenChange ? { onTokenChange } : {})}
         {...(onUseRelay ? { onUseRelay } : {})}
       />
+    ) : sub === 'access' ? (
+      <AccessSettingsScreen
+        client={client}
+        commands={commands}
+        hubUrl={settings.url}
+        onBack={() => setSub('none')}
+        {...(onTokenChange ? { onTokenChange } : {})}
+      />
     ) : sub === 'firmware' ? (
       <FirmwareScreen home={home} client={client} commands={commands} onBack={() => setSub('none')} />
     ) : sub === 'location' ? (
@@ -212,6 +221,7 @@ export function HomeBody({
         onOpenHistory={() => setSub('history')}
         onOpenWifi={() => setSub('wifi')}
         onOpenRemoteAccess={() => setSub('remoteAccess')}
+        onOpenAccess={() => setSub('access')}
         onOpenFirmware={() => setSub('firmware')}
         onOpenLocation={() => setSub('location')}
         onOpenDisplay={() => setSub('display')}

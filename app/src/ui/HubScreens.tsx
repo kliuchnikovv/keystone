@@ -1,13 +1,16 @@
 // The hub's own screens: each one thing, opened from Settings.
-import { ScrollView, StyleSheet, Text, View } from './kit';
+import { useCallback, useEffect, useState } from 'react';
+import { Pressable, ScrollView, Share, StyleSheet, Text, View } from './kit';
 import type { Commands } from '../hooks/useCommands';
 import type { HubConnection } from '../hooks/useHub';
 import { chipRows, chipSummary } from '../model/health';
+import { encodeHubInvite } from '../model/hubInvite';
 import type { HomeState } from '../protocol/store';
 import { AccessCard, FirmwareCard, HubActionsCard } from './HubCards';
 import { HubSummaryCard, LocationCard, MatterBridgeCard } from './HubScreen';
 import { HubSubScreen, SectionLabel } from './HubSubScreen';
 import { PresenceCard } from './PresenceCard';
+import { QrCode } from './QrCode';
 import { WifiCard } from './WifiCard';
 import { useTheme } from './theme';
 
@@ -126,6 +129,117 @@ export function HubActionsScreen({
   return (
     <HubSubScreen title="Hub actions" onBack={onBack}>
       <HubActionsCard commands={commands} onChangeHub={onChangeHub} />
+    </HubSubScreen>
+  );
+}
+
+/** Access & family: share this hub with another phone via QR code, or rotate the token. */
+export function AccessSettingsScreen({
+  client,
+  commands,
+  hubUrl,
+  onTokenChange,
+  onBack,
+}: {
+  client: HubConnection;
+  commands: Commands;
+  hubUrl: string;
+  onTokenChange?(token: string): Promise<void>;
+  onBack(): void;
+}) {
+  const t = useTheme();
+  const [info, setInfo] = useState<{ token: string; fingerprint: string } | null>(null);
+  const [showToken, setShowToken] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const r = await client.req('access.get');
+      setInfo({
+        token: String(r.token ?? ''),
+        fingerprint: String(r.fingerprint ?? ''),
+      });
+    } catch {
+      setInfo(null);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const qr =
+    info && info.token && hubUrl
+      ? encodeHubInvite({
+          url: hubUrl,
+          token: info.token,
+          ...(info.fingerprint ? { fingerprint: info.fingerprint } : {}),
+        })
+      : '';
+
+  const share = () => {
+    if (info?.token) void Share.share({ message: info.token, title: 'Hub token' });
+  };
+
+  const rotateToken = async () => {
+    const next = Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 10);
+    const r = await commands.request('access.token.set', { token: next });
+    if (r === null) return;
+    if (onTokenChange) await onTokenChange(next);
+  };
+
+  return (
+    <HubSubScreen title="Access & family" onBack={onBack}>
+      <View
+        accessibilityLabel="Family access QR"
+        style={[styles.card, { backgroundColor: t.card, borderColor: t.border, borderRadius: t.cardRadius, alignItems: 'center', gap: 10 }]}
+      >
+        <Text style={[styles.h2, { color: t.text, alignSelf: 'flex-start' }]}>Add another phone</Text>
+        <Text style={{ color: t.muted, fontSize: 13, alignSelf: 'flex-start', lineHeight: 19 }}>
+          Open Keystone on the other phone, tap Connect → Scan hub QR, and point the camera here.
+        </Text>
+        {qr !== '' ? (
+          <View style={{ paddingVertical: 8 }}>
+            <QrCode value={qr} color={t.text} background={t.card} />
+          </View>
+        ) : (
+          <Text style={{ color: t.muted, paddingVertical: 16 }}>Loading access QR…</Text>
+        )}
+      </View>
+
+      <View
+        accessibilityLabel="Access credentials"
+        style={[styles.card, { backgroundColor: t.card, borderColor: t.border, borderRadius: t.cardRadius, gap: 10 }]}
+      >
+        <Text style={[styles.h2, { color: t.text }]}>Credentials</Text>
+        <View style={styles.kv}>
+          <Text style={{ color: t.muted }}>Token</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+            <Text style={{ color: t.text, fontWeight: '600' }}>
+              {info ? (showToken ? info.token : '••••••••••••') : '—'}
+            </Text>
+            <Pressable accessibilityRole="button" accessibilityLabel={showToken ? 'Hide the token' : 'Show the token'} onPress={() => setShowToken((s) => !s)} hitSlop={8}>
+              <Text style={{ color: t.accent, fontSize: 12.5, fontWeight: '600' }}>{showToken ? 'Hide' : 'Show'}</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" accessibilityLabel="Share the token" onPress={share} hitSlop={8}>
+              <Text style={{ color: t.accent, fontSize: 12.5, fontWeight: '600' }}>Share</Text>
+            </Pressable>
+          </View>
+        </View>
+        <View style={styles.kv}>
+          <Text style={{ color: t.muted }}>Certificate</Text>
+          <Text style={{ color: t.text, fontWeight: '600', flex: 1, textAlign: 'right' }} numberOfLines={1}>
+            {info?.fingerprint ? `${info.fingerprint.slice(0, 17)}…` : 'no TLS'}
+          </Text>
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Reset access token"
+          onPress={() => void rotateToken()}
+          style={{ marginTop: 4, alignSelf: 'flex-start', paddingVertical: 6 }}
+        >
+          <Text style={{ color: t.bad, fontSize: 13, fontWeight: '600' }}>Reset access for all phones</Text>
+        </Pressable>
+      </View>
     </HubSubScreen>
   );
 }
