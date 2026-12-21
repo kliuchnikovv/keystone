@@ -122,7 +122,7 @@ int on_scan_write(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
   std::size_t len = 0;
   if (!read_mbuf_bytes(ctxt->om, body, sizeof(body), len)) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
 
-  core::JsonReader<16> reader;
+  core::BasicJsonReader<16> reader;
   if (!reader.parse(body, len)) return BLE_ATT_ERR_UNLIKELY;
   const core::app::Outcome o = core::app::ble::parse_scan_request(reader);
   if (!o.ok) return BLE_ATT_ERR_UNLIKELY;
@@ -139,7 +139,7 @@ int on_apply_write(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
   std::size_t len = 0;
   if (!read_mbuf_bytes(ctxt->om, body, sizeof(body), len)) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
 
-  core::JsonReader<16> reader;
+  core::BasicJsonReader<16> reader;
   core::app::ble::ApplyRequest req{};
   const bool parsed = reader.parse(body, len);
   const core::app::Outcome o =
@@ -149,7 +149,7 @@ int on_apply_write(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
     char nb[128];
     const std::size_t nn = core::app::ble::write_apply_status(
         nb, sizeof(nb), core::app::ble::ApplyStage::Failed, nullptr, nullptr,
-        o.reason != nullptr ? o.reason : "bad args");
+        o.msg[0] != '\0' ? o.msg : "bad args");
     if (nn > 0) send_notify(g_apply_val_handle, nb, nn);
     return BLE_ATT_ERR_UNLIKELY;
   }
@@ -180,7 +180,7 @@ int on_abort_write(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
     ESP_LOGI(kTag, "abort requested over BLE");
     return 0;
   }
-  core::JsonReader<8> reader;
+  core::BasicJsonReader<8> reader;
   if (reader.parse(body, len) && core::app::ble::is_abort_request(reader)) {
     g_abort_pending.store(true);
     ESP_LOGI(kTag, "abort requested over BLE");
