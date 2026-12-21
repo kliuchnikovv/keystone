@@ -1,6 +1,6 @@
-// See ble_setup.hpp. Stage 3a: NimBLE on-demand init, advert, GATT with one `info`
-// characteristic. The payload is built by core::app::ble::write_info() so the same
-// wire format is host-tested.
+// See ble_setup.hpp. On-demand NimBLE GAP advert + GATT service with
+// info, wifi_scan, apply, and abort characteristics. All wire payloads use
+// core::app::ble so the protocol matches the host-tested codec byte-for-byte.
 #include "ble_setup.hpp"
 
 #include <atomic>
@@ -8,7 +8,8 @@
 #include <cstring>
 
 #include "esp_log.h"
-#include "esp_mac.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "nvs_flash.h"
 
 #include "nimble/nimble_port.h"
@@ -20,45 +21,91 @@
 #include "services/gatt/ble_svc_gatt.h"
 
 #include "core/ble_onboarding.hpp"
+#include "core/json.hpp"
 
 namespace ble_setup {
 namespace {
 
 constexpr const char* kTag = "ble_setup";
 
-// 128-bit UUIDs for the Keystone setup service and its characteristics.
-// Generated once; picked out of the random space so a BLE scanner can't
-// confuse us with Matter's 0xFFF6 service.
+// 128-bit UUIDs for the Keystone setup service and its characteristics:
 //   service    8e4f0001-7d68-4a0e-aa1c-5d39ba6bb870
 //   info       8e4f0002-7d68-4a0e-aa1c-5d39ba6bb870
-// (wifi_scan, apply, abort UUIDs reserved for stage 3b: ...0003, 0004, 0005)
-//
-// NimBLE wants the bytes little-endian (reversed from the ASCII order above).
+//   wifi_scan  8e4f0003-7d68-4a0e-aa1c-5d39ba6bb870
+//   apply      8e4f0004-7d68-4a0e-aa1c-5d39ba6bb870
+//   abort      8e4f0005-7d68-4a0e-aa1c-5d39ba6bb870
+// NimBLE wants the bytes little-endian (reversed from ASCII order).
 constexpr ble_uuid128_t kSvcSetupUuid = BLE_UUID128_INIT(
     0x70, 0xb8, 0x6b, 0xba, 0x39, 0x5d, 0x1c, 0xaa,
     0x0e, 0x4a, 0x68, 0x7d, 0x01, 0x00, 0x4f, 0x8e);
 constexpr ble_uuid128_t kChrInfoUuid = BLE_UUID128_INIT(
     0x70, 0xb8, 0x6b, 0xba, 0x39, 0x5d, 0x1c, 0xaa,
     0x0e, 0x4a, 0x68, 0x7d, 0x02, 0x00, 0x4f, 0x8e);
+constexpr ble_uuid128_t kChrScanUuid = BLE_UUID128_INIT(
+    0x70, 0xb8, 0x6b, 0xba, 0x39, 0x5d, 0x1c, 0xaa,
+    0x0e, 0x4a, 0x68, 0x7d, 0x03, 0x00, 0x4f, 0x8e);
+constexpr ble_uuid128_t kChrApplyUuid = BLE_UUID128_INIT(
+    0x70, 0xb8, 0x6b, 0xba, 0x39, 0x5d, 0x1c, 0xaa,
+    0x0e, 0x4a, 0x68, 0x7d, 0x04, 0x00, 0x4f, 0x8e);
+constexpr ble_uuid128_t kChrAbortUuid = BLE_UUID128_INIT(
+    0x70, 0xb8, 0x6b, 0xba, 0x39, 0x5d, 0x1c, 0xaa,
+    0x0e, 0x4a, 0x68, 0x7d, 0x05, 0x00, 0x4f, 0x8e);
 
 std::atomic<bool> g_running{false};
+std::atomic<std::uint16_t> g_conn_handle{BLE_HS_CONN_HANDLE_NONE};
+std::uint16_t g_scan_val_handle = 0;
+std::uint16_t g_apply_val_handle = 0;
+
 char g_name[32] = "keystone";
 char g_fp[80] = "";
+char g_mac[24] = "";
+char g_fw[32] = "";
 std::uint8_t g_addr_type = 0;
 
-// ---- GATT access callback ----------------------------------------------------
+Callbacks g_cb{};
+
+std::atomic<bool> g_scan_pending{false};
+std::atomic<bool> g_apply_pending{false};
+std::atomic<bool> g_abort_pending{false};
+core::app::ble::ApplyRequest g_apply_req{};
+SemaphoreHandle_t g_req_mu = nullptr;
+
+// ---- Helpers ----------------------------------------------------------------
+
+bool read_mbuf_bytes(const os_mbuf* om, char* out, std::size_t cap, std::size_t& out_len) {
+  out_len = 0;
+  if (om == nullptr || out == nullptr || cap == 0) return false;
+  std::uint16_t copied = 0;
+  const std::uint16_t pkt_len = OS_MBUF_PKTLEN(om);
+  if (pkt_len >= cap) return false;
+  if (ble_hs_mbuf_to_flat(om, out, cap - 1, &copied) != 0) return false;
+  out[copied] = '\0';
+  out_len = copied;
+  return true;
+}
+
+void send_notify(std::uint16_t val_handle, const char* data, std::size_t len) {
+  const std::uint16_t conn = g_conn_handle.load();
+  if (conn == BLE_HS_CONN_HANDLE_NONE || val_handle == 0 || data == nullptr || len == 0) return;
+  os_mbuf* om = ble_hs_mbuf_from_flat(data, static_cast<std::uint16_t>(len));
+  if (om == nullptr) return;
+  const int rc = ble_gatts_notify_custom(conn, val_handle, om);
+  if (rc != 0) {
+    ESP_LOGW(kTag, "notify failed: rc=%d (handle=%u)", rc, static_cast<unsigned>(val_handle));
+  }
+}
+
+// ---- GATT access callbacks --------------------------------------------------
 
 int on_info_read(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
                  ble_gatt_access_ctxt* ctxt, void* /*arg*/) {
   if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) return BLE_ATT_ERR_UNLIKELY;
 
-  // Build the HubInfo payload. Firmware version is read from the running app descriptor
-  // when it is available; otherwise we leave it empty — stage 3b can fill it from main.cpp.
   char payload[256];
   core::app::ble::HubInfo info;
   info.model = "keystone";
-  info.fw = "";       // TODO(stage 3b): plumb from main.cpp
-  info.mac = "";      // TODO(stage 3b): same
+  info.fw = g_fw;
+  info.mac = g_mac;
   info.name = g_name;
   info.fp = g_fp;
   const std::size_t n = core::app::ble::write_info(info, payload, sizeof(payload));
@@ -66,6 +113,79 @@ int on_info_read(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
 
   const int rc = os_mbuf_append(ctxt->om, payload, n);
   return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+int on_scan_write(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
+                  ble_gatt_access_ctxt* ctxt, void* /*arg*/) {
+  if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
+  char body[128];
+  std::size_t len = 0;
+  if (!read_mbuf_bytes(ctxt->om, body, sizeof(body), len)) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+
+  core::JsonReader<16> reader;
+  if (!reader.parse(body, len)) return BLE_ATT_ERR_UNLIKELY;
+  const core::app::Outcome o = core::app::ble::parse_scan_request(reader);
+  if (!o.ok) return BLE_ATT_ERR_UNLIKELY;
+
+  g_scan_pending.store(true);
+  ESP_LOGI(kTag, "wifi_scan requested over BLE");
+  return 0;
+}
+
+int on_apply_write(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
+                   ble_gatt_access_ctxt* ctxt, void* /*arg*/) {
+  if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
+  char body[256];
+  std::size_t len = 0;
+  if (!read_mbuf_bytes(ctxt->om, body, sizeof(body), len)) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+
+  core::JsonReader<16> reader;
+  core::app::ble::ApplyRequest req{};
+  const bool parsed = reader.parse(body, len);
+  const core::app::Outcome o =
+      parsed ? core::app::ble::parse_apply_request(reader, req)
+             : core::app::Outcome::fail(core::app::Err::BadArgs, "invalid json");
+  if (!o.ok) {
+    char nb[128];
+    const std::size_t nn = core::app::ble::write_apply_status(
+        nb, sizeof(nb), core::app::ble::ApplyStage::Failed, nullptr, nullptr,
+        o.reason != nullptr ? o.reason : "bad args");
+    if (nn > 0) send_notify(g_apply_val_handle, nb, nn);
+    return BLE_ATT_ERR_UNLIKELY;
+  }
+
+  if (g_req_mu != nullptr) xSemaphoreTake(g_req_mu, portMAX_DELAY);
+  g_apply_req = req;
+  if (g_req_mu != nullptr) xSemaphoreGive(g_req_mu);
+  std::memset(&req, 0, sizeof(req));
+  g_apply_pending.store(true);
+
+  char nb[64];
+  const std::size_t nn = core::app::ble::write_apply_status(
+      nb, sizeof(nb), core::app::ble::ApplyStage::Joining, nullptr, nullptr, nullptr);
+  if (nn > 0) send_notify(g_apply_val_handle, nb, nn);
+  ESP_LOGI(kTag, "apply requested over BLE");
+  return 0;
+}
+
+int on_abort_write(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
+                   ble_gatt_access_ctxt* ctxt, void* /*arg*/) {
+  if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
+  char body[64];
+  std::size_t len = 0;
+  if (!read_mbuf_bytes(ctxt->om, body, sizeof(body), len)) return 0;
+
+  if (core::app::ble::is_empty_abort(body, len)) {
+    g_abort_pending.store(true);
+    ESP_LOGI(kTag, "abort requested over BLE");
+    return 0;
+  }
+  core::JsonReader<8> reader;
+  if (reader.parse(body, len) && core::app::ble::is_abort_request(reader)) {
+    g_abort_pending.store(true);
+    ESP_LOGI(kTag, "abort requested over BLE");
+  }
+  return 0;
 }
 
 const ble_gatt_chr_def kChrs[] = {
@@ -79,8 +199,39 @@ const ble_gatt_chr_def kChrs[] = {
         .val_handle = nullptr,
         .cpfd = nullptr,
     },
+    {
+        .uuid = &kChrScanUuid.u,
+        .access_cb = on_scan_write,
+        .arg = nullptr,
+        .descriptors = nullptr,
+        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY,
+        .min_key_size = 0,
+        .val_handle = &g_scan_val_handle,
+        .cpfd = nullptr,
+    },
+    {
+        .uuid = &kChrApplyUuid.u,
+        .access_cb = on_apply_write,
+        .arg = nullptr,
+        .descriptors = nullptr,
+        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY,
+        .min_key_size = 0,
+        .val_handle = &g_apply_val_handle,
+        .cpfd = nullptr,
+    },
+    {
+        .uuid = &kChrAbortUuid.u,
+        .access_cb = on_abort_write,
+        .arg = nullptr,
+        .descriptors = nullptr,
+        .flags = BLE_GATT_CHR_F_WRITE,
+        .min_key_size = 0,
+        .val_handle = nullptr,
+        .cpfd = nullptr,
+    },
     {},
 };
+
 const ble_gatt_svc_def kSvcs[] = {
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
@@ -94,8 +245,6 @@ const ble_gatt_svc_def kSvcs[] = {
 // ---- Advertising ------------------------------------------------------------
 
 void advertise() {
-  // Legacy BLE advert is 31 B. Flags (3) + 128-bit UUID (18) = 21 B, so the
-  // name ("Keystone-XXXX", 15 B with headers) is pushed into the scan response.
   ble_hs_adv_fields fields = {};
   fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
   fields.uuids128 = const_cast<ble_uuid128_t*>(&kSvcSetupUuid);
@@ -121,15 +270,30 @@ void advertise() {
   ble_gap_adv_params params = {};
   params.conn_mode = BLE_GAP_CONN_MODE_UND;
   params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-  rc = ble_gap_adv_start(g_addr_type, nullptr, BLE_HS_FOREVER, &params,
-                        [](ble_gap_event* ev, void*) -> int {
-                          if (ev->type == BLE_GAP_EVENT_DISCONNECT) {
-                            // Re-advertise so the next phone can connect.
-                            advertise();
-                          }
-                          return 0;
-                        },
-                        nullptr);
+  rc = ble_gap_adv_start(
+      g_addr_type, nullptr, BLE_HS_FOREVER, &params,
+      [](ble_gap_event* ev, void*) -> int {
+        switch (ev->type) {
+          case BLE_GAP_EVENT_CONNECT:
+            if (ev->connect.status == 0) {
+              g_conn_handle.store(ev->connect.conn_handle);
+              ESP_LOGI(kTag, "central connected (handle=%u)",
+                       static_cast<unsigned>(ev->connect.conn_handle));
+            } else {
+              advertise();
+            }
+            break;
+          case BLE_GAP_EVENT_DISCONNECT:
+            g_conn_handle.store(BLE_HS_CONN_HANDLE_NONE);
+            ESP_LOGI(kTag, "central disconnected (reason=%d)", ev->disconnect.reason);
+            if (g_running.load()) advertise();
+            break;
+          default:
+            break;
+        }
+        return 0;
+      },
+      nullptr);
   if (rc != 0) ESP_LOGE(kTag, "adv start: rc=%d", rc);
 }
 
@@ -167,11 +331,81 @@ void set_hub_name(const char* name) {
   }
 }
 
+void set_mac(const char* mac) {
+  if (mac != nullptr) {
+    std::snprintf(g_mac, sizeof(g_mac), "%s", mac);
+  } else {
+    g_mac[0] = '\0';
+  }
+}
+
+void set_fw_version(const char* fw) {
+  if (fw != nullptr) {
+    std::snprintf(g_fw, sizeof(g_fw), "%s", fw);
+  } else {
+    g_fw[0] = '\0';
+  }
+}
+
+void set_callbacks(const Callbacks& cb) { g_cb = cb; }
+
+void notify_apply_status(core::app::ble::ApplyStage stage,
+                         const char* ip_or_null,
+                         const char* name_or_null,
+                         const char* error_or_null) {
+  if (!g_running.load()) return;
+  char buf[160];
+  const std::size_t n = core::app::ble::write_apply_status(
+      buf, sizeof(buf), stage, ip_or_null, name_or_null, error_or_null);
+  if (n > 0) send_notify(g_apply_val_handle, buf, n);
+}
+
+void poll() {
+  if (!g_running.load()) return;
+
+  if (g_abort_pending.exchange(false)) {
+    if (g_cb.on_abort != nullptr) g_cb.on_abort();
+    return;
+  }
+
+  if (g_scan_pending.exchange(false) && g_cb.on_scan != nullptr) {
+    static core::app::ble::Network nets[16];
+    const std::size_t total = g_cb.on_scan(nets, 16);
+    char frame[core::app::ble::kFrameBudget + 32];
+    std::size_t i = 0;
+    unsigned idx = 0;
+    while (i < total) {
+      std::size_t taken = 0;
+      const std::size_t n = core::app::ble::write_scan_frame(
+          frame, sizeof(frame), idx, false, nets + i, total - i, taken);
+      if (n == 0 || taken == 0) break;
+      send_notify(g_scan_val_handle, frame, n);
+      i += taken;
+      ++idx;
+    }
+    std::size_t taken = 0;
+    const std::size_t n =
+        core::app::ble::write_scan_frame(frame, sizeof(frame), idx, true, nullptr, 0, taken);
+    if (n > 0) send_notify(g_scan_val_handle, frame, n);
+    ESP_LOGI(kTag, "wifi_scan sent %u network(s) in %u frame(s)",
+             static_cast<unsigned>(total), idx + 1);
+  }
+
+  if (g_apply_pending.exchange(false) && g_cb.on_apply != nullptr) {
+    core::app::ble::ApplyRequest req{};
+    if (g_req_mu != nullptr) xSemaphoreTake(g_req_mu, portMAX_DELAY);
+    req = g_apply_req;
+    std::memset(&g_apply_req, 0, sizeof(g_apply_req));
+    if (g_req_mu != nullptr) xSemaphoreGive(g_req_mu);
+    g_cb.on_apply(req.ssid, req.password, req.token);
+    std::memset(&req, 0, sizeof(req));
+  }
+}
+
 bool start() {
   if (g_running.load()) return true;
+  if (g_req_mu == nullptr) g_req_mu = xSemaphoreCreateMutex();
 
-  // NVS is a NimBLE prerequisite; the brain already initialises it earlier, so this
-  // is a safety net for a code path that calls us before wifi_bootstrap() did.
   esp_err_t err = nvs_flash_init();
   if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
     nvs_flash_erase();
@@ -204,6 +438,11 @@ bool start() {
   }
   ble_svc_gap_device_name_set(g_name);
 
+  g_conn_handle.store(BLE_HS_CONN_HANDLE_NONE);
+  g_scan_pending.store(false);
+  g_apply_pending.store(false);
+  g_abort_pending.store(false);
+
   nimble_port_freertos_init(host_task);
   g_running.store(true);
   ESP_LOGI(kTag, "BLE setup service is up — advertising as '%s'", g_name);
@@ -212,7 +451,8 @@ bool start() {
 
 void stop() {
   if (!g_running.load()) return;
-  // Stop advertising (best-effort) and ask the host task to exit.
+  g_running.store(false);
+  g_conn_handle.store(BLE_HS_CONN_HANDLE_NONE);
   ble_gap_adv_stop();
   int rc = nimble_port_stop();
   if (rc == 0) {
@@ -220,7 +460,6 @@ void stop() {
   } else {
     ESP_LOGW(kTag, "nimble_port_stop: rc=%d (leaving the stack up)", rc);
   }
-  g_running.store(false);
   ESP_LOGI(kTag, "BLE setup service stopped");
 }
 

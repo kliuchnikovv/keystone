@@ -4696,9 +4696,72 @@ void setup_ap_set(bool up) {
     }
     // BLE setup service goes up with the AP: a phone that cannot join the AP (or doesn't
     // want to switch networks) can still commission the hub over Bluetooth (see
-    // docs/ble-onboarding.md). Reads HubInfo today; stage 3b adds scan/apply/abort.
+    // docs/ble-onboarding.md).
+    char mac_str[20];
+    std::snprintf(mac_str, sizeof(mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     ble_setup::set_hub_name(ssid);
+    ble_setup::set_mac(mac_str);
     if (appsrv::tls_available()) ble_setup::set_fingerprint(appsrv::cert_fingerprint());
+    ble_setup::Callbacks bcb{};
+    bcb.on_scan = [](core::app::ble::Network* out, std::size_t cap) -> std::size_t {
+      static EXT_RAM_BSS_ATTR char ssids[16][core::kMaxSsidLen + 1];
+      static EXT_RAM_BSS_ATTR wifi_ap_record_t recs[40];
+      std::size_t n = 0;
+      wifi_scan_config_t sc = {};
+      if (esp_wifi_scan_start(&sc, true) != ESP_OK) return 0;
+      uint16_t found = 0;
+      esp_wifi_scan_get_ap_num(&found);
+      uint16_t take = found > 40 ? 40 : found;
+      if (esp_wifi_scan_get_ap_records(&take, recs) != ESP_OK) return 0;
+      auto sec_name = [](wifi_auth_mode_t m) -> const char* {
+        switch (m) {
+          case WIFI_AUTH_OPEN: return "open";
+          case WIFI_AUTH_WEP: return "wep";
+          case WIFI_AUTH_WPA_PSK: return "wpa";
+          case WIFI_AUTH_WPA3_PSK:
+          case WIFI_AUTH_WPA2_WPA3_PSK: return "wpa3";
+          default: return "wpa2";
+        }
+      };
+      for (uint16_t i = 0; i < take; ++i) {
+        const char* name = reinterpret_cast<const char*>(recs[i].ssid);
+        if (name[0] == '\0') continue;
+        std::size_t k = 0;
+        while (k < n && std::strcmp(ssids[k], name) != 0) ++k;
+        if (k < n) {
+          if (recs[i].rssi > out[k].rssi) out[k].rssi = recs[i].rssi;
+          continue;
+        }
+        if (n >= cap || n >= 16) continue;
+        std::snprintf(ssids[n], sizeof(ssids[n]), "%s", name);
+        out[n].ssid = ssids[n];
+        out[n].rssi = recs[i].rssi;
+        out[n].sec = sec_name(recs[i].authmode);
+        ++n;
+      }
+      for (std::size_t i = 1; i < n; ++i) {
+        const core::app::ble::Network cur = out[i];
+        std::size_t j = i;
+        while (j > 0 && out[j - 1].rssi < cur.rssi) { out[j] = out[j - 1]; --j; }
+        out[j] = cur;
+      }
+      return n;
+    };
+    bcb.on_apply = [](const char* nssid, const char* npass, const char* ntok) {
+      const std::uint32_t now = now_ms(nullptr);
+      char existing[core::app::kMaxToken + 1] = {};
+      if (!restore_webtoken(existing, sizeof(existing))) {
+        setup_token_request(ntok, now);
+      } else {
+        ESP_LOGI(kTag, "ble_setup: keeping existing webtoken (multi-device safe)");
+      }
+      std::memset(existing, 0, sizeof(existing));
+      wifi_request(nssid, npass, now);
+      g_setup_policy.force(false);
+    };
+    bcb.on_abort = []() { g_setup_force = 2; };
+    ble_setup::set_callbacks(bcb);
     ble_setup::start();
     ESP_LOGW(kTag, "setup: access point %s is open (the code is on the label; `setup` shows it)", ssid);
   } else {
@@ -4714,6 +4777,7 @@ void setup_ap_set(bool up) {
 }
 
 void setup_service(std::uint32_t now) {
+  ble_setup::poll();
   if (g_new_token.pending && static_cast<std::int32_t>(now - g_new_token.at) >= 0) {
     g_new_token.pending = false;
     if (!appsrv::start(g_new_token.token, &app_hub_info, restore_webplain())) ESP_LOGE(kTag, "setup: the app server did not restart");

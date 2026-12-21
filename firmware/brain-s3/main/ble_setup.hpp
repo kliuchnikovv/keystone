@@ -1,21 +1,32 @@
 // BLE-side of first-time setup (docs/ble-onboarding.md).
 //
-// Stage 3a: NimBLE is linked in (sdkconfig defaults), but its host stack is only
-// brought up by ble_setup::start() when the hub enters setup mode, and torn down by
+// NimBLE is linked in (sdkconfig defaults), but its host stack is only brought
+// up by ble_setup::start() when the hub enters setup mode, and torn down by
 // ble_setup::stop() when it leaves. So the usual runtime pays nothing for BLE.
 //
-// What stage 3a exposes: one primary service with a single `info` characteristic.
-// A phone can scan, find the hub by its advertising name "Keystone-XXXX", connect,
-// and read HubInfo as the JSON this file writes.
-//
-// Stage 3b adds the three other characteristics (wifi_scan, apply, abort) and wires
-// them to the existing WSS setup pipeline (setup_token_request + wifi.set).
+// Characteristics:
+//   info       (...0002) READ            HubInfo JSON
+//   wifi_scan  (...0003) WRITE + NOTIFY  {"op":"scan"} -> streamed network frames
+//   apply      (...0004) WRITE + NOTIFY  {"ssid","password","token"} -> joining/ok/failed
+//   abort      (...0005) WRITE           empty or {"op":"abort"}
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
+#include "core/ble_onboarding.hpp"
+
 namespace ble_setup {
+
+struct Callbacks {
+  /** Called from poll() on the main loop to populate Wi-Fi scan results.
+   *  Returns the number of networks written into `out` (<= cap). */
+  std::size_t (*on_scan)(core::app::ble::Network* out, std::size_t cap) = nullptr;
+  /** Called from poll() on the main loop when a valid `apply` request arrives. */
+  void (*on_apply)(const char* ssid, const char* password, const char* token) = nullptr;
+  /** Called from poll() on the main loop when `abort` arrives. */
+  void (*on_abort)() = nullptr;
+};
 
 /** Fingerprint (SHA-256 of the TLS cert, "AA:BB:...") or nullptr if the firmware has
  *  no TLS identity. Passed in because the brain already computes it elsewhere. */
@@ -23,6 +34,23 @@ void set_fingerprint(const char* fp);
 
 /** Advertising name and GATT device name. Copied internally. */
 void set_hub_name(const char* name);
+
+/** Optional STA MAC ("AA:BB:CC:DD:EE:FF") and firmware version for HubInfo. */
+void set_mac(const char* mac);
+void set_fw_version(const char* fw);
+
+/** Wire callbacks before calling start(). */
+void set_callbacks(const Callbacks& cb);
+
+/** Push an `apply` status notification to the connected central (best-effort). */
+void notify_apply_status(core::app::ble::ApplyStage stage,
+                         const char* ip_or_null,
+                         const char* name_or_null,
+                         const char* error_or_null);
+
+/** Process queued wifi_scan / apply / abort requests from the main loop (never
+ *  blocks the NimBLE host task). */
+void poll();
 
 /** Bring NimBLE up, start advertising, register the GATT server. Idempotent. */
 bool start();
