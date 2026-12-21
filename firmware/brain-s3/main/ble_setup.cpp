@@ -79,7 +79,7 @@ const ble_gatt_chr_def kChrs[] = {
         .val_handle = nullptr,
         .cpfd = nullptr,
     },
-    {0},
+    {},
 };
 const ble_gatt_svc_def kSvcs[] = {
     {
@@ -88,7 +88,7 @@ const ble_gatt_svc_def kSvcs[] = {
         .includes = nullptr,
         .characteristics = kChrs,
     },
-    {0},
+    {},
 };
 
 // ---- Advertising ------------------------------------------------------------

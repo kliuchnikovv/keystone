@@ -25,6 +25,12 @@ else()
   list(APPEND KS_REQUIRES wasm_host)
 endif()
 
+# One-off debug image for the BOOT button: timestamped GPIO0 edge logger with live LED feedback.
+# Set KS_BOOT_DEBUG=1 to turn on; leave unset for normal builds.
+if(DEFINED ENV{KS_BOOT_DEBUG} AND NOT "$ENV{KS_BOOT_DEBUG}" STREQUAL "0")
+  list(APPEND KS_DEFS KS_BOOT_DEBUG=1)
+endif()
+
 # The hub does NOT carry Matter: no CHIP stack, no commissioner, no bridge.
 # The Matter co-processor (chip 0x03) holds the commissioner and the fabric; the
 # brain only speaks hubproto with it — it forwards the app's commissioning

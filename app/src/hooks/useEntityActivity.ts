@@ -25,6 +25,13 @@ function valuesOf(e: Entity): Map<number, Value> {
   return m;
 }
 
+function hasAnyValue(values: Map<number, Value>): boolean {
+  for (const v of values.values()) {
+    if (v !== null && v !== undefined) return true;
+  }
+  return false;
+}
+
 export function useEntityActivity(entities: Entity[], knownAt?: number | null): Activity {
   const prev = useRef(new Map<number, Map<number, Value>>());
   const updatedAt = useRef(new Map<number, number>());
@@ -38,15 +45,22 @@ export function useEntityActivity(entities: Entity[], knownAt?: number | null): 
       const before = prev.current.get(e.id);
       const current = valuesOf(e);
       if (before === undefined) {
-        // First sight: the app has just learned what the device is — that is the
-        // moment the card counts from (the cache counts from when it was written).
+        // First sight: only record a timestamp if the entity already has at least
+        // one non-null reading — an uninitialized sleepy sensor has never updated yet.
         prev.current.set(e.id, current);
-        updatedAt.current.set(e.id, knownAt ?? now);
-        changed = true;
+        if (hasAnyValue(current)) {
+          updatedAt.current.set(e.id, knownAt ?? now);
+          changed = true;
+        }
+        continue;
+      }
+      if (!hasAnyValue(current)) {
+        if (updatedAt.current.delete(e.id)) changed = true;
+        prev.current.set(e.id, current);
         continue;
       }
       for (const [id, v] of current) {
-        if (!sameValue(before.get(id), v)) {
+        if (v !== null && v !== undefined && !sameValue(before.get(id), v)) {
           changed = true;
           updatedAt.current.set(e.id, now);
           if (id === EVENT_ATTR) pressedAt.current.set(e.id, now);

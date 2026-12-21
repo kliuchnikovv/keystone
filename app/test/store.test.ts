@@ -116,4 +116,30 @@ describe('reduce', () => {
     expect(reduce(a, snapshot()).stale).toBe(false);
     expect(reduce(a, snapshot()).savedAt).toBeNull();
   });
+
+  it('keeps last known read-only sensor values when a resync snapshot reports null', () => {
+    const sensor = {
+      id: 0x0300,
+      chip: 3,
+      device: 'sensor',
+      name: 'Climate',
+      room: 'Bedroom',
+      attrs: [
+        { id: 0x10, name: 'temperature', vt: 'i16' as const, value: 224, flags: ['r', 'rep'] as ('r' | 'w' | 'rep')[] },
+        { id: 0x11, name: 'humidity', vt: 'u16' as const, value: 540, flags: ['r', 'rep'] as ('r' | 'w' | 'rep')[] },
+        { id: 0x01, name: 'on_off', vt: 'bool' as const, value: true, flags: ['r', 'w', 'rep'] as ('r' | 'w' | 'rep')[] },
+      ],
+    };
+    const withReadings = reduce(initialState, { type: 'snapshot', entities: [sensor], chips: [], rules: [], schedules: [], timers: [], scenes: [] });
+    const nulled = {
+      ...sensor,
+      attrs: sensor.attrs.map((a) => ({ ...a, value: null })),
+    };
+    const afterResync = reduce(withReadings, { type: 'snapshot', entities: [nulled], chips: [], rules: [], schedules: [], timers: [], scenes: [] });
+    const e = afterResync.entities[0]!;
+    expect(e.attrs.find((a) => a.id === 0x10)?.value).toBe(224);
+    expect(e.attrs.find((a) => a.id === 0x11)?.value).toBe(540);
+    // Writable actuator values are not carried over.
+    expect(e.attrs.find((a) => a.id === 0x01)?.value).toBeNull();
+  });
 });

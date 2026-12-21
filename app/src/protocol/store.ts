@@ -79,6 +79,24 @@ export function markedStale(s: HomeState, at: number): HomeState {
   return { ...s, stale: true, savedAt: at };
 }
 
+/**
+ * Keep the last known read-only sensor readings when the hub re-declares an
+ * entity with `value: null` (e.g. after a reboot while a sleepy sensor has not
+ * reported yet). Writable actuator values are never carried over.
+ */
+function mergePreviousReadings(incoming: Entity, previous: Entity | undefined): Entity {
+  if (!previous) return incoming;
+  let changed = false;
+  const attrs = incoming.attrs.map((a) => {
+    if (a.flags.includes('w') || a.value !== null) return a;
+    const prev = previous.attrs.find((p) => p.id === a.id && p.vt === a.vt);
+    if (!prev || prev.value === null) return a;
+    changed = true;
+    return { ...a, value: prev.value };
+  });
+  return changed ? { ...incoming, attrs } : incoming;
+}
+
 /** Apply one hub message. Messages that carry no state (acks, errors) return `s`. */
 export function reduce(s: HomeState, m: ServerMessage): HomeState {
   switch (m.type) {
@@ -87,12 +105,14 @@ export function reduce(s: HomeState, m: ServerMessage): HomeState {
     case 'snapshot': {
       // Part 0 starts over; every part appends; the last one makes the state ready.
       const base = (m.part ?? 0) === 0 ? initialState : s;
+      const prevById = new Map(s.entities.map((e) => [e.id, e]));
+      const incoming = (m.entities ?? []).map((e) => mergePreviousReadings(e, prevById.get(e.id)));
       const next: HomeState = {
         ...s,
         // The hub speaks now: what is on screen is live again.
         stale: false,
         savedAt: null,
-        entities: [...base.entities, ...(m.entities ?? [])],
+        entities: [...base.entities, ...incoming],
         chips: [...base.chips, ...(m.chips ?? [])],
         rules: [...base.rules, ...(m.rules ?? [])],
         schedules: [...base.schedules, ...(m.schedules ?? [])],
@@ -123,7 +143,7 @@ export function reduce(s: HomeState, m: ServerMessage): HomeState {
         const i = s.entities.findIndex((e) => e.id === m.entity.id);
         const entities = s.entities.slice();
         if (i < 0) entities.push(m.entity);
-        else entities[i] = m.entity;
+        else entities[i] = mergePreviousReadings(m.entity, entities[i]);
         return { ...s, entities };
       }
     case 'chip': {

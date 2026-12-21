@@ -236,6 +236,7 @@ exec docker run --rm \
   ${KS_TEST_CRASH:+-e KS_TEST_CRASH=1} \
   ${KS_NO_PLUGINS:+-e KS_NO_PLUGINS=1} \
   ${KS_COMMISSIONER:+-e KS_COMMISSIONER=1} \
+  ${KS_BOOT_DEBUG:+-e KS_BOOT_DEBUG=1} \
   -e KS_UID="$(id -u)" -e KS_GID="$(id -g)" \
   "${DOCKER_MEM_ARGS[@]}" \
   --cpus "${MATTER_CPUS:-2}" \

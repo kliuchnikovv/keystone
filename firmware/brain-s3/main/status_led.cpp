@@ -16,6 +16,7 @@ constexpr int kMaxBrightness = 12;
 led_strip_handle_t g_strip = nullptr;
 State g_state = State::Booting;
 std::uint32_t g_last_ms = 0;
+bool g_debug_hold = false;
 
 struct Rgb { std::uint8_t r, g, b; };
 
@@ -69,13 +70,22 @@ void init() {
 void set(State s) {
   if (s == g_state) return;
   g_state = s;
+  if (g_debug_hold) return;
   if (!pulsing(s)) apply(base_colour(s));
 }
 
 State current() { return g_state; }
 
+void debug_hold(bool on) { g_debug_hold = on; }
+
+void debug_rgb(std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+  if (g_strip == nullptr) return;
+  led_strip_set_pixel(g_strip, 0, r, g, b);
+  led_strip_refresh(g_strip);
+}
+
 void tick(std::uint32_t now_ms) {
-  if (g_strip == nullptr || !pulsing(g_state)) return;
+  if (g_strip == nullptr || g_debug_hold || !pulsing(g_state)) return;
   if (now_ms - g_last_ms < 50) return;
   g_last_ms = now_ms;
 

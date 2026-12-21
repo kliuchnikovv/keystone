@@ -422,6 +422,9 @@ constexpr std::uint8_t  kOnOffAttr = 0x01;
 using Registry = core::EntityRegistry<>;
 void app_on_state(void* ctx, std::uint16_t entity, std::uint8_t attr, const hubproto::Value& v);
 void app_on_cmd_result(std::uint16_t seq, hubproto::CmdAckStatus status);
+QueueHandle_t g_matter_undeclare_q = nullptr;
+std::atomic<int> g_setup_force{0};  // 1 = open the access point, 2 = close it
+Registry* g_reg = nullptr;
 using Dispatcher = core::CommandDispatcher<Registry>;
 using Rules = core::RuleEngine<Dispatcher>;
 using Reconciler = core::Reconciler<Dispatcher>;
@@ -632,8 +635,84 @@ void ev_state(std::uint16_t entity_id, std::uint8_t attr_id, const hubproto::Val
   xSemaphoreGive(g_ev_mu);
 }
 
+// Last known read-only sensor readings kept in RAM across chip resyncs
+// (e.g. thread-c6 reboot while a sleepy Matter sensor is asleep). Writable
+// actuator attributes are never cached here so Reconciler semantics stay exact.
+struct CachedReading {
+  bool used = false;
+  std::uint16_t entity_id = 0;
+  std::uint8_t attr_id = 0;
+  hubproto::Value value{};
+};
+constexpr std::size_t kMaxCachedReadings = 64;
+EXT_RAM_BSS_ATTR CachedReading g_last_readings[kMaxCachedReadings];
+portMUX_TYPE g_readings_mux = portMUX_INITIALIZER_UNLOCKED;
+
+void readings_remember(std::uint16_t entity_id, std::uint8_t attr_id, const hubproto::Value& v) {
+  portENTER_CRITICAL(&g_readings_mux);
+  CachedReading* free_slot = nullptr;
+  for (auto& r : g_last_readings) {
+    if (r.used && r.entity_id == entity_id && r.attr_id == attr_id) {
+      r.value = v;
+      portEXIT_CRITICAL(&g_readings_mux);
+      return;
+    }
+    if (!r.used && free_slot == nullptr) free_slot = &r;
+  }
+  if (free_slot != nullptr) {
+    free_slot->used = true;
+    free_slot->entity_id = entity_id;
+    free_slot->attr_id = attr_id;
+    free_slot->value = v;
+  }
+  portEXIT_CRITICAL(&g_readings_mux);
+}
+
+void readings_forget(std::uint16_t entity_id) {
+  portENTER_CRITICAL(&g_readings_mux);
+  for (auto& r : g_last_readings) {
+    if (r.used && r.entity_id == entity_id) r.used = false;
+  }
+  portEXIT_CRITICAL(&g_readings_mux);
+}
+
+void readings_restore(Registry& reg, std::uint16_t entity_id) {
+  CachedReading local[8];
+  std::size_t n = 0;
+  portENTER_CRITICAL(&g_readings_mux);
+  for (const auto& r : g_last_readings) {
+    if (r.used && r.entity_id == entity_id && n < 8) local[n++] = r;
+  }
+  portEXIT_CRITICAL(&g_readings_mux);
+  if (n == 0) return;
+  const auto* e = reg.find(entity_id);
+  if (e == nullptr) return;
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::uint8_t a = 0; a < e->attr_count; ++a) {
+      if (e->attrs[a].attr_id != local[i].attr_id) continue;
+      if ((e->attrs[a].flags & hubproto::kFlagWritable) != 0) break;
+      if (e->attrs[a].has_value) break;
+      reg.set_value(entity_id, local[i].attr_id, local[i].value);
+      break;
+    }
+  }
+}
+
 void on_state_change(void* /*ctx*/, std::uint16_t entity_id, std::uint8_t attr_id,
                      const hubproto::Value& v) {
+  if (g_reg != nullptr) {
+    const auto* e = g_reg->find(entity_id);
+    if (e != nullptr) {
+      for (std::uint8_t a = 0; a < e->attr_count; ++a) {
+        if (e->attrs[a].attr_id == attr_id) {
+          if ((e->attrs[a].flags & hubproto::kFlagWritable) == 0) {
+            readings_remember(entity_id, attr_id, v);
+          }
+          break;
+        }
+      }
+    }
+  }
   app_on_state(nullptr, entity_id, attr_id, v);
   ev_state(entity_id, attr_id, v);
   ESP_LOGD(kTag, "STATE entity=0x%04x attr=0x%02x value=%u",
@@ -730,7 +809,6 @@ const char* attr_name(std::uint8_t id);
 void fmt_value(char* buf, std::size_t cap, hubproto::ValueType vt, const hubproto::Value& v);
 
 Reconciler* g_rec = nullptr;
-Registry* g_reg = nullptr;
 SemaphoreHandle_t g_rec_mu = nullptr;
 
 void rec_note_command(void* /*ctx*/, std::uint16_t entity, std::uint8_t attr,
@@ -861,6 +939,7 @@ void on_bus_forward(void* ctx, const hubproto::Header& h,
       // hub knows, not the DECLARE as it came.
       hubproto::DeclareView view{};
       if (g_reg != nullptr && hubproto::decode_declare(p, len, view)) {
+        readings_restore(*g_reg, view.entity_id);
         const char* name = g_reg->name_of(view.entity_id);
         hubproto::AttrDecl attrs[8];
         const std::uint8_t n = view.attr_count > 8 ? 8 : view.attr_count;
@@ -3205,7 +3284,6 @@ void app_on_state(void* /*ctx*/, std::uint16_t entity, std::uint8_t attr, const 
 // The coordinator drops the entities on the task that delivered its message (the
 // UART RX task), so the news is queued for the main loop, which owns the clients.
 QueueHandle_t g_gone_q = nullptr;
-QueueHandle_t g_matter_undeclare_q = nullptr;
 std::atomic<bool> g_gone_resync{false};
 
 void app_on_entity_gone(void* /*ctx*/, std::uint16_t entity) noexcept {
@@ -3564,6 +3642,7 @@ void forget_matter_entities(const std::uint16_t* ids, std::size_t n) {
       if (g_rec->desired().clear_entity(ids[i]) > 0) g_rec->note_dirty();
       if (g_reg->names().clear_name(ids[i])) names_changed = true;
       if (g_reg->rooms().clear_room(ids[i])) rooms_changed = true;
+      readings_forget(ids[i]);
     }
     xSemaphoreGiveRecursive(g_rec_mu);
   }
@@ -3695,6 +3774,10 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
         // with it) and the network (the hub leaves the access point's channel for the home router's).
         setup_token_request(token, now);
         wifi_request(ssid, pass, now);
+        // Setup is done: clear the force-flag so the AP closes once the new network comes up.
+        // Without this the AP stays open after a BOOT-button re-onboarding (`g_setup_policy.force(true)`
+        // never cleared) and the LED keeps pulsing blue forever.
+        g_setup_force = 2;
         ESP_LOGI(kTag, "setup: network %s and a new app token accepted", ssid);
       }
       std::memset(pass, 0, sizeof(pass));
@@ -4566,7 +4649,6 @@ int cmd_webtoken(int argc, char** argv) {
 // radio and server side.
 core::SetupPolicy g_setup_policy;
 std::atomic<bool> g_ap_up{false};
-std::atomic<int> g_setup_force{0};  // from the console: 1 = open the access point, 2 = close it
 
 struct PendingToken {
   bool pending = false;
@@ -4640,8 +4722,13 @@ void setup_service(std::uint32_t now) {
     std::memset(g_new_token.token, 0, sizeof(g_new_token.token));
   }
   const int f = g_setup_force.exchange(0);
-  if (f == 1) g_setup_policy.force(true);
-  else if (f == 2) g_setup_policy.force(false);
+  if (f == 1) {
+    ESP_LOGW(kTag, "setup: forcing the access point on");
+    g_setup_policy.force(true);
+  } else if (f == 2) {
+    ESP_LOGW(kTag, "setup: forcing the access point off");
+    g_setup_policy.force(false);
+  }
   if (setup_code() == nullptr) return;
   g_setup_policy.update(now, s_wifi_up, s_wifi_have_creds);
   const bool want = g_setup_policy.ap_wanted();
@@ -4670,16 +4757,154 @@ void setup_button_task(void*) {
   gpio_config(&cfg);
   core::ButtonHold hold(kSetupButtonHoldMs / kSetupButtonPollMs,
                         kSetupButtonDebounceMs / kSetupButtonPollMs);
+  // No ESP_LOG* from this task — ESP_LOGW goes through newlib's vfprintf, which at Matter-build
+  // call depth needs 4+ KB of stack and overflows (reboot loop each time the fire path ran).
+  // The main loop logs in setup_service() when it picks up g_setup_force.
   while (true) {
     const bool pressed = gpio_get_level(kSetupButtonGpio) == 0;  // pulled up, active-low
-    if (hold.tick(pressed)) {
-      ESP_LOGW(kTag, "setup: BOOT held %u s → opening setup mode",
-               static_cast<unsigned>(kSetupButtonHoldMs / 1000u));
-      g_setup_force = 1;
-    }
+    if (hold.tick(pressed)) g_setup_force = 1;
     vTaskDelay(pdMS_TO_TICKS(kSetupButtonPollMs));
   }
 }
+
+#ifdef KS_BOOT_DEBUG
+// -------------------------------------------------------------------------------------------------
+// BOOT button diagnostic: timestamped GPIO0 edge logger + live LED feedback. Runs when built with
+// -DKS_BOOT_DEBUG=1. Vanishes in a normal build.
+//
+// The ISR writes every GPIO0 transition (microsecond timestamp + level) to a 256-slot ring buffer.
+// A consumer task drives the on-board WS2812: red while LOW, green once 5 s of continuous LOW
+// has been reached (what setup_button_task is waiting for), dim blue idle. When the pin goes
+// quiet (≥500 ms of continuous HIGH after any activity), it prints a per-press summary:
+//   edges, press duration, total LOW time, longest contiguous LOW, longest HIGH between contacts,
+// plus a run-length trace of the first 24 segments.
+// -------------------------------------------------------------------------------------------------
+namespace boot_dbg {
+
+constexpr int kMaxEdges = 256;
+struct Edge { std::int64_t t_us; std::uint8_t level; };
+Edge g_log[kMaxEdges];
+volatile int g_count = 0;
+volatile std::int64_t g_last_edge_us = 0;
+portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
+
+void IRAM_ATTR isr(void*) {
+  const std::int64_t now = esp_timer_get_time();
+  const int lvl = gpio_get_level(kSetupButtonGpio);
+  portENTER_CRITICAL_ISR(&g_mux);
+  if (g_count < kMaxEdges) {
+    g_log[g_count].t_us = now;
+    g_log[g_count].level = static_cast<std::uint8_t>(lvl);
+    ++g_count;
+  }
+  g_last_edge_us = now;
+  portEXIT_CRITICAL_ISR(&g_mux);
+}
+
+void task(void*) {
+  // Take over the LED so the normal status_led colours do not fight us.
+  status_led::debug_hold(true);
+  status_led::debug_rgb(0, 0, 3);  // dim blue = idle
+
+  gpio_config_t cfg = {};
+  cfg.pin_bit_mask = 1ULL << kSetupButtonGpio;
+  cfg.mode = GPIO_MODE_INPUT;
+  cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+  cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+  cfg.intr_type = GPIO_INTR_ANYEDGE;
+  gpio_config(&cfg);
+  // May already be installed by another component; ignore the "already installed" error.
+  (void)gpio_install_isr_service(0);
+  gpio_isr_handler_add(kSetupButtonGpio, isr, nullptr);
+
+  printf("[boot-dbg] GPIO0 edge logger armed — press BOOT, look at the LED, read the summary here\n");
+  fflush(stdout);
+
+  unsigned press_num = 0;
+  bool was_low = false;
+  std::int64_t press_start_us = 0;
+  bool fired_long = false;
+
+  while (true) {
+    const bool level_high = gpio_get_level(kSetupButtonGpio) != 0;
+    const std::int64_t now = esp_timer_get_time();
+
+    if (!level_high) {
+      if (!was_low) {
+        press_start_us = now;
+        fired_long = false;
+      }
+      was_low = true;
+      if (now - press_start_us >= 5000000) {
+        if (!fired_long) {
+          fired_long = true;
+          printf("[boot-dbg] *** GPIO0 has been LOW for 5 s straight — setup would fire now ***\n");
+          fflush(stdout);
+        }
+        status_led::debug_rgb(0, 40, 0);  // bright green = hold target reached
+      } else {
+        status_led::debug_rgb(40, 0, 0);  // bright red = pressed
+      }
+    } else {
+      was_low = false;
+      status_led::debug_rgb(0, 0, 3);     // dim blue = idle
+    }
+
+    // Flush the edge log 500 ms after the last transition, if anything was recorded.
+    int n;
+    std::int64_t last_edge;
+    portENTER_CRITICAL(&g_mux);
+    n = g_count;
+    last_edge = g_last_edge_us;
+    portEXIT_CRITICAL(&g_mux);
+
+    if (n > 0 && level_high && (now - last_edge) >= 500000) {
+      Edge local[kMaxEdges];
+      int cnt;
+      portENTER_CRITICAL(&g_mux);
+      cnt = g_count;
+      if (cnt > kMaxEdges) cnt = kMaxEdges;
+      for (int i = 0; i < cnt; ++i) local[i] = g_log[i];
+      g_count = 0;
+      portEXIT_CRITICAL(&g_mux);
+
+      ++press_num;
+      const std::int64_t t0 = local[0].t_us;
+      std::int64_t total_low = 0, longest_low = 0, longest_high = 0;
+      for (int i = 0; i + 1 < cnt; ++i) {
+        const std::int64_t dt = local[i + 1].t_us - local[i].t_us;
+        if (local[i].level == 0) {
+          total_low += dt;
+          if (dt > longest_low) longest_low = dt;
+        } else {
+          if (dt > longest_high) longest_high = dt;
+        }
+      }
+      const std::int64_t duration = local[cnt - 1].t_us - t0;
+      printf("[boot-dbg] press #%u: edges=%d duration=%lldms total_low=%lldms longest_low=%lldms longest_high=%lldms\n",
+             press_num, cnt,
+             static_cast<long long>(duration / 1000),
+             static_cast<long long>(total_low / 1000),
+             static_cast<long long>(longest_low / 1000),
+             static_cast<long long>(longest_high / 1000));
+      printf("[boot-dbg] trace:");
+      for (int i = 0; i + 1 < cnt && i < 24; ++i) {
+        const std::int64_t dt_us = local[i + 1].t_us - local[i].t_us;
+        const char* tag = local[i].level == 0 ? "L" : "H";
+        if (dt_us < 1000) printf(" %s%lldus", tag, static_cast<long long>(dt_us));
+        else printf(" %s%lldms", tag, static_cast<long long>(dt_us / 1000));
+      }
+      if (cnt > 25) printf(" ...");
+      printf("\n");
+      fflush(stdout);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(20));  // 50 Hz UI update is enough for the LED; the ISR does the real work
+  }
+}
+
+}  // namespace boot_dbg
+#endif  // KS_BOOT_DEBUG
 
 // setup [on|off]: the first-time setup access point. Shows the state and the code (the console is physical access).
 int cmd_setup(int argc, char** argv) {
@@ -4741,7 +4966,12 @@ extern "C" void app_main(void) {
 
   // BOOT button → setup mode (long press). Independent of everything else; only touches
   // the already-atomic g_setup_force, which the main loop picks up in setup_service().
-  xTaskCreate(setup_button_task, "setup_btn", 2048, nullptr, 2, nullptr);
+  xTaskCreate(setup_button_task, "setup_btn", 4096, nullptr, 2, nullptr);
+#ifdef KS_BOOT_DEBUG
+  // Debug: timestamped GPIO0 edge logger + live LED feedback (red=pressed, green=5s hold, blue=idle).
+  // 6 KB stack because the task calls printf (newlib vfprintf is heavy at Matter build depth).
+  xTaskCreate(boot_dbg::task, "boot_dbg", 6144, nullptr, 2, nullptr);
+#endif
 
   // Event history first: everything below may emit.
   g_ev_mu = xSemaphoreCreateMutex();
@@ -6206,7 +6436,10 @@ extern "C" void app_main(void) {
     // ---- Status LED: derive state from Wi-Fi + chip health ----
     if (status_led::current() != status_led::State::Off) {
       status_led::State ls;
-      if (g_ap_up && !s_wifi_up) {
+      if (g_ap_up) {
+        // Setup AP open — pulsing blue, regardless of STA state. During re-onboarding
+        // the hub is on the home Wi-Fi AND also an AP (APSTA); the LED must still show
+        // Setup, otherwise there is no visual confirmation that BOOT fired.
         ls = status_led::State::Setup;
       } else {
         const bool wifi = s_wifi_up.load();

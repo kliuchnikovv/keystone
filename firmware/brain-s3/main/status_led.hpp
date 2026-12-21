@@ -23,4 +23,10 @@ void set(State s);
 State current();
 void tick(std::uint32_t now_ms);
 
+// Debug override: while hold is true, set()/tick() store state but do not write
+// the strip, so a diagnostic task can drive the LED directly via debug_rgb().
+// Values are raw bytes 0-255; the normal `kMaxBrightness=12` cap does not apply.
+void debug_hold(bool on);
+void debug_rgb(std::uint8_t r, std::uint8_t g, std::uint8_t b);
+
 }  // namespace status_led
