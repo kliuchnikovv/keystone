@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, View } from './kit';
+import { ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View } from './kit';
 import { useDiscovery } from '../hooks/useDiscovery';
 import { describeSetupFailure, generateToken, normalizeSetupCode, setupCodeProblem } from '../model/setup';
 import { signalText, wifiRequest } from '../model/automation';
@@ -101,7 +101,8 @@ export function SetupScreen({ onCancel, onDone, socketFactory, url }: SetupScree
   };
 
   return (
-    <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={[styles.screen, { backgroundColor: t.bg }]}>
+    <SafeAreaView style={[styles.screen, { backgroundColor: t.bg }]}>
+      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.screen}>
       <ScrollView contentContainerStyle={styles.form} keyboardShouldPersistTaps="handled">
         <Text style={[styles.h1, { color: t.text }]}>Set up a new hub</Text>
 
@@ -168,7 +169,8 @@ export function SetupScreen({ onCancel, onDone, socketFactory, url }: SetupScree
 
         {step === 'finish' && result && <Finish ssid={result.ssid} settings={result.settings} onDone={onDone} onBack={onCancel} />}
       </ScrollView>
-    </KeyboardAvoidingView>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }
 

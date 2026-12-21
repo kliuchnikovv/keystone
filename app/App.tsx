@@ -171,11 +171,13 @@ export default function App() {
       <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
         <ActivityIndicator />
       </View>
-    ) : settings === null && settingUp ? (
+    ) : settingUp ? (
       <SetupScreen
         onCancel={() => setSettingUp(false)}
         onDone={(s) => {
           setSettingUp(false);
+          setEditing(false);
+          setPending(null);
           void store.save(s).then(() => setSettings(s));
         }}
       />
