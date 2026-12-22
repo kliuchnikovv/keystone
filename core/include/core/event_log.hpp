@@ -39,8 +39,9 @@ enum class CmdSource : std::uint8_t {
   Unknown = 0, Console = 1, App = 2, Rule = 3, Schedule = 4, Timer = 5, Scene = 6,
   Matter = 7,     // a Matter controller (Apple Home …) asked through the bridge
   Reconcile = 8,  // the hub put a device back to what it had last asked for
+  Button = 9,     // somebody pressed a remote control and the hub ran what it was told to
 };
-inline constexpr std::uint8_t kCmdSourceMax = 8;
+inline constexpr std::uint8_t kCmdSourceMax = 9;
 
 enum class SceneVia : std::uint8_t { Console = 0, App = 1, Rule = 2, Schedule = 3, Timer = 4 };
 enum class ChipEv : std::uint8_t { Lost = 0, Resumed = 1, Rebooted = 2, Flapping = 3 };

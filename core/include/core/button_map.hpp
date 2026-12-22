@@ -190,7 +190,7 @@ class ButtonMap {
   bool forget(std::uint16_t button) noexcept {
     Button* e = find_mut(button);
     if (e == nullptr) return false;
-    *e = Button{};
+    reset(*e);
     return true;
   }
 
@@ -263,7 +263,7 @@ class ButtonMap {
   }
 
   void clear_all() noexcept {
-    for (Button& e : items_) e = Button{};
+    for (std::size_t i = 0; i < MaxButtons; ++i) reset(items_[i]);
   }
 
   std::size_t serialized_size() const noexcept {
@@ -343,6 +343,22 @@ class ButtonMap {
   }
 
  private:
+  // Field by field, not `b = Button{}`: assigning a fresh aggregate that holds an array of
+  // bindings makes the xtensa GCC of ESP-IDF 5.5 die with an internal compiler error
+  // (gimple_add_tmp_var, gimplify.cc:774). The behaviour is identical.
+  static void reset(Button& b) noexcept {
+    b.active = false;
+    b.entity_id = 0;
+    b.seen = 0;
+    b.bound_to = 0;
+    for (std::size_t g = 0; g < kGestures; ++g) {
+      b.gestures[g].op = Op::None;
+      b.gestures[g].entity = 0;
+      b.gestures[g].attr = 0;
+      b.gestures[g].value = hubproto::Value{};
+    }
+  }
+
   static std::uint16_t gesture_bit(Gesture g) noexcept {
     return static_cast<std::uint16_t>(1u << static_cast<std::uint8_t>(g));
   }
@@ -367,7 +383,7 @@ class ButtonMap {
     if (e != nullptr) return e;
     for (Button& f : items_) {
       if (!f.active) {
-        f = Button{};
+        reset(f);
         f.active = true;
         f.entity_id = button;
         return &f;

@@ -197,6 +197,7 @@ const COMMAND_VIA: Record<string, string> = {
   scene: 'by a scene',
   matter: 'from a Matter controller',
   reconcile: 'to restore its last setting',
+  button: 'from a button',
 };
 
 function sceneWords(e: HistoryEvent): string {

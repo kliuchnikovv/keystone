@@ -634,6 +634,7 @@ inline const char* event_what(const Event& e) noexcept {
         case CmdSource::Scene: return "scene";
         case CmdSource::Matter: return "matter";
         case CmdSource::Reconcile: return "reconcile";
+        case CmdSource::Button: return "button";
         case CmdSource::Unknown: break;
       }
       return nullptr;
