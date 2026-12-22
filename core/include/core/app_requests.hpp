@@ -120,6 +120,7 @@ inline bool parse_cmp(const char* s, CmpOp& op) {
   else if (!std::strcmp(s, "<=")) op = CmpOp::Le;
   else if (!std::strcmp(s, ">")) op = CmpOp::Gt;
   else if (!std::strcmp(s, ">=")) op = CmpOp::Ge;
+  else if (!std::strcmp(s, "last_seen_gt")) op = CmpOp::LastSeenGt;
   else return false;
   return true;
 }
@@ -388,13 +389,23 @@ Outcome rule_add(Reg& reg, const Scenes& scenes, Engine& rules, const Reader& r,
   if (when < 0 || then < 0) return Outcome::fail(Err::BadArgs, "when/then required");
   const AttrState* ws = nullptr;
   if (!detail::lookup(reg, r, when, true, ru.trigger_entity, ru.trigger_attr, ws, fail, "when")) return fail;
-  char opname[6];
+  char opname[16];
   if (!r.get_string(r.find(when, "op"), opname, sizeof(opname)) || !detail::parse_cmp(opname, ru.op)) {
     return Outcome::fail(Err::BadArgs, "when.op");
   }
   if (ru.op == CmpOp::Always) {
     ru.operand.type = ws->value_type;
     ru.operand.len = static_cast<std::uint8_t>(hubproto::value_size(ws->value_type));
+  } else if (ru.op == CmpOp::LastSeenGt) {
+    // "was last seen more than N seconds ago". Operand is seconds, independent
+    // of the trigger attribute's value type (the attr itself is a hint about
+    // which sensor matters; the brain's LastSeen keys only on the entity).
+    std::int64_t secs = 0;
+    const int v = r.find(when, "value");
+    if (v < 0 || !r.get_i64(v, secs) || secs < 1 || secs > 86400) {
+      return Outcome::fail(Err::BadArgs, "when.value: seconds, 1..86400");
+    }
+    ru.operand = hubproto::Value::make_u32(static_cast<std::uint32_t>(secs));
   } else if (!to_value(read_scalar(r, r.find(when, "value")), ws->value_type, ru.operand)) {
     return Outcome::fail(Err::BadArgs, "when.value does not fit the attribute");
   }

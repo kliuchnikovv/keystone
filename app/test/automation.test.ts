@@ -533,6 +533,29 @@ describe('the draft of a rule', () => {
     expect(opsFor(brightness)).not.toContain('any');
     expect(opsFor(null)).toContain('any');
   });
+  it('offers "has not been seen" only on the trigger, only for sensor attributes', () => {
+    expect(opsFor(presence, true)).toContain('last_seen_gt');       // occupied, the trigger slot
+    expect(opsFor(presence, false)).not.toContain('last_seen_gt');  // the "and" slot: no
+    expect(opsFor(brightness, true)).not.toContain('last_seen_gt'); // a lamp level is not activity
+  });
+  it('turns "has not been seen" into seconds and a readable sentence', () => {
+    const d = draft();
+    d.trigger = { option: presence, op: 'last_seen_gt', value: '10' };
+    const built = draftRequest(d) as { ok: true; value: { when: { op: string; value: number } } };
+    expect(built.ok).toBe(true);
+    expect(built.value.when.op).toBe('last_seen_gt');
+    expect(built.value.when.value).toBe(600);  // 10 minutes -> 600 seconds
+    expect(draftToSentence(d)).toMatch(/has not been seen for at least 10 min/);
+  });
+  it('rejects a "has not been seen" value outside 1..1440 minutes', () => {
+    const d = draft();
+    d.trigger = { option: presence, op: 'last_seen_gt', value: '0' };
+    expect(draftRequest(d)).toMatchObject({ ok: false, error: expect.stringMatching(/minutes/) });
+    d.trigger = { option: presence, op: 'last_seen_gt', value: '1441' };
+    expect(draftRequest(d)).toMatchObject({ ok: false, error: expect.stringMatching(/minutes/) });
+    d.trigger = { option: presence, op: 'last_seen_gt', value: 'abc' };
+    expect(draftRequest(d)).toMatchObject({ ok: false, error: expect.stringMatching(/minutes/) });
+  });
 });
 
 // ---- one draft for every kind of automation ------------------------------------------------

@@ -30,6 +30,9 @@ export const COMPARISONS: { op: CmpOp; label: string }[] = [
   { op: '>=', label: 'is at least' },
   { op: '<', label: 'is below' },
   { op: '<=', label: 'is at most' },
+  // The trigger's operand is minutes in the UI (converted to seconds on the wire),
+  // so the label reads naturally next to a minutes number.
+  { op: 'last_seen_gt', label: 'has not been seen for at least' },
 ];
 
 export function opText(op: CmpOp): string {
@@ -173,9 +176,11 @@ export function describeRule(r: Rule, entities: Entity[]): { when: string; then:
   const when =
     r.when.op === 'any'
       ? `When ${who} ${what} changes`
-      : presence
-        ? `When ${who} ${presenceValueText(attr!.name, r.when.value ?? null) ?? String(r.when.value)}`
-        : `When ${who} ${what} ${opText(r.when.op)} ${valueFor(entities, r.when.entity, r.when.attr, r.when.value ?? null)}`;
+      : r.when.op === 'last_seen_gt'
+        ? `When ${who} has not been seen for at least ${formatCountdown(Number(r.when.value) || 0)}`
+        : presence
+          ? `When ${who} ${presenceValueText(attr!.name, r.when.value ?? null) ?? String(r.when.value)}`
+          : `When ${who} ${what} ${opText(r.when.op)} ${valueFor(entities, r.when.entity, r.when.attr, r.when.value ?? null)}`;
   let then: string;
   if ('scene' in r.then) {
     then = `apply scene ${r.then.scene}`;
@@ -248,13 +253,29 @@ export function emptyDraft(): RuleDraft {
  */
 export const MAX_EXTRA_CONDITIONS = 1;
 
+/**
+ * Which attributes count as "activity" on the hub (core::is_activity in
+ * core/last_seen.hpp). Only these can carry a `last_seen_gt` trigger — a
+ * power meter's keepalive does not reset the age, so asking "the plug was
+ * last seen more than 10 min ago" would never fire.
+ */
+function isActivitySource(attrName: string): boolean {
+  return attrName === 'occupied' || attrName === 'event' || attrName === 'contact';
+}
+
 /** The comparisons that make sense for an attribute: presence is on/off, numbers compare. */
-export function opsFor(option: AttrOption | null): CmpOp[] {
+export function opsFor(option: AttrOption | null, isTrigger = false): CmpOp[] {
   if (!option) return COMPARISONS.map((c) => c.op);
   // A boolean has nothing to order: only "is" / "is not" (and "changed" for the trigger).
-  if (option.vt === 'bool') return ['any', '==', '!='];
-  // "changed" only reads for the trigger, not for an extra condition.
-  return COMPARISONS.map((c) => c.op).filter((op) => op !== 'any');
+  // last_seen_gt is appended below for the trigger of sensors; everything else keeps
+  // the ordinary comparison list.
+  const base: CmpOp[] = option.vt === 'bool'
+    ? ['any', '==', '!=']
+    : COMPARISONS.map((c) => c.op).filter((op) => op !== 'any' && op !== 'last_seen_gt');
+  // "Was last seen more than N min ago" — trigger only, and only for sensors
+  // whose attribute the hub treats as an activity edge.
+  if (isTrigger && isActivitySource(option.name)) return [...base, 'last_seen_gt'];
+  return base;
 }
 
 /** The value of a condition, as it reads in a sentence: "Someone is there" for presence. */
@@ -286,11 +307,18 @@ export function draftToSentence(d: RuleDraft): string {
     // reads better than "the hall sensor presence is someone is there". So for
     // these the value replaces both the attribute name and the comparison.
     const presence = isPresenceAttr(trigOpt.name);
-    const cmp = t.op === 'any' ? 'changes' : opText(t.op);
-    const val = t.op === 'any' ? '' : ` ${conditionValueText(trigOpt, t.value)}`;
-    const subject = presence ? who : `${who} ${what}`;
-    const middle = presence && t.op !== 'any' ? '' : ` ${cmp}`;
-    parts.push(`When ${subject}${middle}${val}`.replace(/\s+/g, ' ').trim());
+    if (t.op === 'last_seen_gt') {
+      // "When the hall sensor has not been seen for at least 10 min".
+      const minutes = /^\d+$/.test(t.value.trim()) ? Number(t.value.trim()) : 0;
+      const dur = minutes > 0 ? ` ${formatCountdown(minutes * 60)}` : '';
+      parts.push(`When ${who} has not been seen for at least${dur}`.replace(/\s+/g, ' ').trim());
+    } else {
+      const cmp = t.op === 'any' ? 'changes' : opText(t.op);
+      const val = t.op === 'any' ? '' : ` ${conditionValueText(trigOpt, t.value)}`;
+      const subject = presence ? who : `${who} ${what}`;
+      const middle = presence && t.op !== 'any' ? '' : ` ${cmp}`;
+      parts.push(`When ${subject}${middle}${val}`.replace(/\s+/g, ' ').trim());
+    }
   } else {
     parts.push('When …');
   }
@@ -366,6 +394,15 @@ function draftCondition(c: ConditionDraft, label: string, allowAny: boolean): Bu
   if (c.op === 'any') {
     if (!allowAny) return { ok: false, error: `${label}: pick a comparison` };
     return { ok: true, value: { entity: c.option.entity, attr: c.option.attr, op: 'any' } };
+  }
+  if (c.op === 'last_seen_gt') {
+    // The person types minutes (1..1440 = up to a day); the hub takes seconds.
+    const t = c.value.trim();
+    const n = /^\d+$/.test(t) ? Number(t) : NaN;
+    if (!Number.isFinite(n) || n < 1 || n > 1440) {
+      return { ok: false, error: `${label}: minutes, 1..1440` };
+    }
+    return { ok: true, value: { entity: c.option.entity, attr: c.option.attr, op: 'last_seen_gt', value: n * 60 } };
   }
   const v = parseInput(c.option.name, c.option.vt, c.value);
   if (!v.ok) return { ok: false, error: `${label}: ${v.error}` };

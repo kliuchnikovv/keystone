@@ -296,6 +296,41 @@ TEST_CASE("rule.add rejects what the console would let through, and what makes n
   CHECK(h.rules.rule_count() == 0);  // nothing half-added
 }
 
+TEST_CASE("rule.add parses last_seen_gt as seconds, independent of the trigger attribute") {
+  Home h;
+  // Entity 258 is the Occupancy sensor (attr 80 = kOccupied, bool). For
+  // LastSeenGt we expect the value field to be seconds, not a bool.
+  const auto ok = h.rule_add(R"({
+    "when":{"entity":258,"attr":80,"op":"last_seen_gt","value":600},
+    "then":{"entity":257,"attr":1,"value":false}
+  })");
+  REQUIRE(ok.ok);
+  REQUIRE(h.rules.rule_count() == 1);
+  const Rule* r = h.rules.rule_at(0);
+  REQUIRE(r != nullptr);
+  CHECK(r->op == CmpOp::LastSeenGt);
+  CHECK(r->trigger_entity == 258);
+  CHECK(r->trigger_attr == 80);
+  CHECK(r->operand.type == hubproto::ValueType::U32);
+  CHECK(r->operand.as_u32() == 600);
+
+  // Range and type checks for the seconds value.
+  struct Case { std::string args; Err err; };
+  const std::vector<Case> bad = {
+      {R"({"when":{"entity":258,"attr":80,"op":"last_seen_gt","value":0},"then":{"entity":257,"attr":1,"value":false}})", Err::BadArgs},        // zero
+      {R"({"when":{"entity":258,"attr":80,"op":"last_seen_gt","value":86401},"then":{"entity":257,"attr":1,"value":false}})", Err::BadArgs},    // > 1 day
+      {R"({"when":{"entity":258,"attr":80,"op":"last_seen_gt","value":"600"},"then":{"entity":257,"attr":1,"value":false}})", Err::BadArgs},   // string
+      {R"({"when":{"entity":258,"attr":80,"op":"last_seen_gt"},"then":{"entity":257,"attr":1,"value":false}})", Err::BadArgs},                  // no value
+  };
+  for (const auto& c : bad) {
+    CAPTURE(c.args);
+    const auto o = h.rule_add(c.args);
+    CHECK_FALSE(o.ok);
+    CHECK(o.err == c.err);
+  }
+  CHECK(h.rules.rule_count() == 1);  // only the good one stuck
+}
+
 TEST_CASE("rule table limit and rule.del") {
   Home h;
   for (int i = 0; i < 4; ++i) REQUIRE(h.rule_add(kRule).ok);

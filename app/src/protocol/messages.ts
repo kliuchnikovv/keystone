@@ -62,7 +62,7 @@ export interface HubInfo {
   sun?: { rise: string; set: string } | null;
 }
 
-export type CmpOp = 'any' | '==' | '!=' | '<' | '<=' | '>' | '>=';
+export type CmpOp = 'any' | '==' | '!=' | '<' | '<=' | '>' | '>=' | 'last_seen_gt';
 
 export interface Rule {
   index: number;

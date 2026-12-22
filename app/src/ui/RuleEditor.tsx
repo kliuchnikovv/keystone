@@ -163,7 +163,9 @@ function ConditionBlock({
   value: ConditionDraft;
   onChange(c: ConditionDraft): void;
 }) {
-  const ops = opsFor(value.option).filter((op) => allowAny || op !== 'any');
+  // `allowAny` is only set for the trigger (the only slot the hub lets be clock-
+  // driven), so it doubles as "is this a trigger?" for ops that only make sense there.
+  const ops = opsFor(value.option, allowAny).filter((op) => allowAny || op !== 'any');
   const opLabel = (op: string) => COMPARISONS.find((c) => c.op === op)?.label ?? op;
   return (
     <View style={styles.group}>
@@ -190,9 +192,20 @@ function ConditionBlock({
           />
         )}
       </ChipRow>
-      {value.option && value.op !== 'any' && (
+      {value.option && value.op !== 'any' && value.op !== 'last_seen_gt' && (
         <View style={{ marginTop: 8 }}>
           <ValueInput scope={scope} option={value.option} value={value.value} onChange={(v) => onChange({ ...value, value: v })} />
+        </View>
+      )}
+      {value.option && value.op === 'last_seen_gt' && (
+        <View style={{ marginTop: 8 }}>
+          <Input
+            label={`${scope} minutes`}
+            value={value.value}
+            onChangeText={(v) => onChange({ ...value, value: v })}
+            placeholder="minutes, 1..1440"
+            keyboardType="number-pad"
+          />
         </View>
       )}
     </View>
