@@ -1813,6 +1813,7 @@ bool parse_op(const char* s, core::CmpOp& op) {
   else if (!std::strcmp(s, ">")) op = core::CmpOp::Gt;
   else if (!std::strcmp(s, ">=")) op = core::CmpOp::Ge;
   else if (!std::strcmp(s, "any")) op = core::CmpOp::Always;
+  else if (!std::strcmp(s, "last_seen_gt")) op = core::CmpOp::LastSeenGt;
   else return false;
   return true;
 }
@@ -1826,6 +1827,7 @@ const char* op_str(core::CmpOp op) {
     case core::CmpOp::Gt: return ">";
     case core::CmpOp::Ge: return ">=";
     case core::CmpOp::Always: return "any";
+    case core::CmpOp::LastSeenGt: return "last_seen_gt";
   }
   return "?";
 }
@@ -1971,6 +1973,16 @@ void handle_rule(Req* r, const Registry& reg, Rules& rules) {
     if (any) {
       ru.operand.type = tvt;
       ru.operand.len = static_cast<std::uint8_t>(hubproto::value_size(tvt));
+    } else if (ru.op == core::CmpOp::LastSeenGt) {
+      // The operand is seconds (1..86400), not a value of the trigger attribute.
+      // Same rule the app protocol side applies in core::app::rule_add.
+      char* end = nullptr;
+      const long s = std::strtol(argv[5], &end, 10);
+      if (end == argv[5] || *end != '\0' || s < 1 || s > 86400) {
+        std::snprintf(out, cap, "%s: last_seen_gt wants seconds, 1..86400\n", argv[5]);
+        return;
+      }
+      ru.operand = hubproto::Value::make_u32(static_cast<std::uint32_t>(s));
     } else if (!parse_value(argv[5], tvt, ru.operand)) {
       std::snprintf(out, cap, "%s: bad value for that attribute\n", argv[5]);
       return;
