@@ -290,3 +290,40 @@ TEST_CASE("a button nobody has heard from has no record") {
   CHECK_FALSE(m.clear(0x0100, Gesture::On));
   CHECK(m.save(nullptr, 0) == 0);
 }
+
+TEST_CASE("a device that is gone takes its functions with it") {
+  // Entity ids are recycled: a Zigbee device gets its id back on a re-pair, and a Matter id is
+  // handed to the next node that joins. A gesture still pointing at a dead id would, once a
+  // different device holds it, switch the wrong thing.
+  Map m;
+  CHECK(m.set(0x0100, Gesture::On, toggle(0x0101)) == Map::Err::Ok);
+  CHECK(m.set(0x0100, Gesture::Off, toggle(0x0102)) == Map::Err::Ok);
+  CHECK(m.forget_target(0x0101));
+  const Map::Button* b = m.find(0x0100);
+  REQUIRE(b != nullptr);
+  CHECK(b->gestures[static_cast<std::size_t>(Gesture::On)].op == Op::None);
+  CHECK(b->gestures[static_cast<std::size_t>(Gesture::Off)].entity == 0x0102);  // untouched
+  CHECK_FALSE(m.forget_target(0x0101));  // nothing left to drop
+  CHECK(m.find(0x0100) != nullptr);      // the remote itself stays
+}
+
+TEST_CASE("a bound device that is gone takes the binding with it") {
+  Map m;
+  CHECK(m.bind(0x0100, 0x0101) == Map::Err::Ok);
+  CHECK(m.forget_target(0x0101));
+  CHECK(m.find(0x0100)->bound_to == 0);
+  CHECK(m.sole_target(0x0100) == 0);
+}
+
+TEST_CASE("the table says which scenes its buttons apply") {
+  Map m;
+  Map::Binding sc;
+  sc.op = Op::Scene;
+  sc.entity = core::kSceneTarget;
+  sc.attr = 7;
+  CHECK(m.set(0x0100, Gesture::On, sc) == Map::Err::Ok);
+  CHECK(m.uses_scene(7));
+  CHECK_FALSE(m.uses_scene(8));
+  CHECK(m.clear(0x0100, Gesture::On));
+  CHECK_FALSE(m.uses_scene(7));
+}

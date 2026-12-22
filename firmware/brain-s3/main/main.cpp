@@ -3957,6 +3957,15 @@ void forget_matter_entities(const std::uint16_t* ids, std::size_t n) {
     }
     xSemaphoreGiveRecursive(g_rec_mu);
   }
+  if (g_buttons != nullptr && g_btn_mu != nullptr) {
+    bool dropped = false;
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+    for (std::size_t i = 0; i < n; ++i) {
+      dropped = g_buttons->forget(ids[i]) || g_buttons->forget_target(ids[i]) || dropped;
+    }
+    xSemaphoreGive(g_btn_mu);
+    if (dropped) persist_buttons(*g_buttons);
+  }
   persist_desired();
   if (names_changed) persist_names(g_reg->names());
   if (rooms_changed) persist_rooms(g_reg->rooms());
@@ -4354,18 +4363,25 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
     const bool have_e = reader.get_i64(reader.find(m.args, "entity"), e);
     reader.get_i64(reader.find(m.args, "target"), t64);
     std::uint16_t target = static_cast<std::uint16_t>(t64);
+    std::uint16_t was_bound = 0;
     xSemaphoreTake(g_btn_mu, portMAX_DELAY);
-    if (!bind && have_e) {
-      // The chip unbinds a pair, so the device it was bound to has to be read before the
-      // table forgets it.
+    if (have_e) {
+      // The device it was bound to has to be read before the table forgets it: an unbind
+      // needs it as the pair to undo, and a re-bind to a different device has to take the old
+      // binding off the chip — a Zigbee binding table holds several destinations, so leaving
+      // it would make the remote switch a device the person thinks they detached.
       const auto* was = g_buttons->find(static_cast<std::uint16_t>(e));
-      target = was != nullptr ? was->bound_to : 0;
+      was_bound = was != nullptr ? was->bound_to : 0;
+      if (!bind) target = was_bound;
     }
     o = bind ? core::app::button_bind(reg, *g_buttons, reader, m.args)
              : core::app::button_unbind(reg, *g_buttons, reader, m.args);
     xSemaphoreGive(g_btn_mu);
     if (o.ok) {
       persist_buttons(*g_buttons);
+      if (bind && was_bound != 0 && was_bound != target) {
+        send_bind(bus, static_cast<std::uint16_t>(e), was_bound, false);
+      }
       // A remote that was not bound needs no message: there is nothing on the chip to undo.
       if (have_e && target != 0) {
         send_bind(bus, static_cast<std::uint16_t>(e), target, bind);
@@ -4385,6 +4401,12 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
       for (std::size_t i = 0; i < rules.rule_count(); ++i) {
         const auto* ru = rules.rule_at(i);
         if (ru->action_entity == core::kSceneTarget && ru->action_attr == id) return true;
+      }
+      if (g_buttons != nullptr && g_btn_mu != nullptr) {
+        xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+        const bool on_a_button = g_buttons->uses_scene(id);
+        xSemaphoreGive(g_btn_mu);
+        if (on_a_button) return true;  // scene ids are reused: a button would run another scene
       }
       return false;
     });
@@ -5727,7 +5749,9 @@ extern "C" void app_main(void) {
       // lose what it was taught every time the Zigbee chip restarts.
       if (g_buttons != nullptr && g_btn_mu != nullptr) {
         xSemaphoreTake(g_btn_mu, portMAX_DELAY);
-        const bool had = g_buttons->forget(u.entity);
+        // Both directions: the remote itself is gone, and so is any gesture of another remote
+        // that pointed at it (entity ids are recycled).
+        const bool had = g_buttons->forget(u.entity) | g_buttons->forget_target(u.entity);
         xSemaphoreGive(g_btn_mu);
         if (had) {
           bind_pending_set(u.entity, false);
@@ -6741,10 +6765,14 @@ extern "C" void app_main(void) {
           std::uint16_t target = 0;
           const bool is_bind = argc == 4 && std::strcmp(argv[2], "bind") == 0;
           const bool is_unbind = argc == 3 && std::strcmp(argv[2], "unbind") == 0;
+          std::uint16_t was_bound = 0;
           xSemaphoreTake(g_btn_mu, portMAX_DELAY);
-          if (is_unbind) {
+          {
             const auto* was = g_buttons->find(bid);
-            target = was != nullptr ? was->bound_to : 0;
+            was_bound = was != nullptr ? was->bound_to : 0;
+          }
+          if (is_unbind) {
+            target = was_bound;
             oc = core::app::button_unbind(reg, *g_buttons, jr, msg.args);
           } else if (is_bind) {
             oc = core::app::button_bind(reg, *g_buttons, jr, msg.args);
@@ -6762,6 +6790,7 @@ extern "C" void app_main(void) {
             break;
           }
           persist_buttons(*g_buttons);
+          if (is_bind && was_bound != 0 && was_bound != target) send_bind(bus, bid, was_bound, false);
           if ((is_bind || is_unbind) && target != 0) send_bind(bus, bid, target, is_bind);
           say("ok\n");
           break;
@@ -6809,9 +6838,14 @@ extern "C" void app_main(void) {
                   const auto* ru = rules.rule_at(i);
                   used = used || (ru->action_entity == core::kSceneTarget && ru->action_attr == sc->id);
                 }
+                if (!used && g_buttons != nullptr && g_btn_mu != nullptr) {
+                  xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+                  used = g_buttons->uses_scene(sc->id);  // scene ids are reused
+                  xSemaphoreGive(g_btn_mu);
+                }
               }
               if (sc == nullptr) say("%s: no such scene\n", argv[2]);
-              else if (used) say("%s is used by a schedule, timer or rule; remove that first\n", argv[2]);
+              else if (used) say("%s is used by a schedule, timer, rule or button; remove that first\n", argv[2]);
               else { scene_store.remove(argv[2]); persist_scenes(scene_store); say("deleted scene %s\n", argv[2]); }
             }
           } else if (std::strcmp(argv[1], "add") == 0) {

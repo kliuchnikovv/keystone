@@ -194,6 +194,43 @@ class ButtonMap {
     return true;
   }
 
+  /** A device is gone for good (unpaired): drop every gesture that pointed at it and any
+   *  direct binding to it. Entity ids are recycled — a Zigbee device gets its id back on a
+   *  re-pair, a Matter id goes to the next node that joins — so a row left pointing at a dead
+   *  id would eventually switch a different device. True when something changed. */
+  bool forget_target(std::uint16_t device) noexcept {
+    if (device == 0) return false;
+    bool changed = false;
+    for (Button& e : items_) {
+      if (!e.active) continue;
+      if (e.bound_to == device) {
+        e.bound_to = 0;
+        changed = true;
+      }
+      for (Binding& b : e.gestures) {
+        if (b.op == Op::None || b.op == Op::Scene || b.entity != device) continue;
+        b.op = Op::None;
+        b.entity = 0;
+        b.attr = 0;
+        b.value = hubproto::Value{};
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  /** Does any button apply this scene? Scene ids are reused, so a scene a button runs must not
+   *  be deleted out from under it — the same rule schedules, timers and rules already have. */
+  bool uses_scene(std::uint8_t scene_id) const noexcept {
+    for (const Button& e : items_) {
+      if (!e.active) continue;
+      for (const Binding& b : e.gestures) {
+        if (b.op == Op::Scene && b.attr == scene_id) return true;
+      }
+    }
+    return false;
+  }
+
   /** Record that this device sent that code. True when it is news. */
   bool note_seen(std::uint16_t button, hubproto::attr::ButtonEvent ev) noexcept {
     const std::uint16_t bit = seen_bit(ev);
