@@ -42,7 +42,18 @@ typical apartment:
   `setpoint(0x40) i16`, `mode(0x41) enum8`, `current_temp(0x10) i16`.
 - **Generic Switch / Multistate Input** (`0x0007`, `0x0012`) →
   `device_type=button` attr `event(0x60) enum8` (single/double/long press).
-  Physical scene switches.
+  Physical scene switches. **Built, not yet verified on a device:** a remote's
+  keys reach the hub as `event` pulses (`zcl_profile` + the raw command handler),
+  the hub counts repeats itself (`core::PressCounter`, a double or triple is
+  re-published as an ordinary STATE), a key can be given a function
+  (`core::ButtonMap`, app ops `button.set/clear/bind/unbind`), and a remote can
+  be bound straight to a device so it keeps working with the hub off
+  (hubproto `Bind` 0x68, queued on the coordinator until the remote wakes up).
+  What a real remote still has to settle: which codes an IKEA RODRET actually
+  sends, whether a device bound directly still reports its presses to the
+  coordinator, and whether the hub's counted double is quick enough to feel
+  right. A device that sends Multistate Input rather than On/Off commands is
+  not handled yet.
 
 ## 2. Metering (the plug's other clusters) ✅ done (Stage 2c + 2d)
 
