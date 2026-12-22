@@ -30,6 +30,7 @@ add_executable(core_tests
   test_ble_onboarding.cpp
   test_button_hold.cpp
   test_button_map.cpp
+  test_press_counter.cpp
   test_json.cpp
   test_app_protocol.cpp
   test_app_requests.cpp
