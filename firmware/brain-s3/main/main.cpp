@@ -930,7 +930,9 @@ void send_chip_meta(core::Bus& bus, std::uint8_t chip, std::uint8_t attr, std::u
 // The button table lives further down, next to the main loop that owns it; the bus
 // forwarder above only needs to know that these exist.
 bool bind_is_pending(std::uint16_t entity);
-void on_bind_ack(std::uint16_t entity, const std::uint8_t* payload, std::size_t len);
+bool bind_answers_us(std::uint16_t entity);
+void on_bind_ack(std::uint16_t entity, std::uint16_t seq, const std::uint8_t* payload,
+                 std::size_t len);
 
 void on_bus_forward(void* ctx, const hubproto::Header& h,
                     const std::uint8_t* p, std::size_t len) {
@@ -1029,11 +1031,12 @@ void on_bus_forward(void* ctx, const hubproto::Header& h,
                static_cast<unsigned>(res.state), static_cast<unsigned>(res.code),
                static_cast<unsigned>(res.entity_id));
     }
-  } else if (h.type == hubproto::MsgType::CmdAck && h.seq == 0 && bind_is_pending(h.entity_id)) {
-    // The coordinator's answer to a Bind. A Bind carries seq 0 and CommandDispatcher never
-    // issues seq 0, so an ack with that seq for a remote waiting on a bind is unambiguously
-    // this one — no second message type needed.
-    on_bind_ack(h.entity_id, p, len);
+  } else if (h.type == hubproto::MsgType::CmdAck && bind_answers_us(h.entity_id)) {
+    // The coordinator's answer to a Bind or an Unbind, matched to the request by its seq.
+    // A button has no writable attribute, so CommandDispatcher never sends it a command and
+    // no ordinary ack can arrive for one; on_bind_ack checks the seq against the requests
+    // actually outstanding and ignores anything else.
+    on_bind_ack(h.entity_id, h.seq, p, len);
   } else if (h.type == hubproto::MsgType::MatterShareCode && h.chip_id == kMatterChipId) {
     // The co-processor opened the commissioning window and sent the device's own
     // setup code and QR payload.  This is what the app shows: a manual code to
@@ -1562,27 +1565,68 @@ ButtonRuntime g_btn_rt[Buttons::kMaxButtons];
 // more than a home does at once. A third hold simply replaces the oldest ramp.
 core::DimRamp g_ramps[2];
 
-// Buttons whose BIND has gone to the coordinator and has not been confirmed. A remote can be
-// asleep for minutes, so the app shows "press any key to finish" until the chip answers.
-std::uint16_t g_bind_pending[Buttons::kMaxButtons] = {};
+// A BIND or UNBIND that has gone to the coordinator and has not been answered. A remote can
+// be asleep for minutes, so the app shows "press any key to finish" until the chip replies.
+//
+// Each request carries its own seq and remembers its target, because a move from one device
+// to another is an UNBIND of the old pair followed by a BIND of the new one, and both are in
+// flight at once. Without the seq the two answers are indistinguishable, and the wrong one
+// would decide whether the hub believes the remote is bound.
+struct BindRequest {
+  std::uint16_t entity = 0;  // 0 = free
+  std::uint16_t target = 0;
+  std::uint16_t seq = 0;
+  bool bind = true;
+  // This binding already worked before: it is being re-sent because the chip or the device
+  // restarted. A remote that simply does not wake within the chip's two minutes — the normal
+  // state of a battery remote nobody is touching — must not cost the person their setup.
+  bool rearm = false;
+};
+BindRequest g_bind_pending[Buttons::kMaxButtons];
+std::uint16_t g_bind_seq = 1;
 
 bool bind_is_pending(std::uint16_t entity) {
-  for (std::uint16_t e : g_bind_pending) {
-    if (e == entity) return true;
+  for (const auto& r : g_bind_pending) {
+    if (r.entity == entity && r.bind) return true;
   }
   return false;
 }
 
-void bind_pending_set(std::uint16_t entity, bool pending) {
-  for (auto& e : g_bind_pending) {
-    if (e == entity) {
-      if (!pending) e = 0;
-      return;
+/** Is this remote waiting on any answer from the coordinator — a bind or an unbind? */
+bool bind_answers_us(std::uint16_t entity) {
+  for (const auto& r : g_bind_pending) {
+    if (r.entity == entity) return true;
+  }
+  return false;
+}
+
+/** Remember a request and give it its seq, or forget every one for this remote (seq 0). */
+std::uint16_t bind_pending_add(std::uint16_t entity, std::uint16_t target, bool bind, bool rearm) {
+  for (auto& r : g_bind_pending) {
+    if (r.entity != 0 && !(r.entity == entity && r.target == target && r.bind == bind)) continue;
+    if (r.entity == 0 || r.entity == entity) {
+      if (g_bind_seq == 0) g_bind_seq = 1;
+      r = BindRequest{entity, target, g_bind_seq++, bind, rearm};
+      return r.seq;
     }
   }
-  if (!pending) return;
-  for (auto& e : g_bind_pending) {
-    if (e == 0) { e = entity; return; }
+  return 0;  // the table is full: the request still goes out, its answer is simply ignored
+}
+
+/** Take the request this ack answers out of the table. False when it answers none. */
+bool bind_pending_take(std::uint16_t entity, std::uint16_t seq, BindRequest& out) {
+  for (auto& r : g_bind_pending) {
+    if (r.entity != entity || r.seq != seq) continue;
+    out = r;
+    r = BindRequest{};
+    return true;
+  }
+  return false;
+}
+
+void bind_pending_forget(std::uint16_t entity) {
+  for (auto& r : g_bind_pending) {
+    if (r.entity == entity) r = BindRequest{};
   }
 }
 
@@ -1622,34 +1666,52 @@ const char* scene_name_for(std::uint16_t entity, std::uint8_t attr) {
 
 // Ask the coordinator to bind (or unbind) a remote straight to a device. The remote may be
 // asleep, so the chip keeps the request until its next press; `bind_pending` says so to the app.
-// What the coordinator made of a Bind. Without this the app's "press any key to finish
-// connecting it" would stay up for ever: the chip does its half (Ok once the remote wakes,
-// Unreachable after two minutes of silence) and the brain simply dropped the answer, which
-// is the endless wait SPEC §6.5 says not to leave a person in.
-void on_bind_ack(std::uint16_t entity, const std::uint8_t* payload, std::size_t len) {
+// What the coordinator made of a Bind or an Unbind. Without this the app's "press any key to
+// finish connecting it" would stay up for ever: the chip does its half (Ok once the remote
+// wakes, Unreachable after two minutes of silence) and the brain simply dropped the answer,
+// which is the endless wait SPEC §6.5 says not to leave a person in.
+void on_bind_ack(std::uint16_t entity, std::uint16_t seq, const std::uint8_t* payload,
+                 std::size_t len) {
   if (g_buttons == nullptr || g_btn_mu == nullptr) return;
   hubproto::CmdAckStatus st{};
   if (!hubproto::decode_cmd_ack(payload, len, st)) return;
+  BindRequest req{};
+  if (!bind_pending_take(entity, seq, req)) return;  // not an answer to anything we asked
   const bool ok = st == hubproto::CmdAckStatus::Ok;
-  xSemaphoreTake(g_btn_mu, portMAX_DELAY);
-  const auto* b = g_buttons->find(entity);
-  if (!ok && b != nullptr && b->bound_to != 0) {
-    // The bind never happened, so the hub must not go on believing it did: a remote marked
-    // bound has its own functions refused and leaves the room grid, which would leave the
-    // person with a remote that does nothing and no way to see why.
-    g_buttons->unbind(entity);
+
+  // Roll back only a binding that never worked. A re-arm is a binding the chip already made
+  // once, re-sent because something restarted; a battery remote that nobody touches for two
+  // minutes is its ordinary state, and taking the person's setup away for that would be worse
+  // than the endless wait this function exists to end. The re-arm pass tries again.
+  bool rolled_back = false;
+  if (!ok && req.bind && !req.rearm) {
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+    const auto* b = g_buttons->find(entity);
+    if (b != nullptr && b->bound_to == req.target) {
+      g_buttons->unbind(entity);
+      ButtonRuntime* rt = button_runtime(entity);
+      if (rt != nullptr) rt->armed = false;
+      g_buttons_dirty = true;  // the main loop owns the flash write
+      rolled_back = true;
+    }
+    xSemaphoreGive(g_btn_mu);
+  } else if (!ok && req.bind) {
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
     ButtonRuntime* rt = button_runtime(entity);
-    if (rt != nullptr) rt->armed = false;
-    g_buttons_dirty = true;  // the main loop owns the flash write
+    if (rt != nullptr) rt->armed = false;  // so the re-arm pass sends it again
+    xSemaphoreGive(g_btn_mu);
   }
-  xSemaphoreGive(g_btn_mu);
-  bind_pending_set(entity, false);
-  ESP_LOGI(kTag, "remote 0x%04x: the chip %s the binding%s", static_cast<unsigned>(entity),
-           ok ? "made" : "could not make",
-           ok ? "" : " — the remote never woke up; it is loose again");
+
+  ESP_LOGI(kTag, "remote 0x%04x: the chip %s %s device 0x%04x%s",
+           static_cast<unsigned>(entity), ok ? "made" : "could not make",
+           req.bind ? "a binding to" : "the unbinding from",
+           static_cast<unsigned>(req.target),
+           rolled_back ? " — the remote never woke up; it is loose again"
+                       : (ok || !req.bind ? "" : " — it is still set up; we will try again"));
 }
 
-void send_bind(core::Bus& bus, std::uint16_t button, std::uint16_t target, bool bind) {
+void send_bind(core::Bus& bus, std::uint16_t button, std::uint16_t target, bool bind,
+               bool rearm = false) {
   std::uint8_t buf[hubproto::kBindSize];
   const auto enc = hubproto::encode_bind(bind ? hubproto::BindOp::Bind : hubproto::BindOp::Unbind,
                                          target, buf, sizeof(buf));
@@ -1659,8 +1721,8 @@ void send_bind(core::Bus& bus, std::uint16_t button, std::uint16_t target, bool 
   h.type = hubproto::MsgType::Bind;
   h.chip_id = static_cast<std::uint8_t>(button >> 8);
   h.entity_id = button;
+  h.seq = bind_pending_add(button, target, bind, rearm);
   bus.publish(h, buf, enc.len);
-  bind_pending_set(button, bind);
   // One place tells the chip, so one place records that it has been told: otherwise the
   // re-arm pass in the main loop would send the same bind again on its next turn.
   if (g_btn_mu != nullptr) {
@@ -5810,7 +5872,7 @@ extern "C" void app_main(void) {
         const bool had = g_buttons->forget(u.entity) | g_buttons->forget_target(u.entity);
         xSemaphoreGive(g_btn_mu);
         if (had) {
-          bind_pending_set(u.entity, false);
+          bind_pending_forget(u.entity);
           persist_buttons(*g_buttons);
           // No resync flag: `buttons` is part of the snapshot's fingerprint, so the clients
           // are sent a fresh snapshot on the next pass by themselves.
@@ -5955,7 +6017,7 @@ extern "C" void app_main(void) {
         xSemaphoreGive(g_btn_mu);
 
         if (ent == 0 || rt == nullptr || !present || armed) continue;
-        send_bind(bus, ent, bound, true);
+        send_bind(bus, ent, bound, true, /*rearm=*/true);
         ESP_LOGI(kTag, "remote 0x%04x is back: told the chip to bind it to 0x%04x again",
                  static_cast<unsigned>(ent), static_cast<unsigned>(bound));
       }
