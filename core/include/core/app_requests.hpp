@@ -14,6 +14,7 @@
 #include <initializer_list>
 
 #include "core/app_protocol.hpp"
+#include "core/button_map.hpp"
 #include "core/civil_time.hpp"
 #include "core/entity_registry.hpp"  // AttrState
 #include "core/scene_table.hpp"
@@ -252,7 +253,233 @@ bool action_target(const Reg& reg, const Scenes& scenes, const Reader& r, int ar
   return true;
 }
 
+// The remote a button request is about: an entity that exists and is a button. A button is
+// not a device you switch, so the usual "not a chip" check is not enough here — pointing a
+// gesture at a plug would store a row nothing ever reads.
+template <typename Reg, typename Reader>
+bool button_entity(const Reg& reg, const Reader& r, int args, std::uint16_t& entity, Outcome& fail) {
+  std::int64_t e = 0;
+  if (!get_int(r, args, "entity", e) || e < 0 || e > 0xFFFF) {
+    fail = Outcome::fail(Err::BadArgs, "entity");
+    return false;
+  }
+  const auto* ent = reg.find(static_cast<std::uint16_t>(e));
+  if (ent == nullptr || ent->device_type == hubproto::DeviceType::Chip) {
+    fail = Outcome::fail(Err::NotFound, "no such entity");
+    return false;
+  }
+  if (ent->device_type != hubproto::DeviceType::Button) {
+    fail = Outcome::fail(Err::BadArgs, "that device is not a button");
+    return false;
+  }
+  entity = static_cast<std::uint16_t>(e);
+  return true;
+}
+
+// Which key, or which way of pressing it. Release is deliberately not assignable: it ends a
+// hold rather than being a thing a person chooses.
+template <typename Reader>
+bool button_gesture(const Reader& r, int args, Gesture& out, Outcome& fail) {
+  char name[12];
+  if (!r.get_string(r.find(args, "gesture"), name, sizeof(name)) ||
+      !core::gesture_from_name(name, out)) {
+    fail = Outcome::fail(Err::BadArgs, "gesture: on, off, press, up, …");
+    return false;
+  }
+  return true;
+}
+
+// A device this remote may be pointed at for a given op.
+//
+// `named` says whether the person chose the attribute (`set {attr: n}`) or the op implied it
+// (toggle means on/off, dim means brightness). That decides what a miss means: an attribute
+// they named and the device does not have is NotFound, while an op the device cannot do at all
+// is a fact about the device — BadArgs with `lacks`, which the app shows as it stands.
+template <typename Reg, typename Reader>
+bool button_target(const Reg& reg, const Reader& r, int args, std::uint8_t want_attr,
+                   const char* lacks, std::uint16_t& entity, const AttrState*& state,
+                   Outcome& fail, bool named = false) {
+  std::int64_t t = 0;
+  if (!get_int(r, args, "target", t) || t < 0 || t > 0xFFFF) {
+    fail = Outcome::fail(Err::BadArgs, "target");
+    return false;
+  }
+  const auto* ent = reg.find(static_cast<std::uint16_t>(t));
+  if (ent == nullptr || ent->device_type == hubproto::DeviceType::Chip) {
+    fail = Outcome::fail(Err::NotFound, "no such target");
+    return false;
+  }
+  for (std::uint8_t i = 0; i < ent->attr_count; ++i) {
+    const AttrState& a = ent->attrs[i];
+    if (a.attr_id != want_attr) continue;
+    if ((a.flags & hubproto::kFlagWritable) == 0) {
+      fail = named ? Outcome::fail(Err::ReadOnly, "that attribute is read-only")
+                   : Outcome::fail(Err::BadArgs, lacks);
+      return false;
+    }
+    entity = static_cast<std::uint16_t>(t);
+    state = &a;
+    return true;
+  }
+  fail = named ? Outcome::fail(Err::NotFound, "no such attribute")
+               : Outcome::fail(Err::BadArgs, lacks);
+  return false;
+}
+
+// What a ButtonMap refusal means to the person holding the remote. Zigbee binds a whole
+// (endpoint, cluster), so a bound remote acts on its own: the hub neither counts its presses
+// nor runs anything for it, and the two ways of using a remote exclude each other.
+template <typename Map>
+Outcome button_err(typename Map::Err e) {
+  switch (e) {
+    case Map::Err::Ok: return Outcome::done();
+    case Map::Err::Full: return Outcome::fail(Err::TableFull, "no room for more buttons");
+    case Map::Err::NoButton: return Outcome::fail(Err::NotFound, "nothing set for that button");
+    case Map::Err::BoundExcludesSynth:
+      return Outcome::fail(Err::BadArgs, "it is bound: no double press");
+    case Map::Err::BoundExcludesActions:
+      return Outcome::fail(Err::BadArgs, "it is bound; unbind it first");
+    case Map::Err::ActionsExcludeBound:
+      return Outcome::fail(Err::BadArgs, "its keys do something; clear them");
+  }
+  return Outcome::fail(Err::Internal, "button");
+}
+
 }  // namespace detail
+
+// ---- buttons -------------------------------------------------------------------------
+//
+// What each press of a remote does (SPEC §6.1). `button.set` writes one gesture,
+// `button.clear` removes it, and `button.bind` / `button.unbind` hand the remote to the
+// device itself so its keys keep working while the hub is down.
+
+/** `button.set {entity, gesture, op, …}`. `op` is none | set | toggle | dim_up | dim_down |
+ *  scene; `set` and the dim ops take a `target`, `set` also a `value` (and optionally an
+ *  `attr`, defaulting to the on/off switch), and `scene` takes a scene name. */
+template <typename Reg, typename Map, typename Scenes, typename Reader>
+Outcome button_set(const Reg& reg, Map& map, const Scenes& scenes, const Reader& r, int args) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  Outcome fail;
+  std::uint16_t button = 0;
+  if (!detail::button_entity(reg, r, args, button, fail)) return fail;
+  Gesture g{};
+  if (!detail::button_gesture(r, args, g, fail)) return fail;
+
+  // A native gesture this remote has never sent is almost certainly the app guessing: the wire
+  // says only that the device has an `event` attribute, never which codes it uses, so the hub
+  // learns them from real presses. Double and Triple are counted by the hub, so they need no
+  // sighting.
+  if (is_native_gesture(g)) {
+    const auto* known = map.find(button);
+    if (known == nullptr || (known->seen & seen_bit(event_of(g))) == 0) {
+      return Outcome::fail(Err::BadArgs, "that key has not been pressed yet");
+    }
+  }
+
+  char op[10];
+  if (!r.get_string(r.find(args, "op"), op, sizeof(op))) {
+    return Outcome::fail(Err::BadArgs, "op: none, set, toggle, dim_up, …");
+  }
+
+  typename Map::Binding b;
+  if (!std::strcmp(op, "none")) {
+    b = typename Map::Binding{};
+  } else if (!std::strcmp(op, "toggle")) {
+    const AttrState* st = nullptr;
+    if (!detail::button_target(reg, r, args, kOnOffAttr, "target has no on/off switch", b.entity,
+                               st, fail)) {
+      return fail;
+    }
+    if (st->value_type != hubproto::ValueType::Bool) {
+      return Outcome::fail(Err::BadArgs, "target has no on/off switch");
+    }
+    b.op = Op::Toggle;
+    b.attr = kOnOffAttr;
+  } else if (!std::strcmp(op, "dim_up") || !std::strcmp(op, "dim_down")) {
+    const AttrState* st = nullptr;
+    if (!detail::button_target(reg, r, args, hubproto::attr::kBrightness,
+                               "target has no brightness", b.entity, st, fail)) {
+      return fail;
+    }
+    b.op = op[4] == 'u' ? Op::DimUp : Op::DimDown;
+    b.attr = hubproto::attr::kBrightness;
+  } else if (!std::strcmp(op, "set")) {
+    std::int64_t a = kOnOffAttr;
+    const bool named = r.find(args, "attr") >= 0;
+    if (named && (!detail::get_int(r, args, "attr", a) || a < 0 || a > 0xFF)) {
+      return Outcome::fail(Err::BadArgs, "attr");
+    }
+    const AttrState* st = nullptr;
+    if (!detail::button_target(reg, r, args, static_cast<std::uint8_t>(a),
+                               "target has no on/off switch", b.entity, st, fail, named)) {
+      return fail;
+    }
+    if (!to_value(read_scalar(r, r.find(args, "value")), st->value_type, b.value)) {
+      return Outcome::fail(Err::BadArgs, "value does not fit the attribute");
+    }
+    b.op = Op::Set;
+    b.attr = static_cast<std::uint8_t>(a);
+  } else if (!std::strcmp(op, "scene")) {
+    char name[kMaxNameChars + 2];
+    if (!r.get_string(r.find(args, "scene"), name, sizeof(name)) || !core::valid_scene_name(name)) {
+      return Outcome::fail(Err::BadArgs, "scene: a scene name");
+    }
+    const auto* found = scenes.find(name);
+    if (found == nullptr) return Outcome::fail(Err::NotFound, "no such scene");
+    b.op = Op::Scene;
+    b.entity = core::kSceneTarget;
+    b.attr = found->id;
+  } else {
+    return Outcome::fail(Err::BadArgs, "op: none, set, toggle, dim_up, …");
+  }
+
+  return detail::button_err<Map>(map.set(button, g, b));
+}
+
+/** `button.clear {entity, gesture}` — that key stops doing anything. */
+template <typename Reg, typename Map, typename Reader>
+Outcome button_clear(const Reg& reg, Map& map, const Reader& r, int args) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  Outcome fail;
+  std::uint16_t button = 0;
+  if (!detail::button_entity(reg, r, args, button, fail)) return fail;
+  Gesture g{};
+  if (!detail::button_gesture(r, args, g, fail)) return fail;
+  if (!map.clear(button, g)) return Outcome::fail(Err::NotFound, "that key does nothing already");
+  return Outcome::done();
+}
+
+/** `button.bind {entity, target}` — hand the remote to the device, so it keeps working with no
+ *  hub. The caller sends the BIND message to the coordinator; this only records the intent. */
+template <typename Reg, typename Map, typename Reader>
+Outcome button_bind(const Reg& reg, Map& map, const Reader& r, int args) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  Outcome fail;
+  std::uint16_t button = 0;
+  if (!detail::button_entity(reg, r, args, button, fail)) return fail;
+  std::uint16_t target = 0;
+  const AttrState* st = nullptr;
+  if (!detail::button_target(reg, r, args, kOnOffAttr, "target has no on/off switch", target, st,
+                             fail)) {
+    return fail;
+  }
+  if (st->value_type != hubproto::ValueType::Bool) {
+    return Outcome::fail(Err::BadArgs, "target has no on/off switch");
+  }
+  return detail::button_err<Map>(map.bind(button, target));
+}
+
+/** `button.unbind {entity}` — the hub takes the remote back. Unbinding one that is not bound is
+ *  not an error: the app asks for a state, not for a transition. */
+template <typename Reg, typename Map, typename Reader>
+Outcome button_unbind(const Reg& reg, Map& map, const Reader& r, int args) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  Outcome fail;
+  std::uint16_t button = 0;
+  if (!detail::button_entity(reg, r, args, button, fail)) return fail;
+  map.unbind(button);
+  return Outcome::done();
+}
 
 // ---- names ---------------------------------------------------------------------------
 

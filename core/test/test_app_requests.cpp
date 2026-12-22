@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/app_requests.hpp"
+#include "core/button_map.hpp"
 #include "core/entity_registry.hpp"
 #include "core/rule_engine.hpp"
 #include "core/schedule_table.hpp"
@@ -45,6 +46,7 @@ struct Home {
   Sched sched;
   Timers timers;
   core::SceneTable<3, 4> scenes;
+  core::ButtonMap<4> buttons;
   std::set<std::uint8_t> busy_ids;  // scene ids a schedule/timer/rule uses (what the brain computes)
   std::vector<std::string> sent;  // what scene.apply dispatched, as "entity:attr"
 
@@ -56,6 +58,7 @@ struct Home {
     declare(reg, 1, 0x0102, hubproto::DeviceType::Occupancy, {{0x50, ValueType::Bool, 0x05}});
     declare(reg, 1, 0x0103, hubproto::DeviceType::Switch, {{0x01, ValueType::Bool, 0x05}});  // read-only on/off
     declare(reg, 1, 0x0001, hubproto::DeviceType::Chip, {{0x71, ValueType::U32, 0x05}});     // chip self entity
+    declare(reg, 1, 0x0104, hubproto::DeviceType::Button, {{0x60, ValueType::Enum8, 0x05}});  // a remote
   }
 
   // Parse a whole request frame, as the hub does, and hand its args to `op`.
@@ -87,6 +90,12 @@ struct Home {
     });
   }
   Outcome timer_cancel(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::timer_cancel(timers, r, g); }); }
+  Outcome button_set(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_set(reg, buttons, scenes, r, g); }); }
+  Outcome button_clear(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_clear(reg, buttons, r, g); }); }
+  Outcome button_bind(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_bind(reg, buttons, r, g); }); }
+  Outcome button_unbind(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_unbind(reg, buttons, r, g); }); }
+  // The device has been heard to send these codes; the hub learns them from real presses.
+  void heard(hubproto::attr::ButtonEvent ev) { buttons.note_seen(0x0104, ev); }
 };
 
 const char* kRule = R"({"when":{"entity":258,"attr":80,"op":"==","value":true},)"
@@ -1160,4 +1169,205 @@ TEST_CASE("matter.commission refuses bytes that are not what they claim to be") 
   const ClientMsg msg = decode_client(r, frame.data(), frame.size());
   REQUIRE(msg.kind == ClientMsg::Kind::Req);
   CHECK(matter_commission_parse(r, msg.args).out.err == Err::BadArgs);
+}
+
+// ---- buttons -------------------------------------------------------------------------
+//
+// 0x0104 is the remote, 0x0100 a metered plug (on/off, no brightness), 0x0101 a lamp
+// (on/off + brightness), 0x0103 a switch whose on/off is read-only.
+
+TEST_CASE("button.set stores a function") {
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  const auto o = h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":257})");
+  REQUIRE(o.ok);
+  const auto* b = h.buttons.find(0x0104);
+  REQUIRE(b != nullptr);
+  const auto& g = b->gestures[static_cast<std::size_t>(core::Gesture::On)];
+  CHECK(g.op == core::Op::Toggle);
+  CHECK(g.entity == 0x0101);
+}
+
+TEST_CASE("button.set stores on and off as a value on the switch") {
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  h.heard(hubproto::attr::ButtonEvent::Off);
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"set","target":257,"value":true})").ok);
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"off","op":"set","target":257,"value":false})").ok);
+  const auto* b = h.buttons.find(0x0104);
+  REQUIRE(b != nullptr);
+  const auto& on = b->gestures[static_cast<std::size_t>(core::Gesture::On)];
+  CHECK(on.op == core::Op::Set);
+  CHECK(on.attr == 0x01);
+  CHECK(on.value == Value::make_bool(true));
+  CHECK(b->gestures[static_cast<std::size_t>(core::Gesture::Off)].value == Value::make_bool(false));
+}
+
+TEST_CASE("button.set stores a scene by name") {
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  REQUIRE(h.scene_put(kEvening).ok);
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"scene","scene":"evening"})").ok);
+  const auto* b = h.buttons.find(0x0104);
+  REQUIRE(b != nullptr);
+  const auto& g = b->gestures[static_cast<std::size_t>(core::Gesture::On)];
+  CHECK(g.op == core::Op::Scene);
+  CHECK(g.entity == core::kSceneTarget);
+  CHECK(g.attr == h.scenes.find("evening")->id);
+  CHECK(h.button_set(R"({"entity":260,"gesture":"on","op":"scene","scene":"nosuch"})").err == Err::NotFound);
+}
+
+TEST_CASE("button.set refuses an entity that is not a button") {
+  Home h;
+  CHECK(h.button_set(R"({"entity":257,"gesture":"on","op":"toggle","target":257})").err == Err::BadArgs);
+  CHECK(h.button_set(R"({"entity":9999,"gesture":"on","op":"toggle","target":257})").err == Err::NotFound);
+  CHECK(h.button_set(R"({"entity":1,"gesture":"on","op":"toggle","target":257})").err == Err::NotFound);
+}
+
+TEST_CASE("button.set refuses a gesture the device has never sent") {
+  Home h;
+  // Nothing heard yet: the hub does not know this remote has a top key.
+  CHECK(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":257})").err == Err::BadArgs);
+  h.heard(hubproto::attr::ButtonEvent::On);
+  CHECK(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":257})").ok);
+  // A double is counted by the hub, so it needs no sighting.
+  CHECK(h.button_set(R"({"entity":260,"gesture":"double","op":"toggle","target":257})").ok);
+  CHECK(h.button_set(R"({"entity":260,"gesture":"release","op":"toggle","target":257})").err == Err::BadArgs);
+  CHECK(h.button_set(R"({"entity":260,"gesture":"wiggle","op":"toggle","target":257})").err == Err::BadArgs);
+}
+
+TEST_CASE("button.set refuses a target that does not exist") {
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  CHECK(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":9999})").err == Err::NotFound);
+  CHECK(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":1})").err == Err::NotFound);
+}
+
+TEST_CASE("button.set refuses a target that cannot be switched") {
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  // 0x0103's on/off is read-only.
+  CHECK(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":259})").err == Err::BadArgs);
+}
+
+TEST_CASE("button.set refuses dim on a target with no brightness") {
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::Up);
+  CHECK(h.button_set(R"({"entity":260,"gesture":"up","op":"dim_up","target":256})").err == Err::BadArgs);
+  CHECK(h.button_set(R"({"entity":260,"gesture":"up","op":"dim_up","target":257})").ok);
+}
+
+TEST_CASE("button.set refuses a value outside the attribute's range") {
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  CHECK(h.button_set(R"({"entity":260,"gesture":"on","op":"set","target":257,"attr":2,"value":999})").err ==
+        Err::BadArgs);
+  CHECK(h.button_set(R"({"entity":260,"gesture":"on","op":"set","target":257,"attr":2,"value":40})").ok);
+  CHECK(h.button_set(R"({"entity":260,"gesture":"on","op":"set","target":257,"attr":80,"value":1})").err ==
+        Err::NotFound);  // the lamp has no occupancy attribute
+}
+
+TEST_CASE("button.set refuses a double while the remote is bound") {
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  REQUIRE(h.button_bind(R"({"entity":260,"target":257})").ok);
+  const auto o = h.button_set(R"({"entity":260,"gesture":"double","op":"toggle","target":257})");
+  CHECK(o.err == Err::BadArgs);
+  CHECK(std::string(o.msg).find("bound") != std::string::npos);
+  const auto n = h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":257})");
+  CHECK(n.err == Err::BadArgs);
+  CHECK(std::string(n.msg).find("bound") != std::string::npos);
+}
+
+TEST_CASE("button.bind accepts and records the target") {
+  Home h;
+  const auto o = h.button_bind(R"({"entity":260,"target":257})");
+  REQUIRE(o.ok);
+  const auto* b = h.buttons.find(0x0104);
+  REQUIRE(b != nullptr);
+  CHECK(b->bound_to == 0x0101);
+  CHECK(h.buttons.sole_target(0x0104) == 0x0101);
+}
+
+TEST_CASE("button.bind refuses a target with no on/off") {
+  Home h;
+  CHECK(h.button_bind(R"({"entity":260,"target":258})").err == Err::BadArgs);   // occupancy sensor
+  CHECK(h.button_bind(R"({"entity":260,"target":259})").err == Err::BadArgs);   // read-only on/off
+  CHECK(h.button_bind(R"({"entity":260,"target":9999})").err == Err::NotFound);
+  CHECK(h.button_bind(R"({"entity":257,"target":256})").err == Err::BadArgs);   // not a button
+}
+
+TEST_CASE("button.bind refuses while native gestures carry functions") {
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":257})").ok);
+  const auto o = h.button_bind(R"({"entity":260,"target":257})");
+  CHECK(o.err == Err::BadArgs);
+  CHECK(h.buttons.find(0x0104)->bound_to == 0);
+  REQUIRE(h.button_clear(R"({"entity":260,"gesture":"on"})").ok);
+  CHECK(h.button_bind(R"({"entity":260,"target":257})").ok);
+}
+
+TEST_CASE("button.clear removes one gesture and leaves the others") {
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  h.heard(hubproto::attr::ButtonEvent::Off);
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":257})").ok);
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"off","op":"toggle","target":256})").ok);
+  REQUIRE(h.button_clear(R"({"entity":260,"gesture":"on"})").ok);
+  const auto* b = h.buttons.find(0x0104);
+  REQUIRE(b != nullptr);
+  CHECK(b->gestures[static_cast<std::size_t>(core::Gesture::On)].op == core::Op::None);
+  CHECK(b->gestures[static_cast<std::size_t>(core::Gesture::Off)].op == core::Op::Toggle);
+  CHECK(h.button_clear(R"({"entity":260,"gesture":"on"})").err == Err::NotFound);  // nothing there now
+  CHECK(h.button_clear(R"({"entity":260,"gesture":"wiggle"})").err == Err::BadArgs);
+}
+
+TEST_CASE("op none clears a gesture, like button.clear") {
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":257})").ok);
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"none"})").ok);
+  CHECK(h.buttons.find(0x0104)->gestures[static_cast<std::size_t>(core::Gesture::On)].op == core::Op::None);
+}
+
+TEST_CASE("button.unbind clears the binding") {
+  Home h;
+  REQUIRE(h.button_bind(R"({"entity":260,"target":257})").ok);
+  REQUIRE(h.button_unbind(R"({"entity":260})").ok);
+  CHECK(h.buttons.find(0x0104)->bound_to == 0);
+  CHECK(h.button_unbind(R"({"entity":260})").ok);        // unbinding twice is not an error
+  CHECK(h.button_unbind(R"({"entity":9999})").err == Err::NotFound);
+}
+
+TEST_CASE("a function whose target vanished is reported, not stored") {
+  // The device the button drove has been unpaired, so the registry has the remote but not the
+  // lamp. The request must be refused rather than stored against an id that means nothing.
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  Registry lonely;  // the remote only
+  declare(lonely, 1, 0x0104, hubproto::DeviceType::Button, {{0x60, ValueType::Enum8, 0x05}});
+  Reader r;
+  const std::string frame =
+      R"({"type":"req","id":1,"op":"x","args":{"entity":260,"gesture":"on","op":"toggle","target":257}})";
+  const ClientMsg m = decode_client(r, frame.data(), frame.size());
+  REQUIRE(m.kind == ClientMsg::Kind::Req);
+  const auto o = core::app::button_set(lonely, h.buttons, h.scenes, r, m.args);
+  CHECK(o.err == Err::NotFound);
+  CHECK(std::string(o.msg) == "no such target");  // the target, not the remote
+  const auto* b = h.buttons.find(0x0104);
+  REQUIRE(b != nullptr);  // the remote is still known: the hub heard it press
+  CHECK(b->gestures[static_cast<std::size_t>(core::Gesture::On)].op == core::Op::None);
+}
+
+TEST_CASE("button.set fills the table and says so") {
+  Home h;
+  core::ButtonMap<1> tiny;
+  tiny.note_seen(0x0999, hubproto::attr::ButtonEvent::On);  // a different remote takes the only slot
+  Reader r;
+  const std::string frame =
+      R"({"type":"req","id":1,"op":"x","args":{"entity":260,"gesture":"double","op":"toggle","target":257}})";
+  const ClientMsg m = decode_client(r, frame.data(), frame.size());
+  REQUIRE(m.kind == ClientMsg::Kind::Req);
+  CHECK(core::app::button_set(h.reg, tiny, h.scenes, r, m.args).err == Err::TableFull);
 }
