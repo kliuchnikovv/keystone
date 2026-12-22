@@ -1,0 +1,127 @@
+// Remotes: what a remote's keys are called, what a key can be made to do, and how a
+// choice is sent to the hub.
+//
+// The wording lives here and not in the firmware on purpose. The hub reports the raw
+// Zigbee code a remote sent — `on`, `off`, `up`, `down` — which is what the *device*
+// means by its keys, not what the person sees. On an IKEA RODRET the On key is simply
+// the top one, and holding it is the same key held. Naming that is a question about
+// what people call things, so it belongs in the app, where it can change without a
+// firmware flash.
+import type {
+  Button, ButtonFunction, ButtonGesture, ButtonOp, Entity, GestureName, Scene,
+} from '../protocol/messages';
+import { deviceTitle } from './devices';
+
+export type { Button, ButtonFunction, ButtonGesture, ButtonOp, GestureName };
+
+/** The args object for a `req` — what `HubClient.req(op, args)` takes. */
+export type ReqArgs = Record<string, unknown>;
+
+/** Every gesture the hub understands, in the order a person would read them. */
+export const ALL_GESTURES: GestureName[] = [
+  'on', 'off', 'press', 'up', 'down', 'hold', 'double', 'triple',
+];
+
+const TEXT: Record<GestureName, string> = {
+  on: 'the top button',
+  off: 'the bottom button',
+  press: 'the button',
+  up: 'the top button, held',
+  down: 'the bottom button, held',
+  hold: 'the button, held',
+  double: 'the button, twice',
+  triple: 'the button, three times',
+};
+
+export function gestureText(g: GestureName): string {
+  return TEXT[g];
+}
+
+/** Which rows the setup screen shows for this remote: the codes it has sent, plus the
+ *  repeats the hub can count for it. A remote bound straight to a device sends its
+ *  presses to that device, not to the hub, so the hub cannot count a second one —
+ *  offering "twice" there would promise something that never fires. */
+export function gestureRows(b: Button): GestureName[] {
+  const seen = ALL_GESTURES.filter((g) => b.seen.includes(g) && g !== 'double' && g !== 'triple');
+  const hasPress = seen.some((g) => g === 'on' || g === 'off' || g === 'press');
+  if (!hasPress || b.bound_to !== null) return seen;
+  return [...seen, 'double', 'triple'];
+}
+
+function writable(e: Entity, name: string): boolean {
+  return e.attrs.some((a) => a.name === name && a.flags.includes('w'));
+}
+
+/** What this key could be made to do, given the device it is pointed at and the scenes
+ *  the hub has. `target` null = no device chosen yet, so only the device-free options. */
+export function functionsFor(target: Entity | null, g: GestureName, scenes: Scene[]): ButtonFunction[] {
+  const out: ButtonFunction[] = [{ op: 'none' }];
+  if (target !== null) {
+    const id = target.id;
+    if (writable(target, 'on_off')) {
+      out.push({ op: 'toggle', target: id });
+      out.push({ op: 'set', target: id, value: true });
+      out.push({ op: 'set', target: id, value: false });
+    }
+    // Dimming while a key is held only makes sense on a key that is held, and only on a
+    // device that has a brightness to ramp.
+    if ((g === 'up' || g === 'down' || g === 'hold') && writable(target, 'brightness')) {
+      out.push({ op: g === 'down' ? 'dim_down' : 'dim_up', target: id });
+    }
+  }
+  for (const s of scenes) out.push({ op: 'scene', scene: s.name });
+  return out;
+}
+
+/** The function in words, for the row in the setup screen. */
+export function functionText(f: ButtonFunction, entities: Entity[], scenes: Scene[]): string {
+  if (f.op === 'none') return 'Does nothing';
+  if (f.op === 'scene') {
+    const known = scenes.length === 0 || scenes.some((s) => s.name === f.scene);
+    return known ? `Applies the scene ${f.scene}` : `Applies a scene that is gone`;
+  }
+  const e = entities.find((x) => x.id === f.target);
+  // Entity ids are recycled, so a function whose device has left the hub must read as
+  // broken rather than silently take the name of whatever holds that id now.
+  const who = e ? deviceTitle(e) : 'a device that is gone';
+  switch (f.op) {
+    case 'toggle': return `Switches ${who}`;
+    case 'dim_up': return `Brightens ${who} while held`;
+    case 'dim_down': return `Dims ${who} while held`;
+    case 'set': return `${f.value === false ? 'Turns off' : 'Turns on'} ${who}`;
+  }
+}
+
+/** `button.set` args. `button.clear` is the same without `op`. */
+export function buttonRequest(b: Button, g: GestureName, f: ButtonFunction): ReqArgs {
+  const args: ReqArgs = { entity: b.entity, gesture: g, op: f.op };
+  if (f.target !== undefined) args.target = f.target;
+  if (f.value !== undefined) args.value = f.value;
+  if (f.scene !== undefined) args.scene = f.scene;
+  return args;
+}
+
+export function bindRequest(button: number, target: number): ReqArgs {
+  return { entity: button, target };
+}
+
+/** Every remote that drives this device, bound or by a function. */
+export function buttonsFor(entity: number, buttons: Button[]): Button[] {
+  return buttons.filter(
+    (b) => b.bound_to === entity || b.gestures.some((g) => g.target === entity),
+  );
+}
+
+/** The one device this remote drives, or null when it drives none or several. A remote
+ *  with a sole device belongs in that device's menu; one without belongs in the room. */
+export function soleTarget(b: Button): number | null {
+  if (b.bound_to !== null) return b.bound_to;
+  const ids = new Set<number>();
+  for (const g of b.gestures) {
+    if (g.op === 'scene' || g.op === 'none' || g.target === undefined) return null;
+    ids.add(g.target);
+  }
+  if (ids.size !== 1) return null;
+  const [only] = ids;
+  return only ?? null;
+}

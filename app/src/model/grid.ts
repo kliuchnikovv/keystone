@@ -4,6 +4,8 @@
 // row (the room mock's button), a square one a cell, a tall one a cell that
 // reaches down.
 import type { Entity } from '../protocol/messages';
+import type { Button } from './buttons';
+import { soleTarget } from './buttons';
 import { primarySwitch, readingAttrs } from './devices';
 
 export type DeviceShape = 'square' | 'wide' | 'tall';
@@ -36,6 +38,26 @@ export function deviceShape(e: Entity): DeviceShape {
 export interface GridItem {
   id: number;
   shape: DeviceShape;
+}
+
+/** The tiles a room shows. A remote that drives exactly one device is shown inside that
+ *  device's own menu instead — it is part of how that device is used, not a thing of its
+ *  own. A remote whose device has left the hub comes back into the room, so the person can
+ *  see it is there and point it at something again; a remote nobody has set up is a tile
+ *  from the start, since tapping it is the only way to set it up. */
+export function gridItems(entities: Entity[], buttons: Button[]): GridItem[] {
+  const byEntity = new Map(buttons.map((b) => [b.entity, b]));
+  const present = new Set(entities.map((e) => e.id));
+  const out: GridItem[] = [];
+  for (const e of entities) {
+    const b = byEntity.get(e.id);
+    if (b !== undefined) {
+      const sole = soleTarget(b);
+      if (sole !== null && present.has(sole)) continue;
+    }
+    out.push({ id: e.id, shape: deviceShape(e) });
+  }
+  return out;
 }
 
 export interface GridBox {

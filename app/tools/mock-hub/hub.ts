@@ -26,7 +26,14 @@ import {
   type ServerMessage,
   type Timer,
   type Value,
+  type Button,
+  type ButtonGesture,
+  type ButtonOp,
+  type GestureName,
 } from '../../src/protocol/messages';
+
+const GESTURE_NAMES: GestureName[] = ['on', 'off', 'press', 'up', 'down', 'hold', 'double', 'triple'];
+const BUTTON_OPS: ButtonOp[] = ['none', 'set', 'toggle', 'dim_up', 'dim_down', 'scene'];
 
 export const MAX_CLIENTS = 3;
 const MAX_RULES = 16;
@@ -163,6 +170,7 @@ export class MockHub {
   rules: Rule[] = [];
   schedules: Schedule[] = [];
   scenes: Scene[] = [];
+  buttons: Button[] = [];
   /** The phones that reported their presence, by name. */
   phones: { name: string; entity: number; home: boolean }[] = [];
   private timers: TimerEntry[] = [];
@@ -457,7 +465,7 @@ export class MockHub {
         last: lastEntities,
         entities: this.entities.slice(i, i + n),
         ...(lastEntities
-          ? { chips: this.chips, rules: this.rules, schedules: this.schedules, timers: this.timerList(), scenes: this.scenes }
+          ? { chips: this.chips, rules: this.rules, schedules: this.schedules, timers: this.timerList(), scenes: this.scenes, buttons: this.buttons }
           : {}),
       });
       if (lastEntities) break;
@@ -644,6 +652,73 @@ export class MockHub {
         clearTimeout(this.timers[i]!.handle);
         this.timers.splice(i, 1);
         this.broadcast({ type: 'timers', timers: this.timerList() });
+        return ok();
+      }
+      case 'button.set':
+      case 'button.clear': {
+        const b = this.remote(args.entity);
+        if (b === null) return no('not_found', 'no such button');
+        const g = args.gesture;
+        if (!GESTURE_NAMES.includes(g as GestureName)) return no('bad_args', 'gesture');
+        if (!b.seen.includes(g as GestureName) && g !== 'double' && g !== 'triple') {
+          return no('bad_args', 'that key has not been pressed yet');
+        }
+        const rest = b.gestures.filter((x) => x.gesture !== g);
+        if (msg.op === 'button.clear') {
+          b.gestures = rest;
+          this.resync();
+          return ok();
+        }
+        if (b.bound_to !== null && (g === 'double' || g === 'triple')) {
+          return no('bad_args', 'it is bound: no double press');
+        }
+        const op = args.op;
+        if (!BUTTON_OPS.includes(op as ButtonOp)) return no('bad_args', 'op');
+        const row: ButtonGesture = { gesture: g as GestureName, op: op as ButtonOp };
+        if (op === 'scene') {
+          const sc = this.scenes.find((x) => x.name === args.scene);
+          if (!sc) return no('not_found', 'no such scene');
+          row.scene = sc.name;
+        } else if (op !== 'none') {
+          const e = this.entities.find((x) => x.id === args.target);
+          if (!e) return no('not_found', 'no such entity');
+          const wants = op === 'dim_up' || op === 'dim_down' ? 'brightness' : 'on_off';
+          const a = e.attrs.find((x) => x.name === wants);
+          if (!a) return no('bad_args', wants === 'brightness' ? 'target has no brightness' : 'target has no on/off switch');
+          if (!a.flags.includes('w')) return no('read_only', 'attribute is read-only');
+          row.target = e.id;
+          if (op === 'set') {
+            if (!valueFits(a.vt, args.value)) return no('bad_args', 'value does not fit the attribute');
+            row.value = args.value as Value;
+          }
+        }
+        b.gestures = [...rest, row];
+        this.resync();
+        return ok();
+      }
+      case 'button.bind':
+      case 'button.unbind': {
+        const b = this.remote(args.entity);
+        if (b === null) return no('not_found', 'no such button');
+        if (msg.op === 'button.unbind') {
+          b.bound_to = null;
+          b.bind_pending = false;
+          this.resync();
+          return ok();
+        }
+        // A bound remote sends its presses to the device, so the hub never counts a
+        // second one: a remote whose keys already do something keeps doing it.
+        if (b.gestures.some((g) => g.gesture === 'double' || g.gesture === 'triple')) {
+          return no('bad_args', 'its keys do something; clear them');
+        }
+        const e = this.entities.find((x) => x.id === args.target);
+        if (!e) return no('not_found', 'no such entity');
+        if (!e.attrs.some((a) => a.name === 'on_off' && a.flags.includes('w'))) {
+          return no('bad_args', 'target has no on/off switch');
+        }
+        b.bound_to = e.id;
+        b.bind_pending = true;
+        this.resync();
         return ok();
       }
       case 'scene.put': {
@@ -1007,6 +1082,19 @@ export class MockHub {
       }
     }
     this.broadcast({ type: 'timers', timers: this.timerList() });
+  }
+
+  /** The remote behind an entity id, as the hub sees it: a button entity always has a row,
+   *  even before anybody sets it up. */
+  private remote(id: unknown): Button | null {
+    const e = this.entities.find((x) => x.id === id);
+    if (!e || e.device !== 'button') return null;
+    let b = this.buttons.find((x) => x.entity === e.id);
+    if (b === undefined) {
+      b = { entity: e.id, seen: [], bound_to: null, bind_pending: false, gestures: [] };
+      this.buttons.push(b);
+    }
+    return b;
   }
 
   private timerList(): Timer[] {

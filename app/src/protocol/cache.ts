@@ -1,7 +1,10 @@
 // The last known state of the home, kept on the phone so the app has something to
 // show while the hub is out of reach. Portable: the format only, no storage here
 // (the file on a phone and localStorage in a browser live in ../statecache*.ts).
-import type { Attr, Chip, Entity, HubInfo, Rule, Scene, SceneAction, Schedule, Timer, Value } from './messages';
+import type {
+  Attr, Button, ButtonGesture, ButtonOp, Chip, Entity, GestureName, HubInfo, Rule, Scene,
+  SceneAction, Schedule, Timer, Value,
+} from './messages';
 import { initialState, type HomeState } from './store';
 
 /** Bump when the format changes: an older cache is then thrown away, not misread. */
@@ -23,6 +26,7 @@ export interface CachedHome {
   schedules: Schedule[];
   timers: Timer[];
   scenes: Scene[];
+  buttons: Button[];
 }
 
 /** Put the cached state back into the app's shape: it is the last known one, not live. */
@@ -38,6 +42,7 @@ export function cachedState(c: CachedHome): HomeState {
     schedules: c.schedules,
     timers: c.timers,
     scenes: c.scenes,
+    buttons: c.buttons,
   };
 }
 
@@ -58,6 +63,7 @@ export function encodeCache(s: HomeState, url: string, now: number): string {
     schedules: s.schedules,
     timers: s.timers,
     scenes: s.scenes,
+    buttons: s.buttons,
   };
   return JSON.stringify(cached);
 }
@@ -91,6 +97,7 @@ export function decodeCache(raw: string | null | undefined): CachedHome | null {
     schedules: list(c.schedules).map(scheduleOf).filter((x): x is Schedule => x !== null),
     timers: list(c.timers).map(timerOf).filter((x): x is Timer => x !== null),
     scenes: list(c.scenes).map(sceneOf).filter((x): x is Scene => x !== null),
+    buttons: list(c.buttons).map(buttonOf).filter((x): x is Button => x !== null),
   };
 }
 
@@ -194,6 +201,38 @@ function timerOf(v: unknown): Timer | null {
   const t = v as Partial<Timer>;
   if (num(t.index) === null || num(t.left_s) === null) return null;
   return t as Timer;
+}
+
+const GESTURES: GestureName[] = ['on', 'off', 'press', 'up', 'down', 'hold', 'double', 'triple'];
+const OPS: ButtonOp[] = ['none', 'set', 'toggle', 'dim_up', 'dim_down', 'scene'];
+
+function buttonOf(v: unknown): Button | null {
+  if (typeof v !== 'object' || v === null) return null;
+  const b = v as Partial<Button>;
+  const entity = num(b.entity);
+  if (entity === null) return null;
+  const seen = list(b.seen).filter((g): g is GestureName => GESTURES.includes(g as GestureName));
+  const gestures: ButtonGesture[] = [];
+  for (const g of list(b.gestures)) {
+    if (typeof g !== 'object' || g === null) continue;
+    const row = g as Partial<ButtonGesture>;
+    if (!GESTURES.includes(row.gesture as GestureName)) continue;
+    if (!OPS.includes(row.op as ButtonOp)) continue;
+    const out: ButtonGesture = { gesture: row.gesture as GestureName, op: row.op as ButtonOp };
+    const target = num(row.target);
+    if (target !== null) out.target = target;
+    const value = valueOf(row.value);
+    if (value !== undefined) out.value = value;
+    if (typeof row.scene === 'string') out.scene = row.scene;
+    gestures.push(out);
+  }
+  return {
+    entity,
+    seen,
+    bound_to: num(b.bound_to),
+    bind_pending: b.bind_pending === true,
+    gestures,
+  };
 }
 
 function sceneOf(v: unknown): Scene | null {

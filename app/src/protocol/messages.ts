@@ -84,6 +84,35 @@ export interface SceneAction {
   value: Value;
 }
 
+export type GestureName = 'on' | 'off' | 'press' | 'up' | 'down' | 'hold' | 'double' | 'triple';
+export type ButtonOp = 'none' | 'set' | 'toggle' | 'dim_up' | 'dim_down' | 'scene';
+
+/** One function of one key, as it travels and as the hub stores it. */
+export interface ButtonFunction {
+  op: ButtonOp;
+  /** The device, for every op but `scene` and `none`. */
+  target?: number;
+  /** For `set`. */
+  value?: Value;
+  /** For `scene`. */
+  scene?: string;
+}
+
+export interface ButtonGesture extends ButtonFunction {
+  gesture: GestureName;
+}
+
+/** A remote control: which of its keys the hub has heard (`seen`), what each key does, and
+ *  whether it is bound straight to a device. Remotes arrive with the snapshot. */
+export interface Button {
+  entity: number;
+  seen: GestureName[];
+  bound_to: number | null;
+  /** The hub has told the chip to bind and the chip is waiting for the remote to wake up. */
+  bind_pending: boolean;
+  gestures: ButtonGesture[];
+}
+
 /** A named group of actions applied together (`scene.apply`). Scenes arrive with the snapshot. */
 export interface Scene {
   name: string;
@@ -175,6 +204,7 @@ export interface Snapshot {
   schedules?: Schedule[];
   timers?: Timer[];
   scenes?: Scene[];
+  buttons?: Button[];
 }
 export interface StateEvent {
   type: 'state';

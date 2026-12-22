@@ -25,6 +25,7 @@ function state(over: Partial<HomeState> = {}): HomeState {
     schedules: [],
     timers: [],
     scenes: [],
+    buttons: [],
     deviceOta: {},
     matter: null,
     ...over,
