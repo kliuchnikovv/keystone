@@ -47,6 +47,7 @@ enum class ButtonEvent : std::uint8_t {
   Off = 6,
   Up = 7,       // brighter (dim up)
   Down = 8,     // dimmer
+  Triple = 9,   // three presses inside the multi-press window (the hub counts them, no device sends it)
 };
 
 // How long the event stays up before returning to Idle.
