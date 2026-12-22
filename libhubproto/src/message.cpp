@@ -34,6 +34,7 @@ bool is_known_type(std::uint8_t t) noexcept {
     case MsgType::MatterCancel:
     case MsgType::MatterShare:
     case MsgType::MatterShareCode:
+    case MsgType::Bind:
       return true;
   }
   return false;

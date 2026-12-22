@@ -11,12 +11,13 @@ using namespace hubproto;
 TEST_CASE("IDENTIFY sits at its documented code") {
   CHECK(static_cast<std::uint8_t>(MsgType::Identify) == 0x64);
   CHECK(is_known_type(0x64));
-  // 0x65 is MatterCancel and 0x66/0x67 are the Matter share pair, so the first
-  // truly unknown code above Identify is 0x68.
+  // 0x65 is MatterCancel, 0x66/0x67 are the Matter share pair and 0x68 is Bind,
+  // so the first truly unknown code above Identify is 0x69.
   CHECK(is_known_type(0x65));
   CHECK(is_known_type(0x66));
   CHECK(is_known_type(0x67));
-  CHECK_FALSE(is_known_type(0x68));
+  CHECK(is_known_type(0x68));  // Bind
+  CHECK_FALSE(is_known_type(0x69));
 }
 
 TEST_CASE("IDENTIFY carries the IdentifyTime and round-trips") {

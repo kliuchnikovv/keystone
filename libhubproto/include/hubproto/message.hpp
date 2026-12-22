@@ -61,6 +61,12 @@ enum class MsgType : std::uint8_t {
   // window and answers with the device's own setup code and QR payload.
   MatterShare     = 0x66,  // brain→chip   seconds u16 LE (window duration, 1..900) + req_id u32 LE
   MatterShareCode = 0x67,  // chip→brain   expires_in u16 LE + the manual code and the QR payload
+  // Bind a remote control straight to the device it operates, so its keys keep
+  // working when the hub is down (SPEC §6.1). Zigbee binds a whole
+  // (endpoint, cluster), so this is per remote, not per key; the coordinator
+  // picks the clusters from the target's own capabilities and never drops its
+  // own binding, so presses still reach the hub.
+  Bind = 0x68,  // brain→chip   header.entity_id = the remote; payload = op u8 + target u16 LE
 };
 
 // Reserved identities (SPEC §4.2).

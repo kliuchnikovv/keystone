@@ -15,13 +15,14 @@ TEST_CASE("the Thread dataset messages sit at the documented codes") {
   CHECK(static_cast<std::uint8_t>(MsgType::ThreadDataset) == 0x63);
   CHECK(is_known_type(0x62));
   CHECK(is_known_type(0x63));
-  // The Matter messages take 0x64..0x67 above the dataset ones, so the first
-  // truly unknown code there is 0x68.
+  // The Matter messages take 0x64..0x67 above the dataset ones and Bind takes
+  // 0x68, so the first truly unknown code there is 0x69.
   CHECK(is_known_type(0x64));
   CHECK(is_known_type(0x65));
   CHECK(is_known_type(0x66));
   CHECK(is_known_type(0x67));
-  CHECK_FALSE(is_known_type(0x68));
+  CHECK(is_known_type(0x68));  // Bind
+  CHECK_FALSE(is_known_type(0x69));
 }
 
 TEST_CASE("THREAD_DATASET carries the length and the TLVs, and round-trips") {

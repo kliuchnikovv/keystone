@@ -541,6 +541,23 @@ EncodeResult encode_identify(std::uint16_t seconds, std::uint8_t* out,
 bool decode_identify(const std::uint8_t* in, std::size_t len,
                      std::uint16_t& seconds) noexcept;
 
+// ---- BIND (SPEC §6.1) -------------------------------------------------------
+// Ask the coordinator to bind a remote control straight to the device it
+// operates — the remote then switches that device itself, with no hub in the
+// path, which is the point: a hub that is down, rebooting or mid-OTA must not
+// leave the lights unswitchable.
+//
+// The remote is header.entity_id (as Identify does); the payload says what to do
+// and to which device. Entity 0 is refused in both directions: there is no
+// device 0, and "stop being bound" is BindOp::Unbind, not a bind to nothing.
+enum class BindOp : std::uint8_t { Bind = 0, Unbind = 1 };
+inline constexpr std::size_t kBindSize = 3;  // op u8, target_entity u16 LE
+
+EncodeResult encode_bind(BindOp op, std::uint16_t target, std::uint8_t* out,
+                         std::size_t cap) noexcept;
+bool decode_bind(const std::uint8_t* in, std::size_t len, BindOp& op,
+                 std::uint16_t& target) noexcept;
+
 // ---- MatterShare / MatterShareCode ------------------------------------------
 // Open a commissioning window so another controller (Apple Home, Google Home, …)
 // can join the hub's Matter fabric directly.
