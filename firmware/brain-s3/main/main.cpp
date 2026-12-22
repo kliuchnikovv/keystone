@@ -703,7 +703,10 @@ void readings_restore(Registry& reg, std::uint16_t entity_id) {
 // the counter restarts from zero, which is honest — the hub really has not
 // seen anything yet. Fed from on_state_change below (every STATE that counts
 // as activity resets the entry; see core::is_activity in core/last_seen.hpp).
+// observe() runs on the UART RX task (via StateMachine::on_change), age() on
+// the main loop task (via RuleEngine::tick) — hence the mux.
 core::LastSeen g_last_seen;
+portMUX_TYPE g_last_seen_mux = portMUX_INITIALIZER_UNLOCKED;
 
 void on_state_change(void* /*ctx*/, std::uint16_t entity_id, std::uint8_t attr_id,
                      const hubproto::Value& v) {
@@ -721,7 +724,10 @@ void on_state_change(void* /*ctx*/, std::uint16_t entity_id, std::uint8_t attr_i
       // A derived "last seen". The policy (which STATE counts as activity)
       // is decided in core::is_activity — power keepalives do not count.
       if (core::is_activity(e->device_type, attr_id, v)) {
-        g_last_seen.observe(entity_id, now_ms(nullptr) / 1000);
+        const std::uint32_t now_s = now_ms(nullptr) / 1000;
+        portENTER_CRITICAL(&g_last_seen_mux);
+        g_last_seen.observe(entity_id, now_s);
+        portEXIT_CRITICAL(&g_last_seen_mux);
       }
     }
   }
@@ -5216,9 +5222,14 @@ extern "C" void app_main(void) {
       &reg);
   // The "age" side of CmpOp::LastSeenGt. Hub uptime in seconds — the same
   // clock the main-loop tick uses below, so there are no off-by-one races.
+  // Guarded by g_last_seen_mux: observe() runs on the UART task.
   rules.set_last_seen_reader(
       [](void* ctx, std::uint16_t entity) {
-        return static_cast<core::LastSeen*>(ctx)->age(entity, now_ms(nullptr) / 1000);
+        const std::uint32_t now_s = now_ms(nullptr) / 1000;
+        portENTER_CRITICAL(&g_last_seen_mux);
+        const std::uint32_t age = static_cast<core::LastSeen*>(ctx)->age(entity, now_s);
+        portEXIT_CRITICAL(&g_last_seen_mux);
+        return age;
       },
       &g_last_seen);
 
