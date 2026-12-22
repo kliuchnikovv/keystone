@@ -32,7 +32,15 @@ using Predicate = bool (*)(const hubproto::Value& value);
 
 // Data-driven comparison, so a rule can be stored, listed and edited at runtime
 // (a Predicate function pointer can be none of those).
-enum class CmpOp : std::uint8_t { Always = 0, Eq, Ne, Lt, Le, Gt, Ge };
+// LastSeenGt is a clock-driven operator: the rule fires when the age of its
+// trigger entity (seconds since last activity, from an injected LastSeenFn)
+// exceeds `operand.as_u32()` seconds. Not evaluated on STATE updates — only
+// from `tick()`. Fires once per transition into "stale" and re-arms when the
+// sensor is seen again.
+enum class CmpOp : std::uint8_t {
+  Always = 0, Eq, Ne, Lt, Le, Gt, Ge,
+  LastSeenGt = 7,
+};
 
 // True if `v <op> operand`. Both must be the same type; XyColor supports only
 // Eq/Ne (compared byte-wise). A type mismatch never matches.
@@ -84,6 +92,7 @@ inline bool value_matches(const hubproto::Value& v, CmpOp op,
     case CmpOp::Gt: return cmp > 0;
     case CmpOp::Ge: return cmp >= 0;
     case CmpOp::Always: return true;
+    case CmpOp::LastSeenGt: return false;  // clock-driven, not evaluated on values
   }
   return false;
 }
@@ -126,6 +135,9 @@ class RuleEngine {
   // Current value of an attribute; false if it was never reported.
   using ReadFn = bool (*)(void* ctx, std::uint16_t entity, std::uint8_t attr,
                           hubproto::Value& out);
+  // Seconds since `entity` was last seen (activity), or UINT32_MAX for
+  // "never seen". The engine uses it for CmpOp::LastSeenGt triggers.
+  using LastSeenFn = std::uint32_t (*)(void* ctx, std::uint16_t entity);
 
   // Offered every action before it is dispatched; return true to say "handled" (the engine then
   // sends nothing). The brain uses it for rules whose action is a scene, which is not a command to
@@ -148,6 +160,13 @@ class RuleEngine {
   using FireFn = void (*)(void* ctx, std::size_t slot, const Rule& rule);
   void set_fire_hook(FireFn fn, void* ctx) noexcept { fire_fn_ = fn; fire_ctx_ = ctx; }
   void set_state_reader(ReadFn fn, void* ctx) noexcept { read_fn_ = fn; read_ctx_ = ctx; }
+  void set_last_seen_reader(LastSeenFn fn, void* ctx) noexcept { last_seen_fn_ = fn; last_seen_ctx_ = ctx; }
+
+  // Evaluate clock-driven rules (today: only CmpOp::LastSeenGt). Call once per
+  // second from the brain's main loop. `now_s` must match the clock the
+  // LastSeenFn uses. A LastSeenGt rule fires once per transition into stale and
+  // re-arms when the sensor is seen again (age falls back below the threshold).
+  void tick(std::uint32_t now_s) noexcept;
 
   // Is `minute` inside the rule's time window? No window = always; window set but
   // minute unknown (-1) = never. A sun-relative end needs `sun`; without it (no location, polar
@@ -188,6 +207,7 @@ class RuleEngine {
       rules_[j] = rules_[j + 1];
       fired_[j] = fired_[j + 1];
       last_fire_ms_[j] = last_fire_ms_[j + 1];
+      stale_[j] = stale_[j + 1];
     }
     --count_;
     return true;
@@ -264,7 +284,7 @@ class RuleEngine {
       Rule& r = loaded[i];
       r.trigger_entity = detail::get_u16_le(e);
       r.trigger_attr = e[2];
-      if (e[3] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
+      if (e[3] > static_cast<std::uint8_t>(CmpOp::LastSeenGt)) return false;
       r.op = static_cast<CmpOp>(e[3]);
       r.match = nullptr;
       if (!get_value(e + 4, r.operand)) return false;
@@ -283,6 +303,8 @@ class RuleEngine {
         r.has_cond = e[25] == 1;
         r.cond_entity = detail::get_u16_le(e + 26);
         r.cond_attr = e[28];
+        // cond_op is a plain predicate on a stored value — LastSeenGt is for
+        // the trigger only and has no meaning here.
         if (e[29] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
         r.cond_op = static_cast<CmpOp>(e[29]);
         if (r.has_cond && !get_value(e + 30, r.cond_operand)) return false;
@@ -322,6 +344,9 @@ class RuleEngine {
   void* clock_ctx_ = nullptr;
   ReadFn read_fn_ = nullptr;
   void* read_ctx_ = nullptr;
+  LastSeenFn last_seen_fn_ = nullptr;
+  void* last_seen_ctx_ = nullptr;
+  bool stale_[MaxRules] = {};  // last-seen edge bookkeeping, not persisted
   SunFn sun_fn_ = nullptr;
   void* sun_ctx_ = nullptr;
   ActionFn action_fn_ = nullptr;
@@ -340,6 +365,7 @@ template <typename Dispatcher, std::size_t MaxRules>
 bool RuleEngine<Dispatcher, MaxRules>::add_rule(const Rule& rule) noexcept {
   if (count_ >= static_cast<int>(MaxRules)) return false;
   fired_[count_] = false;
+  stale_[count_] = false;
   rules_[count_++] = rule;
   return true;
 }
@@ -350,6 +376,7 @@ void RuleEngine<Dispatcher, MaxRules>::evaluate(
     const hubproto::Value& value) noexcept {
   for (int i = 0; i < count_; ++i) {
     const Rule& r = rules_[i];
+    if (r.op == CmpOp::LastSeenGt) continue;  // clock-driven: evaluated in tick()
     if (r.trigger_entity != entity_id || r.trigger_attr != attr_id) continue;
     if (r.match != nullptr) {
       if (!r.match(value)) continue;
@@ -385,6 +412,56 @@ void RuleEngine<Dispatcher, MaxRules>::evaluate(
     }
     fired_[i] = true;
     last_fire_ms_[i] = now;
+  }
+}
+
+template <typename Dispatcher, std::size_t MaxRules>
+void RuleEngine<Dispatcher, MaxRules>::tick(std::uint32_t now_s) noexcept {
+  if (last_seen_fn_ == nullptr) return;
+  for (int i = 0; i < count_; ++i) {
+    const Rule& r = rules_[i];
+    if (r.op != CmpOp::LastSeenGt) continue;
+    if (r.operand.type != hubproto::ValueType::U32) continue;
+    const std::uint32_t threshold = r.operand.as_u32();
+    const std::uint32_t age = last_seen_fn_(last_seen_ctx_, r.trigger_entity);
+    const bool is_stale = age > threshold;  // UINT32_MAX ("never seen") counts as stale.
+    if (!is_stale) {
+      // Sensor came back; re-arm both the edge and the cool-down (so the next
+      // "left the room" transition can fire without waiting on a stale timer).
+      stale_[i] = false;
+      fired_[i] = false;
+      continue;
+    }
+    if (stale_[i]) continue;  // already fired for this transition.
+
+    if (r.window_start != kNoWindow) {
+      const int minute = (clock_fn_ != nullptr) ? clock_fn_(clock_ctx_) : -1;
+      SunTimes sun;
+      const bool have_sun = sun_fn_ != nullptr && sun_fn_(sun_ctx_, sun);
+      if (!in_window(r, minute, have_sun ? &sun : nullptr)) continue;
+    }
+    if (r.has_cond) {
+      hubproto::Value cur{};
+      if (read_fn_ == nullptr || !read_fn_(read_ctx_, r.cond_entity, r.cond_attr, cur) ||
+          !value_matches(cur, r.cond_op, r.cond_operand)) {
+        continue;
+      }
+    }
+
+    const std::uint32_t now_ms = (now_fn_ != nullptr) ? now_fn_(now_ctx_) : now_s * 1000u;
+    if (r.cooldown_s != 0 && now_fn_ != nullptr && fired_[i] &&
+        static_cast<std::uint32_t>(now_ms - last_fire_ms_[i]) <
+            static_cast<std::uint32_t>(r.cooldown_s) * 1000u) {
+      continue;
+    }
+    if (fire_fn_ != nullptr) fire_fn_(fire_ctx_, static_cast<std::size_t>(i), r);
+    std::uint16_t seq = 0;
+    if (action_fn_ == nullptr || !action_fn_(action_ctx_, r.action_entity, r.action_attr, r.action_value, now_ms)) {
+      disp_.send(r.action_entity, r.action_attr, r.action_value, now_ms, seq);
+    }
+    stale_[i] = true;
+    fired_[i] = true;
+    last_fire_ms_[i] = now_ms;
   }
 }
 

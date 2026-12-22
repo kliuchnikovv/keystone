@@ -3,6 +3,8 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <utility>
+#include <vector>
 
 #include "core/command_dispatcher.hpp"
 #include "core/entity_registry.hpp"
@@ -442,4 +444,165 @@ TEST_CASE("the fire hook is told which rule acts, before its action goes out") {
   CHECK(seen.target == 0x0020);
   CHECK(seen.commands_at_fire == 0);  // told first
   CHECK(light.commands == 1);
+}
+
+namespace {
+// A LastSeen table shared between the rule engine (as reader) and the test
+// (as writer). The brain's main loop plays the writer role in real life.
+struct SeenCtx {
+  std::uint32_t age_for(std::uint16_t entity, std::uint32_t now_s) const {
+    for (const auto& r : rows)
+      if (r.first == entity) return now_s >= r.second ? now_s - r.second : 0u;
+    return UINT32_MAX;
+  }
+  void observe(std::uint16_t entity, std::uint32_t now_s) {
+    for (auto& r : rows) if (r.first == entity) { r.second = now_s; return; }
+    rows.push_back({entity, now_s});
+  }
+  std::vector<std::pair<std::uint16_t, std::uint32_t>> rows;
+  std::uint32_t now_s = 0;
+};
+}  // namespace
+
+TEST_CASE("CmpOp::LastSeenGt fires once when the sensor goes quiet, re-arms when it comes back") {
+  InMemoryLink la, lb;
+  InMemoryLink::connect(la, lb);
+  UartTransport brain(la);
+  UartTransport chip(lb);
+  Registry reg;
+  declare_one(reg, 0x01, 0x0010, DeviceType::Occupancy, 0x50, ValueType::Bool);
+  declare_one(reg, 0x01, 0x0020, DeviceType::Light, 0x01, ValueType::Bool);
+
+  Dispatcher disp(brain, reg);
+  Clock clock;  // milliseconds; LastSeen uses seconds
+  Rules rules(disp, &Clock::now, &clock);
+
+  SeenCtx seen;
+  rules.set_last_seen_reader(
+      [](void* ctx, std::uint16_t entity) {
+        auto* s = static_cast<SeenCtx*>(ctx);
+        return s->age_for(entity, s->now_s);
+      },
+      &seen);
+
+  Rule r{};
+  r.trigger_entity = 0x0010;
+  r.trigger_attr = 0x50;
+  r.op = core::CmpOp::LastSeenGt;
+  r.operand = Value::make_u32(600);  // 10 minutes
+  r.action_entity = 0x0020;
+  r.action_attr = 0x01;
+  r.action_value = Value::make_bool(false);  // light off
+  REQUIRE(rules.add_rule(r));
+
+  LightChip light{&chip};
+  chip.subscribe(&LightChip::on, &light);
+
+  // Never seen -> stale, but for a sensor the brain has not learned yet we
+  // still fire (that is the real "quiet room since boot" case).
+  seen.now_s = 100;
+  rules.tick(seen.now_s);
+  CHECK(light.commands == 1);  // fired on first tick that saw it stale
+
+  // A second tick later, still quiet: must NOT fire again.
+  seen.now_s = 200;
+  rules.tick(seen.now_s);
+  CHECK(light.commands == 1);
+
+  // Sensor comes back -> the rule re-arms silently.
+  seen.observe(0x0010, 300);
+  seen.now_s = 300;
+  rules.tick(seen.now_s);
+  CHECK(light.commands == 1);  // re-arm is quiet
+
+  // Still within 10 minutes of the last activity: quiet.
+  seen.now_s = 300 + 599;
+  rules.tick(seen.now_s);
+  CHECK(light.commands == 1);
+
+  // Now past 10 minutes since the last activity -> fire once more.
+  seen.now_s = 300 + 601;
+  rules.tick(seen.now_s);
+  CHECK(light.commands == 2);
+
+  // Still stale a minute later: must stay quiet.
+  seen.now_s = 300 + 661;
+  rules.tick(seen.now_s);
+  CHECK(light.commands == 2);
+}
+
+TEST_CASE("a LastSeenGt rule is NOT evaluated on state changes") {
+  // A sensor that keeps reporting would otherwise trip the rule every time it
+  // sends a STATE — the whole point of this trigger is that it waits for
+  // silence. evaluate() must ignore LastSeenGt.
+  InMemoryLink la, lb;
+  InMemoryLink::connect(la, lb);
+  UartTransport brain(la);
+  UartTransport chip(lb);
+  Registry reg;
+  declare_one(reg, 0x01, 0x0010, DeviceType::Occupancy, 0x50, ValueType::Bool);
+  declare_one(reg, 0x01, 0x0020, DeviceType::Light, 0x01, ValueType::Bool);
+
+  core::StateMachine<Registry> sm(brain, reg);
+  Dispatcher disp(brain, reg);
+  Clock clock;
+  Rules rules(disp, &Clock::now, &clock);
+  SeenCtx seen;
+  rules.set_last_seen_reader(
+      [](void* ctx, std::uint16_t entity) {
+        return static_cast<SeenCtx*>(ctx)->age_for(entity, static_cast<SeenCtx*>(ctx)->now_s);
+      },
+      &seen);
+
+  Rule r{};
+  r.trigger_entity = 0x0010;
+  r.trigger_attr = 0x50;
+  r.op = core::CmpOp::LastSeenGt;
+  r.operand = Value::make_u32(600);
+  r.action_entity = 0x0020;
+  r.action_attr = 0x01;
+  r.action_value = Value::make_bool(false);
+  REQUIRE(rules.add_rule(r));
+  sm.on_change(&Rules::on_state_change, &rules);
+
+  LightChip light{&chip};
+  chip.subscribe(&LightChip::on, &light);
+
+  // A STATE arrives but tick() has not run: the LastSeenGt rule must stay quiet.
+  publish_state(chip, 0x0010, 0x50, Value::make_bool(true));
+  CHECK(light.commands == 0);
+}
+
+TEST_CASE("LastSeenGt survives a save/load round trip") {
+  InMemoryLink la, lb;
+  InMemoryLink::connect(la, lb);
+  UartTransport brain(la);
+  Registry reg;
+  Dispatcher disp(brain, reg);
+  Clock clock;
+  Rules rules(disp, &Clock::now, &clock);
+
+  Rule r{};
+  r.trigger_entity = 0x0010;
+  r.trigger_attr = 0x50;
+  r.op = core::CmpOp::LastSeenGt;
+  r.operand = Value::make_u32(900);
+  r.action_entity = 0x0020;
+  r.action_attr = 0x01;
+  r.action_value = Value::make_bool(false);
+  REQUIRE(rules.add_rule(r));
+
+  std::uint8_t buf[256];
+  const std::size_t n = rules.save(buf, sizeof(buf));
+  REQUIRE(n > 0);
+
+  Rules loaded(disp, &Clock::now, &clock);
+  REQUIRE(loaded.load(buf, n));
+  REQUIRE(loaded.rule_count() == 1);
+  const Rule* lr = loaded.rule_at(0);
+  REQUIRE(lr != nullptr);
+  CHECK(lr->op == core::CmpOp::LastSeenGt);
+  CHECK(lr->operand.as_u32() == 900);
+  CHECK(lr->trigger_entity == 0x0010);
+  CHECK(lr->action_entity == 0x0020);
 }

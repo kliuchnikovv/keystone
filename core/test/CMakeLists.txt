@@ -12,6 +12,7 @@ add_executable(core_tests
   test_ota_verifier.cpp
   test_rule_engine.cpp
   test_rule_conditions.cpp
+  test_last_seen.cpp
   test_entity_names.cpp
   test_entity_rooms.cpp
   test_timer_table.cpp

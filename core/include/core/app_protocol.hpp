@@ -124,6 +124,7 @@ inline const char* cmp_name(CmpOp op) noexcept {
     case CmpOp::Le: return "<=";
     case CmpOp::Gt: return ">";
     case CmpOp::Ge: return ">=";
+    case CmpOp::LastSeenGt: return "last_seen_gt";
   }
   return "any";
 }
