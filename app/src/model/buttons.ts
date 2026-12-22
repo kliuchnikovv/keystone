@@ -33,6 +33,17 @@ const TEXT: Record<GestureName, string> = {
   triple: 'the button, three times',
 };
 
+/** The hub reports the raw `event` enum; the app speaks in gestures. The order is
+ *  hubproto::attr::ButtonEvent: 0 idle, 1 press, 2 double, 3 hold, 4 release, 5 on, 6 off,
+ *  7 up, 8 down, 9 triple. Idle and release are the end of a pulse, not a gesture. */
+const EVENT_GESTURES: (GestureName | null)[] = [
+  null, 'press', 'double', 'hold', null, 'on', 'off', 'up', 'down', 'triple',
+];
+
+export function gestureOfEvent(code: number): GestureName | null {
+  return EVENT_GESTURES[code] ?? null;
+}
+
 export function gestureText(g: GestureName): string {
   return TEXT[g];
 }

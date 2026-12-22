@@ -1,8 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from './kit';
 import { Platform } from 'react-native';
 import { attrOf, canIdentifyDevice, canRemoveDevice, canUpdateFirmware, deviceStatus, isReachable, primarySwitch, sortedDevices, agoText, roomSummary, summaryText, type DeviceStatus } from '../model/devices';
 import { groupByRoom, roomChoices, roomCount } from '../model/rooms';
+import { gridItems } from '../model/grid';
+import { buttonsFor, gestureOfEvent } from '../model/buttons';
+import { ButtonSetupScreen } from './ButtonSetupScreen';
 import { useEntityActivity } from '../hooks/useEntityActivity';
 import { useNow } from '../hooks/useNow';
 import type { Commands } from '../hooks/useCommands';
@@ -21,18 +24,35 @@ export function DevicesScreen({
   onFindDevices,
   showScenes = true,
   temperatureUnit = 'C',
+  openButton = null,
+  onOpenedButton,
 }: {
   home: HomeState;
   commands: Commands;
   onFindDevices(): void;
   showScenes?: boolean;
   temperatureUnit?: 'C' | 'F';
+  /** A remote whose setup screen should open as soon as this screen is in front. */
+  openButton?: number | null;
+  onOpenedButton?(): void;
 }) {
   const t = useTheme();
+  // A remote being set up takes the whole screen: the person is pressing its keys and
+  // watching the rows, with both hands on the remote, not on the list behind it.
+  const [setupButton, setSetupButton] = useState<number | null>(null);
+  // A remote that was just added elsewhere (the find-devices screen) opens here.
+  useEffect(() => {
+    if (openButton === null) return;
+    setSetupButton(openButton);
+    onOpenedButton?.();
+  }, [openButton, onOpenedButton]);
   // The phone's presence is not something that belongs on the devices list —
   // it is an input, not a device the person adds or controls.  It has its own
   // card on the Hub screen (PresenceCard).
-  const visible = home.entities.filter((e) => e.device !== 'phone');
+  const all = home.entities.filter((e) => e.device !== 'phone');
+  // A remote that drives exactly one device lives in that device's sheet, not in the room.
+  const shown = new Set(gridItems(all, home.buttons).map((i) => i.id));
+  const visible = all.filter((e) => shown.has(e.id));
   const allRooms = groupByRoom(sortedDevices(visible));
   // The rooms at the top as chips; null means all of them.
   const [activeRoom, setActiveRoom] = useState<string | null>(null);
@@ -40,8 +60,29 @@ export function DevicesScreen({
   const roomNames = allRooms.map((r) => r.room).filter((r): r is string => r !== null);
   const [openId, setOpenId] = useState<number | null>(null);
   const now = useNow(1000);
-  const activity = useEntityActivity(visible, home.savedAt);
+  // The activity of every device, not only the shown ones: a remote tucked inside a
+  // device's sheet still has to light up when it is pressed.
+  const activity = useEntityActivity(all, home.savedAt);
   const open = visible.find((e) => e.id === openId) ?? null;
+
+  const setupEntity = all.find((e) => e.id === setupButton) ?? null;
+  if (setupEntity !== null) {
+    const row = home.buttons.find((b) => b.entity === setupEntity.id)
+      ?? { entity: setupEntity.id, seen: [], bound_to: null, bind_pending: false, gestures: [] };
+    const code = activity.lastEvent.get(setupEntity.id);
+    return (
+      <ButtonSetupScreen
+        entity={setupEntity}
+        button={row}
+        entities={all}
+        scenes={home.scenes}
+        pressedAt={activity.pressedAt.get(setupEntity.id) ?? null}
+        lastGesture={code === undefined ? null : gestureOfEvent(code)}
+        request={(op, args) => commands.request(op, args)}
+        onClose={() => setSetupButton(null)}
+      />
+    );
+  }
 
   return (
     <>
@@ -151,6 +192,10 @@ export function DevicesScreen({
               }
             : {})}
           notify={commands.notify}
+          controllers={buttonsFor(open.id, home.buttons)
+            .map((b) => ({ entity: home.entities.find((e) => e.id === b.entity), button: b }))
+            .filter((c): c is { entity: Entity; button: typeof c.button } => c.entity !== undefined)}
+          onOpenButton={(e: Entity) => setSetupButton(e.id)}
           updatedText={agoText(activity.updatedAt.get(open.id), now)}
           pressedText={agoText(activity.pressedAt.get(open.id), now)}
           {...(canUpdateFirmware(open)

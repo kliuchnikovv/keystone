@@ -32,6 +32,8 @@ import {
   type GestureName,
 } from '../../src/protocol/messages';
 
+import { gestureOfEvent } from '../../src/model/buttons';
+
 const GESTURE_NAMES: GestureName[] = ['on', 'off', 'press', 'up', 'down', 'hold', 'double', 'triple'];
 const BUTTON_OPS: ButtonOp[] = ['none', 'set', 'toggle', 'dim_up', 'dim_down', 'scene'];
 
@@ -284,12 +286,14 @@ export class MockHub {
     this.broadcast({ type: 'matter', state, code, entity, message });
   }
 
-  /** A device joining while the network is open: it appears in every client's list. */
-  simulateJoin(id: number, name: string | null = null): void {
-    this.entities.push({
-      id, name, room: null, chip: 1, device: 'switch',
-      attrs: [attr(0x01, 'on_off', 'bool', ['r', 'w', 'rep'], false)],
-    });
+  /** A device joining while the network is open: it appears in every client's list.
+   *  `kind` 'button' makes it a remote, which is what the setup screen is driven with. */
+  simulateJoin(id: number, name: string | null = null, kind: 'switch' | 'button' = 'switch'): void {
+    this.entities.push(
+      kind === 'button'
+        ? { id, name, room: null, chip: 1, device: 'button', attrs: [attr(0x60, 'event', 'enum8', ['r', 'rep'], 0)] }
+        : { id, name, room: null, chip: 1, device: 'switch', attrs: [attr(0x01, 'on_off', 'bool', ['r', 'w', 'rep'], false)] },
+    );
     this.resync();
   }
 
@@ -329,6 +333,21 @@ export class MockHub {
   }
 
   /** A device reports a new value (as if a STATE arrived from a chip). */
+  /** Act out a press: the code, then 0 again, exactly as a real remote's pulse arrives.
+   *  For driving the setup screen by hand, with no remote on the desk. */
+  press(entity: number, code: number, pulseMs = 400): void {
+    this.setValue(entity, 0x60, code);
+    const b = this.remote(entity);
+    if (b !== null) {
+      const g = gestureOfEvent(code);
+      if (g !== null && !b.seen.includes(g)) {
+        b.seen = [...b.seen, g];
+        this.resync();
+      }
+    }
+    setTimeout(() => this.setValue(entity, 0x60, 0), pulseMs);
+  }
+
   setValue(entity: number, attrId: number, value: Value): void {
     const a = this.attrOf(entity, attrId);
     if (!a || a.value === value) return;
@@ -1086,7 +1105,7 @@ export class MockHub {
 
   /** The remote behind an entity id, as the hub sees it: a button entity always has a row,
    *  even before anybody sets it up. */
-  private remote(id: unknown): Button | null {
+  remote(id: unknown): Button | null {
     const e = this.entities.find((x) => x.id === id);
     if (!e || e.device !== 'button') return null;
     let b = this.buttons.find((x) => x.entity === e.id);

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Button, ButtonFunction, GestureName } from '../src/model/buttons';
 import {
   bindRequest, buttonRequest, buttonsFor, functionText, functionsFor,
-  gestureRows, gestureText, soleTarget,
+  gestureOfEvent, gestureRows, gestureText, soleTarget,
 } from '../src/model/buttons';
 import { deviceShape, gridItems } from '../src/model/grid';
 import type { Entity, Scene } from '../src/protocol/messages';
@@ -127,5 +127,19 @@ describe('the room grid', () => {
     const ids = gridItems([plug, buttonEntity], []).map((i) => i.id);
     expect(ids).toContain(0x0102);
     expect(deviceShape(buttonEntity)).toBe('square');
+  });
+});
+
+describe('the event code', () => {
+  it('reads a code as a gesture, and the pulse ends as none', () => {
+    // hubproto::attr::ButtonEvent. Idle (0) and Release (4) end a pulse; they are not
+    // gestures, and reading them as one would make every press look like two.
+    expect(gestureOfEvent(1)).toBe('press');
+    expect(gestureOfEvent(2)).toBe('double');
+    expect(gestureOfEvent(5)).toBe('on');
+    expect(gestureOfEvent(9)).toBe('triple');
+    expect(gestureOfEvent(0)).toBeNull();
+    expect(gestureOfEvent(4)).toBeNull();
+    expect(gestureOfEvent(42)).toBeNull();
   });
 });

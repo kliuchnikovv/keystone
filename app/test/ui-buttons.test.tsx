@@ -1,0 +1,154 @@
+// @vitest-environment jsdom
+import './setup-dom';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ButtonSetupScreen } from '../src/ui/ButtonSetupScreen';
+import { useEntityActivity } from '../src/hooks/useEntityActivity';
+import { DeviceSheet } from '../src/ui/DeviceSheet';
+import type { Button, Entity, Scene } from '../src/protocol/messages';
+
+// Setting up a remote. The hub cannot know what keys a remote has until the remote
+// presses one, so the screen is built around that: press a key, see a row appear,
+// then say what the key should do.
+
+const remoteEntity: Entity = {
+  id: 0x0102, name: 'Remote', room: 'Office', chip: 1, device: 'button',
+  attrs: [{ id: 0x60, name: 'event', vt: 'enum8', flags: ['r', 'rep'], value: 0 }],
+};
+
+const plug: Entity = {
+  id: 0x0100, name: 'Table', room: 'Office', chip: 1, device: 'switch',
+  attrs: [{ id: 0x01, name: 'on_off', vt: 'bool', flags: ['r', 'w'], value: true }],
+};
+
+const lamp: Entity = {
+  id: 0x0101, name: 'Lamp', room: 'Office', chip: 1, device: 'light',
+  attrs: [
+    { id: 0x01, name: 'on_off', vt: 'bool', flags: ['r', 'w'], value: false },
+    { id: 0x02, name: 'brightness', vt: 'u8', flags: ['r', 'w'], value: 100 },
+  ],
+};
+
+function button(over: Partial<Button> = {}): Button {
+  return { entity: 0x0102, seen: [], bound_to: null, bind_pending: false, gestures: [], ...over };
+}
+
+function show(over: Partial<Parameters<typeof ButtonSetupScreen>[0]> = {}) {
+  const request = over.request ?? vi.fn().mockResolvedValue({ ok: true });
+  const props = {
+    entity: remoteEntity,
+    button: button(),
+    entities: [remoteEntity, plug, lamp],
+    scenes: [] as Scene[],
+    pressedAt: null as number | null,
+    request,
+    onClose: vi.fn(),
+    ...over,
+  };
+  return { ...render(<ButtonSetupScreen {...props} />), request, props };
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe('the setup screen', () => {
+  it('asks the person to press a key and shows nothing until one arrives', () => {
+    show();
+    expect(screen.getByText(/press a key/i)).toBeTruthy();
+    expect(screen.queryByText(/the top button/i)).toBeNull();
+  });
+
+  it('adds a row the moment a gesture arrives', () => {
+    const { rerender, props } = show();
+    rerender(<ButtonSetupScreen {...props} button={button({ seen: ['on', 'off'] })} />);
+    expect(screen.getByText('the top button')).toBeTruthy();
+    expect(screen.getByText('the bottom button')).toBeTruthy();
+  });
+
+  it('highlights the row on every later press of the same key', () => {
+    // This is what identifies a key: press it, and its row lights up.
+    const { rerender, props } = show({ button: button({ seen: ['on'] }) });
+    expect(screen.queryByLabelText(/just pressed/i)).toBeNull();
+    rerender(
+      <ButtonSetupScreen {...props} button={button({ seen: ['on'] })} pressedAt={Date.now()} lastGesture="on" />,
+    );
+    expect(screen.getByLabelText('the top button, just pressed')).toBeTruthy();
+  });
+
+  it('saves a chosen function with button.set', async () => {
+    const request = vi.fn().mockResolvedValue({ ok: true });
+    show({ button: button({ seen: ['on'] }), request });
+    fireEvent.click(screen.getByTestId('gesture-on'));
+    fireEvent.click(screen.getByText('Table'));
+    fireEvent.click(screen.getByText('Switches Table'));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith('button.set', {
+        entity: 0x0102, gesture: 'on', op: 'toggle', target: 0x0100,
+      }),
+    );
+  });
+
+  it('explains that a direct binding rules out a double press', () => {
+    show({ button: button({ seen: ['on', 'off'], bound_to: 0x0100 }) });
+    expect(screen.queryByText('the button, twice')).toBeNull();
+    expect(screen.getByText(/counts the presses/i)).toBeTruthy();
+  });
+
+  it('says hold does nothing on a target that cannot dim', () => {
+    show({ button: button({ seen: ['up'] }) });
+    fireEvent.click(screen.getByTestId('gesture-up'));
+    fireEvent.click(screen.getByText('Table'));
+    expect(screen.queryByText(/while held/i)).toBeNull();
+  });
+
+  it('asks for a key press to finish a binding and closes the step on the ack', () => {
+    const { rerender, props } = show({ button: button({ seen: ['on'], bound_to: 0x0100, bind_pending: true }) });
+    expect(screen.getByText(/press any key/i)).toBeTruthy();
+    rerender(
+      <ButtonSetupScreen {...props} button={button({ seen: ['on'], bound_to: 0x0100, bind_pending: false })} />,
+    );
+    expect(screen.queryByText(/press any key/i)).toBeNull();
+  });
+});
+
+describe('seeing a press', () => {
+  function pressed(code: number): Entity {
+    return { ...remoteEntity, attrs: [{ ...remoteEntity.attrs[0]!, value: code }] };
+  }
+
+  it('reports the key that was pressed, not the pulse going back to idle', () => {
+    // A press is a pulse: the code, then 0 again. Counting the 0 as a press would toast
+    // twice for one press, and twice more for a double — the one thing this screen is for.
+    const { result, rerender } = renderHook(({ list }) => useEntityActivity(list), {
+      initialProps: { list: [pressed(0)] },
+    });
+    act(() => { rerender({ list: [pressed(2)] }); });
+    const first = result.current.pressedAt.get(remoteEntity.id);
+    expect(first).toBeTypeOf('number');
+    expect(result.current.lastEvent.get(remoteEntity.id)).toBe(2);
+    act(() => { rerender({ list: [pressed(0)] }); });
+    expect(result.current.pressedAt.get(remoteEntity.id)).toBe(first);
+    expect(result.current.lastEvent.get(remoteEntity.id)).toBe(2);
+  });
+
+  it('shows the controlling remote in the target device sheet', () => {
+    render(
+      <DeviceSheet
+        entity={plug}
+        status="online"
+        reachable
+        visible
+        isPending={() => false}
+        onSet={vi.fn()}
+        onClose={vi.fn()}
+        onRename={vi.fn().mockResolvedValue(true)}
+        controllers={[{ entity: remoteEntity, button: button({ bound_to: plug.id }) }]}
+        onOpenButton={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/controlled by/i)).toBeTruthy();
+    expect(screen.getByText('Remote')).toBeTruthy();
+  });
+});

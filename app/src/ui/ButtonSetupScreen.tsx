@@ -1,0 +1,189 @@
+// Setting up a remote control.
+//
+// The hub cannot know what keys a remote has. Zigbee tells it what a device *is*,
+// not which keys it carries, and two remotes of the same model can be wired
+// differently. So the screen is built around the press: the person presses a key,
+// a row for that key appears, and every later press of the same key lights its row
+// up — which is also how you tell the top key from the bottom one on a remote whose
+// markings have worn off.
+import { useEffect, useState } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text, View } from './kit';
+import {
+  bindRequest, buttonRequest, functionText, functionsFor, gestureRows, gestureText,
+  type ButtonFunction, type GestureName,
+} from '../model/buttons';
+import { deviceTitle } from '../model/devices';
+import type { Button as ButtonRow, Entity, Scene } from '../protocol/messages';
+import { Button } from './controls';
+import { HeaderButton, ScreenHeader } from './ScreenHeader';
+import { Glyph } from './Glyph';
+import { useTheme } from './theme';
+
+/** How long a row stays lit after a press. Long enough to see, short enough that two
+ *  presses in a row read as two. */
+const FLASH_MS = 700;
+
+export interface ButtonSetupScreenProps {
+  entity: Entity;
+  button: ButtonRow;
+  /** Every device, for the target picker and for wording a function. */
+  entities: Entity[];
+  scenes: Scene[];
+  /** When this remote was last pressed (client clock), and which key it was. */
+  pressedAt?: number | null;
+  lastGesture?: GestureName | null;
+  request(op: string, args: Record<string, unknown>): Promise<unknown>;
+  onClose(): void;
+}
+
+export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
+  const { entity, button, entities, scenes, pressedAt, lastGesture, request, onClose } = props;
+  const t = useTheme();
+  const [open, setOpen] = useState<GestureName | null>(null);
+  const [target, setTarget] = useState<number | null>(null);
+  const [lit, setLit] = useState(false);
+
+  // The flash is time-based, not state-based: the hub sends the same code again for a
+  // second press, so without a timer the row would stay lit from the first one and the
+  // person would learn nothing from the second.
+  useEffect(() => {
+    if (pressedAt == null) return;
+    setLit(true);
+    const id = setTimeout(() => setLit(false), FLASH_MS);
+    return () => clearTimeout(id);
+  }, [pressedAt]);
+
+  const rows = gestureRows(button);
+  const devices = entities.filter(
+    (e) => e.id !== entity.id && e.device !== 'chip' && e.attrs.some((a) => a.flags.includes('w')),
+  );
+  const targetEntity = entities.find((e) => e.id === target) ?? null;
+
+  async function choose(g: GestureName, f: ButtonFunction) {
+    setOpen(null);
+    setTarget(null);
+    await request(f.op === 'none' ? 'button.clear' : 'button.set', buttonRequest(button, g, f));
+  }
+
+  function functionOf(g: GestureName): string {
+    const row = button.gestures.find((x) => x.gesture === g);
+    return row ? functionText(row, entities, scenes) : 'Does nothing yet';
+  }
+
+  return (
+    <View style={[styles.screen, { backgroundColor: t.bg }]}>
+      <ScreenHeader
+        title={deviceTitle(entity)}
+        left={<HeaderButton label="Back" glyph={<Glyph name="back" size={20} color={t.accent} />} onPress={onClose} />}
+      />
+      <ScrollView contentContainerStyle={styles.body}>
+        <Text style={[styles.hint, { color: t.muted }]}>
+          {rows.length === 0
+            ? 'Press a key on the remote. It will show up here, and you can say what it should do.'
+            : 'Press a key to see which row it is. Tap a row to change what it does.'}
+        </Text>
+
+        {button.bind_pending ? (
+          <View style={[styles.note, { backgroundColor: t.fill, borderRadius: t.cardRadius }]}>
+            <Text style={[styles.noteText, { color: t.text }]}>
+              Press any key on the remote to finish connecting it. A remote on a battery only
+              listens for a moment after it sends something.
+            </Text>
+          </View>
+        ) : null}
+
+        {rows.map((g) => {
+          const pressed = lit && lastGesture === g;
+          return (
+            <Pressable
+              key={g}
+              testID={`gesture-${g}`}
+              accessibilityRole="button"
+              // The flash is the only thing that identifies a key, so a screen reader has to
+              // be told too — in the name itself, which every platform reads out.
+              accessibilityLabel={pressed ? `${gestureText(g)}, just pressed` : gestureText(g)}
+              onPress={() => setOpen(open === g ? null : g)}
+              style={[
+                styles.row,
+                {
+                  backgroundColor: pressed ? t.accentSoft : t.card,
+                  borderColor: pressed ? t.accent : t.border,
+                  borderRadius: t.cardRadius,
+                },
+              ]}
+            >
+              <Text style={[styles.rowTitle, { color: t.text }]}>{gestureText(g)}</Text>
+              <Text style={[styles.rowWhat, { color: t.muted }]}>{functionOf(g)}</Text>
+            </Pressable>
+          );
+        })}
+
+        {open !== null ? (
+          <View style={[styles.picker, { backgroundColor: t.card, borderRadius: t.cardRadius, borderColor: t.border }]}>
+            {target === null ? (
+              <>
+                <Text style={[styles.pickerTitle, { color: t.muted }]}>Which device?</Text>
+                {devices.map((e) => (
+                  <Pressable key={e.id} accessibilityRole="button" onPress={() => setTarget(e.id)} style={styles.option}>
+                    <Text style={[styles.optionText, { color: t.text }]}>{deviceTitle(e)}</Text>
+                  </Pressable>
+                ))}
+                {functionsFor(null, open, scenes).map((f, i) => (
+                  <Pressable key={`s${i}`} accessibilityRole="button" onPress={() => void choose(open, f)} style={styles.option}>
+                    <Text style={[styles.optionText, { color: t.text }]}>{functionText(f, entities, scenes)}</Text>
+                  </Pressable>
+                ))}
+              </>
+            ) : (
+              <>
+                <Text style={[styles.pickerTitle, { color: t.muted }]}>What should it do?</Text>
+                {functionsFor(targetEntity, open, []).map((f, i) => (
+                  <Pressable key={i} accessibilityRole="button" onPress={() => void choose(open, f)} style={styles.option}>
+                    <Text style={[styles.optionText, { color: t.text }]}>{functionText(f, entities, scenes)}</Text>
+                  </Pressable>
+                ))}
+              </>
+            )}
+          </View>
+        ) : null}
+
+        {button.bound_to === null ? (
+          <Text style={[styles.foot, { color: t.muted }]}>
+            The hub counts the presses, so one key can do one thing on a single press and
+            another on two.
+          </Text>
+        ) : (
+          <Text style={[styles.foot, { color: t.muted }]}>
+            This remote talks to {deviceTitle(entities.find((e) => e.id === button.bound_to) ?? entity)} directly, so
+            it keeps working while the hub is down — and nothing counts the presses, so a key
+            cannot do one thing twice over.
+          </Text>
+        )}
+
+        {button.bound_to === null && devices.length > 0 ? (
+          <Button
+            label="Connect it straight to a device"
+            kind="secondary"
+            onPress={() => void request('button.bind', bindRequest(button.entity, devices[0]!.id))}
+          />
+        ) : null}
+      </ScrollView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  screen: { flex: 1 },
+  body: { paddingHorizontal: 16, paddingBottom: 110, gap: 10 },
+  hint: { fontSize: 13, lineHeight: 18, marginBottom: 4 },
+  note: { padding: 12 },
+  noteText: { fontSize: 12.5, lineHeight: 17 },
+  row: { padding: 12, borderWidth: 1, gap: 3 },
+  rowTitle: { fontSize: 14, fontWeight: '600' },
+  rowWhat: { fontSize: 11.5 },
+  picker: { padding: 8, borderWidth: 1, gap: 2 },
+  pickerTitle: { fontSize: 10.5, letterSpacing: 0.6, textTransform: 'uppercase', paddingHorizontal: 4, paddingVertical: 6 },
+  option: { paddingVertical: 10, paddingHorizontal: 8 },
+  optionText: { fontSize: 13.5 },
+  foot: { fontSize: 11.5, lineHeight: 16, marginTop: 4 },
+});

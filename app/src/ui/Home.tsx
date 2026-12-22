@@ -109,6 +109,9 @@ export function HomeBody({
   const [finding, setFinding] = useState(false);
   // Increments on every open of FindDevicesScreen so it remounts fresh each time.
   const [findKey, setFindKey] = useState(0);
+  // A remote to open the setup screen for, once the device list is back in front: a remote
+  // that has just joined is set up straight away, without hunting for it in the room.
+  const [setUpButton, setSetUpButton] = useState<number | null>(null);
   // The «+» menu: what can be added.
   const [adding, setAdding] = useState(false);
   // What the «+» menu opened: a device search, a new scene, a new automation.
@@ -161,13 +164,25 @@ export function HomeBody({
 
   const content =
     branch === 'device' ? (
-      <FindDevicesScreen key={findKey} home={home} commands={commands} onClose={() => setBranch('none')} />
+      <FindDevicesScreen
+        key={findKey}
+        home={home}
+        commands={commands}
+        onClose={() => setBranch('none')}
+        onSetUpButton={(id) => { setBranch('none'); setSetUpButton(id); }}
+      />
     ) : branch === 'scene' ? (
       <AutomationEditor home={home} commands={commands} initial="scene" onClose={() => setBranch('none')} />
     ) : branch === 'automation' ? (
       <AutomationEditor home={home} commands={commands} onClose={() => setBranch('none')} />
     ) : finding ? (
-      <FindDevicesScreen key={findKey} home={home} commands={commands} onClose={() => setFinding(false)} />
+      <FindDevicesScreen
+        key={findKey}
+        home={home}
+        commands={commands}
+        onClose={() => setFinding(false)}
+        onSetUpButton={(id) => { setFinding(false); setSetUpButton(id); }}
+      />
     ) : sub === 'hub' ? (
       hubScreen
     ) : sub === 'history' ? (
@@ -210,7 +225,14 @@ export function HomeBody({
     ) : sub === 'plugins' ? (
       <PluginsScreen onBack={() => setSub('none')} />
     ) : tab === 'home' ? (
-      <DevicesScreen home={home} commands={commands} onFindDevices={() => { setFindKey(k => k + 1); setFinding(true); }} showScenes={prefs.showScenes} />
+      <DevicesScreen
+        home={home}
+        commands={commands}
+        onFindDevices={() => { setFindKey(k => k + 1); setFinding(true); }}
+        showScenes={prefs.showScenes}
+        openButton={setUpButton}
+        onOpenedButton={() => setSetUpButton(null)}
+      />
     ) : tab === 'automations' ? (
       <AutomationsScreen home={home} commands={commands} />
     ) : (
