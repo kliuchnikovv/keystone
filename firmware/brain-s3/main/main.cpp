@@ -68,6 +68,7 @@
 #include "core/reconciler.hpp"
 #include "core/ota_verifier.hpp"
 #include "core/rule_engine.hpp"
+#include "core/last_seen.hpp"
 #include "core/timer_table.hpp"
 #include "core/schedule_table.hpp"
 #include <cmath>
@@ -698,6 +699,12 @@ void readings_restore(Registry& reg, std::uint16_t entity_id) {
   }
 }
 
+// "When did this sensor last see activity?" Lives only in RAM: after a reboot
+// the counter restarts from zero, which is honest — the hub really has not
+// seen anything yet. Fed from on_state_change below (every STATE that counts
+// as activity resets the entry; see core::is_activity in core/last_seen.hpp).
+core::LastSeen g_last_seen;
+
 void on_state_change(void* /*ctx*/, std::uint16_t entity_id, std::uint8_t attr_id,
                      const hubproto::Value& v) {
   if (g_reg != nullptr) {
@@ -710,6 +717,11 @@ void on_state_change(void* /*ctx*/, std::uint16_t entity_id, std::uint8_t attr_i
           }
           break;
         }
+      }
+      // A derived "last seen". The policy (which STATE counts as activity)
+      // is decided in core::is_activity — power keepalives do not count.
+      if (core::is_activity(e->device_type, attr_id, v)) {
+        g_last_seen.observe(entity_id, now_ms(nullptr) / 1000);
       }
     }
   }
@@ -5202,6 +5214,13 @@ extern "C" void app_main(void) {
         return static_cast<Registry*>(ctx)->get_value(entity, attr, out);
       },
       &reg);
+  // The "age" side of CmpOp::LastSeenGt. Hub uptime in seconds — the same
+  // clock the main-loop tick uses below, so there are no off-by-one races.
+  rules.set_last_seen_reader(
+      [](void* ctx, std::uint16_t entity) {
+        return static_cast<core::LastSeen*>(ctx)->age(entity, now_ms(nullptr) / 1000);
+      },
+      &g_last_seen);
 
   g_rec_mu = xSemaphoreCreateRecursiveMutex();
   g_reg = &reg;
@@ -5336,6 +5355,17 @@ extern "C" void app_main(void) {
     }
     disp.poll(t);
     monitor.poll(t);
+    // Clock-driven rules (CmpOp::LastSeenGt — "left the room"). Once per
+    // second is enough: the main loop iterates every 100 ms, but every tick
+    // walks the rules_ array, which is cheap but not free.
+    {
+      static std::uint32_t s_rules_tick_s = 0;
+      const std::uint32_t tick_s = t / 1000;
+      if (tick_s != s_rules_tick_s) {
+        s_rules_tick_s = tick_s;
+        rules.tick(tick_s);
+      }
+    }
     if (g_verify_req.pending) {
       g_verify_req.pending = false;
       const auto* ci = monitor.info(g_verify_req.chip);
