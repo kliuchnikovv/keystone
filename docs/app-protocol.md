@@ -99,8 +99,23 @@ a client must treat part 0 as "start over" at any time:
   "timers":    [ … ],
   "scenes":    [ { "name": "evening",
                    "actions": [ { "entity": 256, "attr": 1, "value": false },
-                                { "entity": 257, "attr": 2, "value": 100 } ] } ] }
+                                { "entity": 257, "attr": 2, "value": 100 } ] } ],
+  "buttons":   [ { "entity": 260, "seen": [ "on", "off", "up", "down" ],
+                   "bound_to": 0, "bind_pending": false,
+                   "gestures": [ { "gesture": "on",  "op": "toggle", "target": 257 },
+                                 { "gesture": "up",  "op": "dim_up", "target": 257 },
+                                 { "gesture": "double", "op": "scene", "scene": "evening" } ] } ] }
 ```
+
+`buttons` is what each press of a remote does (§5, `button.*`). `seen` is the
+codes the device has really sent, learned from presses — the wire declares only
+that a button has an `event` attribute, never which codes it uses, so a client
+offers the keys in `seen` and nothing else (`double` and `triple` are always
+offerable: the hub counts them). A gesture that does nothing is left out of
+`gestures`. `bound_to` is the device the remote was handed to directly, 0 when
+the hub drives it; while `bind_pending` is true the request is waiting for the
+remote to wake up and the client says so. A bound remote has an empty `gestures`
+(the hub runs nothing for it).
 
 `value: null` = never reported. Chip self-entities (`device: "chip"`) are **not**
 in `entities`; their data is in `chips[].telemetry`.

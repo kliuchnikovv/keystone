@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "core/button_map.hpp"
 #include "core/event_log.hpp"
 #include "core/json.hpp"
 #include "core/presence.hpp"
@@ -969,6 +970,61 @@ void write_scene(JsonWriter& w, const S& s) noexcept {
   w.end_array().end_object();
 }
 
+inline const char* button_op_name(Op o) noexcept {
+  switch (o) {
+    case Op::None: return "none";
+    case Op::Set: return "set";
+    case Op::Toggle: return "toggle";
+    case Op::DimUp: return "dim_up";
+    case Op::DimDown: return "dim_down";
+    case Op::Scene: return "scene";
+  }
+  return "none";
+}
+
+/** One remote: which codes it has been heard to send, what each gesture does, and whether it is
+ *  handed to a device directly.
+ *
+ *  `bind_pending` is runtime state the brain keeps, not a field of the table: a remote may be
+ *  asleep when the bind goes out, so the request sits with the coordinator until the next press.
+ *  The app shows "press any key to finish" while it is true.
+ *
+ *  Gestures that do nothing are left out. The app offers keys from `seen` — what the device
+ *  really sends — so an empty row would say nothing a reader cannot already work out. */
+template <typename Button>
+void write_button(JsonWriter& w, const Button& b, bool bind_pending,
+                  const char* (*scene_name)(std::uint8_t)) noexcept {
+  w.begin_object().kv("entity", static_cast<std::int64_t>(b.entity_id)).key("seen").begin_array();
+  for (std::uint8_t i = 0; i < kGestures; ++i) {
+    const auto g = static_cast<Gesture>(i);
+    if ((b.seen & (1u << i)) != 0) w.str(gesture_name(g));
+  }
+  w.end_array()
+      .kv("bound_to", static_cast<std::int64_t>(b.bound_to))
+      .kv("bind_pending", bind_pending)
+      .key("gestures")
+      .begin_array();
+  for (std::uint8_t i = 0; i < kGestures; ++i) {
+    const auto& g = b.gestures[i];
+    if (g.op == Op::None) continue;
+    w.begin_object()
+        .kv("gesture", gesture_name(static_cast<Gesture>(i)))
+        .kv("op", button_op_name(g.op));
+    if (g.op == Op::Scene) {
+      const char* n = scene_name != nullptr ? scene_name(g.attr) : nullptr;
+      w.kv("scene", n != nullptr ? n : "?");
+    } else {
+      w.kv("target", static_cast<std::int64_t>(g.entity));
+      if (g.op == Op::Set) {
+        w.kv("attr", static_cast<std::int64_t>(g.attr)).key("value");
+        write_value(w, g.value);
+      }
+    }
+    w.end_object();
+  }
+  w.end_array().end_object();
+}
+
 struct TimerView {
   std::size_t index;
   std::uint16_t entity;
@@ -997,8 +1053,8 @@ inline void write_timer(JsonWriter& w, const TimerView& t) noexcept {
 // part with "last":true completes it. A Source provides, per section, a count and
 // a writer for item i (the brain adapts its registry, rules, … to this):
 //   size_t count(Section) ; void write(Section, size_t i, JsonWriter&)
-enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes };
-inline constexpr int kSections = 6;
+enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes, Buttons };
+inline constexpr int kSections = 7;
 
 inline const char* section_key(Section s) noexcept {
   switch (s) {
@@ -1008,6 +1064,7 @@ inline const char* section_key(Section s) noexcept {
     case Section::Schedules: return "schedules";
     case Section::Timers: return "timers";
     case Section::Scenes: return "scenes";
+    case Section::Buttons: return "buttons";
   }
   return "";
 }

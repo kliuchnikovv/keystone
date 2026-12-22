@@ -364,7 +364,7 @@ TEST_CASE("rules, schedules and timers are encoded like the console lists them")
 namespace {
 
 struct FakeSource {
-  std::size_t entities = 0, chips = 0, rules = 0, schedules = 0, timers = 0, scenes = 0;
+  std::size_t entities = 0, chips = 0, rules = 0, schedules = 0, timers = 0, scenes = 0, buttons = 0;
   std::size_t count(Section s) const {
     switch (s) {
       case Section::Entities: return entities;
@@ -373,6 +373,7 @@ struct FakeSource {
       case Section::Schedules: return schedules;
       case Section::Timers: return timers;
       case Section::Scenes: return scenes;
+      case Section::Buttons: return buttons;
     }
     return 0;
   }
@@ -621,4 +622,108 @@ TEST_CASE("the Matter attempt has a line to show for every state and code") {
                  hubproto::MatterCode::Timeout, hubproto::MatterCode::Failed}) {
     CHECK(std::string(matter_message(hubproto::MatterState::Failed, c)) != "");
   }
+}
+
+// ---- buttons in the snapshot ---------------------------------------------------------
+
+namespace {
+
+using ButtonMap4 = core::ButtonMap<4>;
+
+const char* scene_named(std::uint8_t id) { return id == 7 ? "evening" : nullptr; }
+
+std::string button_json(const ButtonMap4::Button& b, bool bind_pending) {
+  char buf[kMaxFrame];
+  JsonWriter w(buf, sizeof(buf));
+  write_button(w, b, bind_pending, scene_named);
+  REQUIRE(w.ok());
+  return std::string(buf, w.size());
+}
+
+}  // namespace
+
+TEST_CASE("a button is written with its seen codes and its functions") {
+  ButtonMap4 m;
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::On);
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::Off);
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::Up);
+  ButtonMap4::Binding t;
+  t.op = core::Op::Toggle;
+  t.entity = 0x0101;
+  REQUIRE(m.set(0x0104, core::Gesture::On, t) == ButtonMap4::Err::Ok);
+  ButtonMap4::Binding d;
+  d.op = core::Op::DimUp;
+  d.entity = 0x0101;
+  d.attr = 0x02;
+  REQUIRE(m.set(0x0104, core::Gesture::Up, d) == ButtonMap4::Err::Ok);
+
+  const std::string j = button_json(*m.find(0x0104), false);
+  CHECK(j.find("\"entity\":260") != std::string::npos);
+  CHECK(j.find("\"seen\":[\"on\",\"off\",\"up\"]") != std::string::npos);
+  CHECK(j.find("\"bound_to\":0") != std::string::npos);
+  CHECK(j.find("\"bind_pending\":false") != std::string::npos);
+  CHECK(j.find("{\"gesture\":\"on\",\"op\":\"toggle\",\"target\":257}") != std::string::npos);
+  CHECK(j.find("{\"gesture\":\"up\",\"op\":\"dim_up\",\"target\":257}") != std::string::npos);
+  // Gestures that do nothing are left out: the app offers keys from `seen`, not from here.
+  CHECK(j.find("\"gesture\":\"off\"") == std::string::npos);
+}
+
+TEST_CASE("a set function carries its attribute and value") {
+  ButtonMap4 m;
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::On);
+  ButtonMap4::Binding b;
+  b.op = core::Op::Set;
+  b.entity = 0x0101;
+  b.attr = 0x02;
+  b.value = hubproto::Value::make_u8(40);
+  REQUIRE(m.set(0x0104, core::Gesture::On, b) == ButtonMap4::Err::Ok);
+  const std::string j = button_json(*m.find(0x0104), false);
+  CHECK(j.find("\"op\":\"set\"") != std::string::npos);
+  CHECK(j.find("\"attr\":2") != std::string::npos);
+  CHECK(j.find("\"value\":40") != std::string::npos);
+}
+
+TEST_CASE("a scene function is written by name, not by id") {
+  ButtonMap4 m;
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::Press);
+  ButtonMap4::Binding b;
+  b.op = core::Op::Scene;
+  b.entity = kSceneTarget;
+  b.attr = 7;
+  REQUIRE(m.set(0x0104, core::Gesture::Press, b) == ButtonMap4::Err::Ok);
+  const std::string j = button_json(*m.find(0x0104), false);
+  CHECK(j.find("\"op\":\"scene\"") != std::string::npos);
+  CHECK(j.find("\"scene\":\"evening\"") != std::string::npos);
+  CHECK(j.find("\"target\"") == std::string::npos);  // a scene is not a device
+
+  b.attr = 9;  // a scene the resolver does not know
+  ButtonMap4 gone;
+  gone.note_seen(0x0104, hubproto::attr::ButtonEvent::Press);
+  REQUIRE(gone.set(0x0104, core::Gesture::Press, b) == ButtonMap4::Err::Ok);
+  CHECK(button_json(*gone.find(0x0104), false).find("\"scene\":\"?\"") != std::string::npos);
+}
+
+TEST_CASE("a bound button carries bound_to and no gesture functions") {
+  ButtonMap4 m;
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::On);
+  REQUIRE(m.bind(0x0104, 0x0101) == ButtonMap4::Err::Ok);
+  const std::string j = button_json(*m.find(0x0104), true);
+  CHECK(j.find("\"bound_to\":257") != std::string::npos);
+  CHECK(j.find("\"bind_pending\":true") != std::string::npos);
+  CHECK(j.find("\"gestures\":[]") != std::string::npos);
+}
+
+TEST_CASE("the snapshot has a buttons section") {
+  CHECK(std::string(section_key(Section::Buttons)) == "buttons");
+  CHECK(kSections == 7);
+}
+
+TEST_CASE("the snapshot splits parts with buttons in them") {
+  FakeSource src;
+  src.entities = 20;
+  src.buttons = 12;
+  const auto out = run(src, 600);
+  CHECK(out.ok);
+  CHECK(out.items[static_cast<int>(Section::Buttons)] == 12);
+  CHECK(out.frames > 1);
 }
