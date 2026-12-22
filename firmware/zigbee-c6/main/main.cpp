@@ -378,6 +378,27 @@ void restore_entities() {
   }
 }
 
+// ---- direct binding: a remote straight to its device ------------------------
+//
+// A battery remote has its radio off almost all the time: it listens only for a moment after
+// it has transmitted. A Bind_req sent at an arbitrary instant is simply lost, so the request
+// waits here until the remote next sends something — which is why the app says "press any key
+// to finish". Two minutes with no press and we give up and tell the brain.
+constexpr std::uint32_t kBindWaitMs = 120'000;
+
+struct PendingBind {
+  bool used = false;
+  std::uint16_t button = 0;  // the remote
+  std::uint16_t target = 0;  // the device it should drive
+  bool bind = true;          // bind, or undo one
+  std::uint16_t seq = 0;     // the brain's seq, to echo in CmdAck
+  std::uint32_t since_ms = 0;
+};
+PendingBind g_pending_bind[4];
+constexpr std::size_t kPendingBinds = sizeof(g_pending_bind) / sizeof(g_pending_bind[0]);
+
+void send_ack_seq(std::uint16_t entity_id, std::uint16_t seq, hubproto::CmdAckStatus st);
+
 ZbEntity* find_by_entity(std::uint16_t entity_id) {
   for (auto& e : g_ent) {
     if (e.in_use && e.entity_id == entity_id) return &e;
@@ -500,6 +521,14 @@ esp_timer_handle_t g_pair_led_timer = nullptr;
 
 void heartbeat_cb(void* /*arg*/) {
   const std::uint32_t now_s = static_cast<std::uint32_t>(esp_timer_get_time() / 1000000);
+  // A remote that never woke up: tell the brain rather than leave the app waiting for ever.
+  for (auto& pb : g_pending_bind) {
+    if (!pb.used || now_ms() - pb.since_ms < kBindWaitMs) continue;
+    ESP_LOGW(kTag, "gave up: remote 0x%04x did not wake up in %u s",
+             static_cast<unsigned>(pb.button), static_cast<unsigned>(kBindWaitMs / 1000));
+    send_ack_seq(pb.button, pb.seq, hubproto::CmdAckStatus::Unreachable);
+    pb.used = false;
+  }
   hubproto::ChipSelf self{};
   self.uptime_s = now_s;
   self.heap_free = esp_get_free_heap_size();
@@ -656,10 +685,14 @@ std::uint16_t le16(const std::uint8_t* p) {
 }
 
 // ---- COMMAND (brain -> device) : runs on the UART RX task -----------------
-void send_ack(const hubproto::Header& h, std::uint16_t entity_id, hubproto::CmdAckStatus st) {
+void send_ack_seq(std::uint16_t entity_id, std::uint16_t seq, hubproto::CmdAckStatus st) {
   std::uint8_t ack[1];
   hubproto::encode_cmd_ack(st, ack, sizeof(ack));
-  publish_locked(make_header(hubproto::MsgType::CmdAck, entity_id, h.seq), ack, 1);
+  publish_locked(make_header(hubproto::MsgType::CmdAck, entity_id, seq), ack, 1);
+}
+
+void send_ack(const hubproto::Header& h, std::uint16_t entity_id, hubproto::CmdAckStatus st) {
+  send_ack_seq(entity_id, h.seq, st);
 }
 
 bool entity_has_attr(const ZbEntity& e, std::uint8_t attr) {
@@ -963,6 +996,43 @@ void on_uart_message(void* /*ctx*/, const hubproto::Header& h,
         esp_zb_lock_release();
       }
       break;
+    case hubproto::MsgType::Bind: {
+      hubproto::BindOp op{};
+      std::uint16_t target_id = 0;
+      if (!hubproto::decode_bind(payload, len, op, target_id)) {
+        send_ack(h, h.entity_id, hubproto::CmdAckStatus::Unsupported);
+        break;
+      }
+      ZbEntity* remote = find_by_entity(h.entity_id);
+      ZbEntity* target = find_by_entity(target_id);
+      if (remote == nullptr || target == nullptr) {
+        ESP_LOGW(kTag, "bind: %s 0x%04x is not a device of mine",
+                 remote == nullptr ? "remote" : "target",
+                 static_cast<unsigned>(remote == nullptr ? h.entity_id : target_id));
+        send_ack(h, h.entity_id, hubproto::CmdAckStatus::Unreachable);
+        break;
+      }
+      // Keyed by the pair, not by the remote: moving a remote from one device to another is
+      // an unbind of the old pair followed by a bind of the new one, and both have to survive
+      // the wait — keying by the remote alone would let the bind overwrite the unbind and leave
+      // the remote still switching the device it was moved off. A repeat of the same pair does
+      // replace the one waiting.
+      PendingBind* slot = nullptr;
+      for (auto& pb : g_pending_bind) {
+        if (pb.used && pb.button == h.entity_id && pb.target == target_id) { slot = &pb; break; }
+        if (!pb.used && slot == nullptr) slot = &pb;
+      }
+      if (slot == nullptr) {
+        send_ack(h, h.entity_id, hubproto::CmdAckStatus::Unreachable);
+        break;
+      }
+      *slot = PendingBind{true, h.entity_id, target_id, op == hubproto::BindOp::Bind, h.seq,
+                          now_ms()};
+      ESP_LOGI(kTag, "queued: %s remote 0x%04x %s device 0x%04x — waiting for it to wake up",
+               slot->bind ? "bind" : "unbind", static_cast<unsigned>(h.entity_id),
+               slot->bind ? "to" : "from", static_cast<unsigned>(target_id));
+      break;
+    }
     case hubproto::MsgType::Command: {
       // Peek entity_id before decoding — chip-meta commands live at entity_id 0
       // and have no registry-backed value_type, so decode_command wouldn't work
@@ -988,7 +1058,11 @@ void on_uart_message(void* /*ctx*/, const hubproto::Header& h,
 // Bind a cluster from the device to the coordinator so unicast reports (or, for a remote's
 // output clusters, its commands) arrive at our endpoint. Fire-and-forget; the ZDO answer isn't
 // tracked.
-void bind_cluster(const ZbEntity& s, std::uint16_t cluster_id) {
+// `dst_ieee` nullptr = the coordinator, which is what discovery wants; a device's address
+// makes the remote talk to that device directly, with no hub in the path.
+void bind_cluster(const ZbEntity& s, std::uint16_t cluster_id,
+                  const esp_zb_ieee_addr_t dst_ieee = nullptr, std::uint8_t dst_endpoint = 0,
+                  bool unbind = false) {
   esp_zb_ieee_addr_t coord_ieee;
   esp_zb_get_long_address(coord_ieee);
 
@@ -997,10 +1071,37 @@ void bind_cluster(const ZbEntity& s, std::uint16_t cluster_id) {
   bind.src_endp = s.endpoint;
   bind.cluster_id = cluster_id;
   bind.dst_addr_mode = ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED;
-  std::memcpy(bind.dst_address_u.addr_long, coord_ieee, sizeof(esp_zb_ieee_addr_t));
-  bind.dst_endp = kCoordEndpoint;
+  if (dst_ieee != nullptr) {
+    std::memcpy(bind.dst_address_u.addr_long, dst_ieee, sizeof(esp_zb_ieee_addr_t));
+    bind.dst_endp = dst_endpoint;
+  } else {
+    std::memcpy(bind.dst_address_u.addr_long, coord_ieee, sizeof(esp_zb_ieee_addr_t));
+    bind.dst_endp = kCoordEndpoint;
+  }
   bind.req_dst_addr = s.short_addr;
-  esp_zb_zdo_device_bind_req(&bind, nullptr, nullptr);
+  if (unbind) {
+    esp_zb_zdo_device_unbind_req(&bind, nullptr, nullptr);
+  } else {
+    esp_zb_zdo_device_bind_req(&bind, nullptr, nullptr);
+  }
+}
+
+// Perform a queued bind now: the remote has just spoken, so its radio is on. The clusters come
+// from what the *target* can do — a lamp that dims gets Level too, a plug does not (the IKEA
+// plug carries a Level cluster the hub deliberately does not model, and binding it would make
+// the remote's dim keys do something invisible to the hub).
+// The coordinator's own binding is never touched: presses must keep reaching the hub, or the
+// app would show nothing and rules on that remote would stop firing.
+void apply_bind(const ZbEntity& remote, const ZbEntity& target, bool bind) {
+  bind_cluster(remote, zcl::cluster::kOnOff, target.ieee, target.endpoint, !bind);
+  if ((target.caps & zcl::kCapDimming) != 0) {
+    bind_cluster(remote, zcl::cluster::kLevel, target.ieee, target.endpoint, !bind);
+  }
+  ESP_LOGI(kTag, "%s remote 0x%04x %s device 0x%04x (endpoint %u)%s",
+           bind ? "bound" : "unbound", static_cast<unsigned>(remote.entity_id),
+           bind ? "to" : "from", static_cast<unsigned>(target.entity_id),
+           static_cast<unsigned>(target.endpoint),
+           (target.caps & zcl::kCapDimming) != 0 ? " incl. dimming" : "");
 }
 
 // Ask the device to send periodic reports for `attr_id` in `cluster_id`.
@@ -1695,6 +1796,27 @@ bool raw_command_cb(std::uint8_t bufid) {
   std::uint8_t first = 0;
   if (zb_buf_len(bufid) >= 1) first = *static_cast<std::uint8_t*>(zb_buf_begin(bufid));
   pulse_event(*e, zcl::button_event(hdr->cluster_id, hdr->cmd_id, first));
+  // The remote's radio is on for a moment now: this is the only reliable time to bind it.
+  // Oldest first, so an unbind the brain sent before a bind is applied before it.
+  for (std::size_t done = 0; done < kPendingBinds; ++done) {
+    PendingBind* oldest = nullptr;
+    for (auto& cand : g_pending_bind) {
+      if (!cand.used || cand.button != e->entity_id) continue;
+      if (oldest == nullptr || static_cast<std::int32_t>(cand.since_ms - oldest->since_ms) < 0) {
+        oldest = &cand;
+      }
+    }
+    if (oldest == nullptr) break;
+    PendingBind& pb = *oldest;
+    ZbEntity* target = find_by_entity(pb.target);
+    if (target != nullptr) {
+      apply_bind(*e, *target, pb.bind);
+      send_ack_seq(pb.button, pb.seq, hubproto::CmdAckStatus::Ok);
+    } else {
+      send_ack_seq(pb.button, pb.seq, hubproto::CmdAckStatus::Unreachable);
+    }
+    pb.used = false;
+  }
   return false;
 }
 
