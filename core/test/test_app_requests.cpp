@@ -1371,3 +1371,18 @@ TEST_CASE("button.set fills the table and says so") {
   REQUIRE(m.kind == ClientMsg::Kind::Req);
   CHECK(core::app::button_set(h.reg, tiny, h.scenes, r, m.args).err == Err::TableFull);
 }
+
+TEST_CASE("a remote cannot be bound to a device on another chip") {
+  // A Zigbee bind reaches only what the Zigbee coordinator owns. Accept a Matter device as
+  // the target and the hub records a binding the radio can never make: the remote drives
+  // nothing, its own functions are refused (a bound remote has none), and its tile leaves
+  // the room — a remote that is dead in every direction, with no sign of why.
+  Home h;
+  declare(h.reg, 3, 0x0300, hubproto::DeviceType::Switch,
+          {{0x01, ValueType::Bool, 0x07}});
+  const auto o = h.button_bind(R"({"entity":260,"target":768})");
+  CHECK(o.err == Err::BadArgs);
+  CHECK(std::string(o.msg).find("chip") != std::string::npos);
+  CHECK(h.buttons.find(0x0104) == nullptr);  // nothing was written
+  CHECK(h.button_bind(R"({"entity":260,"target":257})").ok);  // its own chip is fine
+}

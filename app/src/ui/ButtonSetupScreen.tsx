@@ -41,6 +41,7 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
   const t = useTheme();
   const [open, setOpen] = useState<GestureName | null>(null);
   const [target, setTarget] = useState<number | null>(null);
+  const [binding, setBinding] = useState(false);
   const [lit, setLit] = useState(false);
 
   // The flash is time-based, not state-based: the hub sends the same code again for a
@@ -57,6 +58,12 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
   const devices = entities.filter(
     (e) => e.id !== entity.id && e.device !== 'chip' && e.attrs.some((a) => a.flags.includes('w')),
   );
+  // A radio binding reaches only what that radio owns, so only the remote's own chip is
+  // offered: a Zigbee remote bound to a Matter device would be bound to nothing at all.
+  const bindable = devices.filter(
+    (e) => e.chip === entity.chip && e.attrs.some((a) => a.name === 'on_off' && a.flags.includes('w')),
+  );
+  const boundTo = entities.find((e) => e.id === button.bound_to) ?? null;
   const targetEntity = entities.find((e) => e.id === target) ?? null;
 
   async function choose(g: GestureName, f: ButtonFunction) {
@@ -160,11 +167,42 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
           </Text>
         )}
 
-        {button.bound_to === null && devices.length > 0 ? (
+        {button.bound_to !== null ? (
+          <Button
+            label={`Disconnect it from ${boundTo ? deviceTitle(boundTo) : 'that device'}`}
+            kind="secondary"
+            onPress={() => void request('button.unbind', bindRequest(button.entity, button.bound_to!))}
+          />
+        ) : binding ? (
+          <View style={[styles.picker, { backgroundColor: t.card, borderRadius: t.cardRadius, borderColor: t.border }]}>
+            <Text style={[styles.pickerTitle, { color: t.muted }]}>Which device should it talk to?</Text>
+            <Text style={[styles.foot, { color: t.muted, paddingHorizontal: 8 }]}>
+              It will switch that device by itself, so it keeps working while the hub is down.
+              In exchange the hub stops seeing the presses, so double and triple presses — and
+              everything else set here — go away for this remote.
+            </Text>
+            {bindable.map((e) => (
+              <Pressable
+                key={e.id}
+                accessibilityRole="button"
+                onPress={() => {
+                  setBinding(false);
+                  void request('button.bind', bindRequest(button.entity, e.id));
+                }}
+                style={styles.option}
+              >
+                <Text style={[styles.optionText, { color: t.text }]}>{deviceTitle(e)}</Text>
+              </Pressable>
+            ))}
+            <Pressable accessibilityRole="button" onPress={() => setBinding(false)} style={styles.option}>
+              <Text style={[styles.optionText, { color: t.muted }]}>Cancel</Text>
+            </Pressable>
+          </View>
+        ) : bindable.length > 0 ? (
           <Button
             label="Connect it straight to a device"
             kind="secondary"
-            onPress={() => void request('button.bind', bindRequest(button.entity, devices[0]!.id))}
+            onPress={() => setBinding(true)}
           />
         ) : null}
       </ScrollView>

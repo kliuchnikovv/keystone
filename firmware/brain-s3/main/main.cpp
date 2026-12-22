@@ -927,6 +927,11 @@ constexpr std::uint32_t kMatterTimeoutMs = 180000;
 // our own publish() calls, so no loop.
 void send_chip_meta(core::Bus& bus, std::uint8_t chip, std::uint8_t attr, std::uint16_t arg);
 
+// The button table lives further down, next to the main loop that owns it; the bus
+// forwarder above only needs to know that these exist.
+bool bind_is_pending(std::uint16_t entity);
+void on_bind_ack(std::uint16_t entity, const std::uint8_t* payload, std::size_t len);
+
 void on_bus_forward(void* ctx, const hubproto::Header& h,
                     const std::uint8_t* p, std::size_t len) {
   core::Bus* bus = static_cast<core::Bus*>(ctx);
@@ -1024,6 +1029,11 @@ void on_bus_forward(void* ctx, const hubproto::Header& h,
                static_cast<unsigned>(res.state), static_cast<unsigned>(res.code),
                static_cast<unsigned>(res.entity_id));
     }
+  } else if (h.type == hubproto::MsgType::CmdAck && h.seq == 0 && bind_is_pending(h.entity_id)) {
+    // The coordinator's answer to a Bind. A Bind carries seq 0 and CommandDispatcher never
+    // issues seq 0, so an ack with that seq for a remote waiting on a bind is unambiguously
+    // this one — no second message type needed.
+    on_bind_ack(h.entity_id, p, len);
   } else if (h.type == hubproto::MsgType::MatterShareCode && h.chip_id == kMatterChipId) {
     // The co-processor opened the commissioning window and sent the device's own
     // setup code and QR payload.  This is what the app shows: a manual code to
@@ -1612,6 +1622,33 @@ const char* scene_name_for(std::uint16_t entity, std::uint8_t attr) {
 
 // Ask the coordinator to bind (or unbind) a remote straight to a device. The remote may be
 // asleep, so the chip keeps the request until its next press; `bind_pending` says so to the app.
+// What the coordinator made of a Bind. Without this the app's "press any key to finish
+// connecting it" would stay up for ever: the chip does its half (Ok once the remote wakes,
+// Unreachable after two minutes of silence) and the brain simply dropped the answer, which
+// is the endless wait SPEC §6.5 says not to leave a person in.
+void on_bind_ack(std::uint16_t entity, const std::uint8_t* payload, std::size_t len) {
+  if (g_buttons == nullptr || g_btn_mu == nullptr) return;
+  hubproto::CmdAckStatus st{};
+  if (!hubproto::decode_cmd_ack(payload, len, st)) return;
+  const bool ok = st == hubproto::CmdAckStatus::Ok;
+  xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+  const auto* b = g_buttons->find(entity);
+  if (!ok && b != nullptr && b->bound_to != 0) {
+    // The bind never happened, so the hub must not go on believing it did: a remote marked
+    // bound has its own functions refused and leaves the room grid, which would leave the
+    // person with a remote that does nothing and no way to see why.
+    g_buttons->unbind(entity);
+    ButtonRuntime* rt = button_runtime(entity);
+    if (rt != nullptr) rt->armed = false;
+    g_buttons_dirty = true;  // the main loop owns the flash write
+  }
+  xSemaphoreGive(g_btn_mu);
+  bind_pending_set(entity, false);
+  ESP_LOGI(kTag, "remote 0x%04x: the chip %s the binding%s", static_cast<unsigned>(entity),
+           ok ? "made" : "could not make",
+           ok ? "" : " — the remote never woke up; it is loose again");
+}
+
 void send_bind(core::Bus& bus, std::uint16_t button, std::uint16_t target, bool bind) {
   std::uint8_t buf[hubproto::kBindSize];
   const auto enc = hubproto::encode_bind(bind ? hubproto::BindOp::Bind : hubproto::BindOp::Unbind,
@@ -1673,11 +1710,22 @@ void restore_scenes(Scenes& scenes) {
 constexpr std::size_t kButtonBlobMax = Buttons::kHeaderSize + Buttons::kMaxButtons * Buttons::kButtonWire;
 
 void persist_buttons(const Buttons& buttons) {
+  // The table is written by the UART task (it learns a new code the moment a remote sends
+  // one) and saved from the main loop, so the blob is serialized under the lock and written
+  // to flash outside it. Reading the table while slot_for is halfway through claiming a slot
+  // would store `entity_id == 0`, which load() rejects — and the next boot would come up with
+  // every remote's setup gone, blaming a corrupt blob.
+  std::uint8_t buf[kButtonBlobMax];
+  std::size_t written = 0;
+  std::size_t active = 0;
+  if (g_btn_mu != nullptr) xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+  written = buttons.save(buf, sizeof(buf));
+  active = buttons.active_count();
+  if (g_btn_mu != nullptr) xSemaphoreGive(g_btn_mu);
+
   nvs_handle_t h;
   if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return;
-  std::uint8_t buf[kButtonBlobMax];
-  const std::size_t written = buttons.save(buf, sizeof(buf));
-  if (buttons.active_count() > 0 && written > 0) {
+  if (active > 0 && written > 0) {
     nvs_set_blob(h, "buttons", buf, written);
   } else {
     nvs_erase_key(h, "buttons");
@@ -3716,6 +3764,11 @@ struct AppSource {
   std::size_t n_timers = 0;
   std::uint8_t scene_slots[8] = {};
   std::size_t n_scenes = 0;
+  // The button table is written by the UART task the moment a remote sends a code it has not
+  // sent before. A snapshot is built over many calls from the encoder, so it takes its own
+  // copy under the lock rather than reading the live table while it is being changed: a slot
+  // caught halfway through being claimed reads as entity 0, which would go out on the wire.
+  Buttons buttons{};
   std::uint8_t button_slots[Buttons::kMaxButtons] = {};
   std::size_t n_buttons = 0;
 
@@ -3733,9 +3786,12 @@ struct AppSource {
     for (std::uint8_t i = 0; i < 8; ++i) if (sched.get(i) != nullptr) sched_slots[n_sched++] = i;
     for (std::uint8_t i = 0; i < 8; ++i) if (timers.get(i) != nullptr) timer_slots[n_timers++] = i;
     for (std::uint8_t i = 0; i < 8; ++i) if (scenes.get(i) != nullptr) scene_slots[n_scenes++] = i;
-    if (g_buttons != nullptr) {
+    if (g_buttons != nullptr && g_btn_mu != nullptr) {
+      xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+      buttons = *g_buttons;
+      xSemaphoreGive(g_btn_mu);
       for (std::uint8_t i = 0; i < Buttons::kMaxButtons; ++i) {
-        if (g_buttons->get(i) != nullptr) button_slots[n_buttons++] = i;
+        if (buttons.get(i) != nullptr) button_slots[n_buttons++] = i;
       }
     }
   }
@@ -3782,7 +3838,7 @@ struct AppSource {
         core::app::write_scene(w, *scenes.get(scene_slots[i]));
         break;
       case core::app::Section::Buttons: {
-        const auto* b = g_buttons->get(button_slots[i]);
+        const auto* b = buttons.get(button_slots[i]);
         core::app::write_button(w, *b, bind_is_pending(b->entity_id), &snapshot_scene_name);
         break;
       }
@@ -3834,7 +3890,7 @@ struct AppSource {
     }
     for (std::size_t i = 0; i < n_buttons; ++i) {
       core::JsonWriter w(big, sizeof(big));
-      const auto* b = g_buttons->get(button_slots[i]);
+      const auto* b = buttons.get(button_slots[i]);
       core::app::write_button(w, *b, bind_is_pending(b->entity_id), &snapshot_scene_name);
       mix(big, w.size());
     }
@@ -5880,23 +5936,28 @@ extern "C" void app_main(void) {
       // on the chip, while the hub still remembers the binding. Send it again, once, as soon
       // as the entity is in the registry; the chip holds it until the remote next wakes up.
       for (std::uint8_t i = 0; i < Buttons::kMaxButtons; ++i) {
-        const auto* b = g_buttons->get(i);
-        if (b == nullptr || b->bound_to == 0) continue;
+        // Read the row and the runtime together under the lock: the UART task can claim a
+        // slot between the two, and a half-claimed slot reads as entity 0.
+        std::uint16_t ent = 0;
+        std::uint16_t bound = 0;
+        bool armed = false;
         ButtonRuntime* rt = nullptr;
-        {
-          xSemaphoreTake(g_btn_mu, portMAX_DELAY);
-          rt = button_runtime(b->entity_id);
-          xSemaphoreGive(g_btn_mu);
+        xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+        const auto* b = g_buttons->get(i);
+        if (b != nullptr && b->bound_to != 0) {
+          ent = b->entity_id;
+          bound = b->bound_to;
+          rt = button_runtime(ent);
+          if (rt != nullptr) armed = rt->armed;
         }
-        if (rt == nullptr) continue;
-        const bool present = reg.find(b->entity_id) != nullptr;
-        if (present && !rt->armed) {
-          send_bind(bus, b->entity_id, b->bound_to, true);
-          ESP_LOGI(kTag, "remote 0x%04x is back: told the chip to bind it to 0x%04x again",
-                   static_cast<unsigned>(b->entity_id), static_cast<unsigned>(b->bound_to));
-        } else if (!present) {
-          rt->armed = false;
-        }
+        const bool present = ent != 0 && reg.find(ent) != nullptr;
+        if (rt != nullptr && !present) rt->armed = false;
+        xSemaphoreGive(g_btn_mu);
+
+        if (ent == 0 || rt == nullptr || !present || armed) continue;
+        send_bind(bus, ent, bound, true);
+        ESP_LOGI(kTag, "remote 0x%04x is back: told the chip to bind it to 0x%04x again",
+                 static_cast<unsigned>(ent), static_cast<unsigned>(bound));
       }
 
       std::uint16_t ramp_ent[2] = {};

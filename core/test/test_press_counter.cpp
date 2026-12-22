@@ -127,3 +127,27 @@ TEST_CASE("idle and release are not gestures") {
 TEST_CASE("the window matches the length of the event pulse") {
   CHECK(core::kMultiPressWindowMs == hubproto::attr::kButtonEventMs);
 }
+
+TEST_CASE("a release never overtakes the hold it ends") {
+  // Press, then hold, then let go, all inside the counting window. The hold starts a dim
+  // ramp and the release stops it — in that order. Let the release jump the queue and the
+  // ramp starts after its own stop and walks the lamp to full with nobody left to stop it.
+  using E = hubproto::attr::ButtonEvent;
+  core::PressCounter c;
+  std::vector<std::pair<core::Gesture, bool>> fired;  // gesture, is a release
+  auto note = [&fired](const core::PressCounter::Out& o) {
+    if (o.fire) fired.emplace_back(o.gesture, o.release);
+  };
+
+  note(c.on_event(E::On, true, 1000));       // held back: a double may follow
+  note(c.on_event(E::Up, true, 1050));       // a hold: the press resolves, this waits
+  note(c.on_event(E::Release, true, 1080));  // must not overtake the hold
+  for (std::uint32_t t = 1100; t <= 1700; t += 50) note(c.on_tick(t));
+
+  REQUIRE(fired.size() == 3);
+  CHECK(fired[0].first == core::Gesture::On);
+  CHECK_FALSE(fired[0].second);
+  CHECK(fired[1].first == core::Gesture::Up);
+  CHECK_FALSE(fired[1].second);
+  CHECK(fired[2].second);  // the release, last
+}

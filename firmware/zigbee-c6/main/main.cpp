@@ -395,6 +395,12 @@ struct PendingBind {
   std::uint32_t since_ms = 0;
 };
 PendingBind g_pending_bind[4];
+// Three tasks touch this table: the UART task puts a request in, the Zigbee stack's raw
+// command handler takes one out when the remote wakes, and the heartbeat timer times one out.
+// A four-slot table is too small to deserve a mutex, and the stack callback must not block —
+// a spinlock around the few instructions that read or write a slot is the right size. The ZDO
+// request itself is made outside it: a radio call has no business inside a critical section.
+portMUX_TYPE g_bind_mux = portMUX_INITIALIZER_UNLOCKED;
 constexpr std::size_t kPendingBinds = sizeof(g_pending_bind) / sizeof(g_pending_bind[0]);
 
 void send_ack_seq(std::uint16_t entity_id, std::uint16_t seq, hubproto::CmdAckStatus st);
@@ -522,12 +528,18 @@ esp_timer_handle_t g_pair_led_timer = nullptr;
 void heartbeat_cb(void* /*arg*/) {
   const std::uint32_t now_s = static_cast<std::uint32_t>(esp_timer_get_time() / 1000000);
   // A remote that never woke up: tell the brain rather than leave the app waiting for ever.
-  for (auto& pb : g_pending_bind) {
-    if (!pb.used || now_ms() - pb.since_ms < kBindWaitMs) continue;
+  for (auto& slot : g_pending_bind) {
+    PendingBind pb{};
+    portENTER_CRITICAL(&g_bind_mux);
+    if (slot.used && now_ms() - slot.since_ms >= kBindWaitMs) {
+      pb = slot;
+      slot.used = false;
+    }
+    portEXIT_CRITICAL(&g_bind_mux);
+    if (!pb.used) continue;
     ESP_LOGW(kTag, "gave up: remote 0x%04x did not wake up in %u s",
              static_cast<unsigned>(pb.button), static_cast<unsigned>(kBindWaitMs / 1000));
     send_ack_seq(pb.button, pb.seq, hubproto::CmdAckStatus::Unreachable);
-    pb.used = false;
   }
   hubproto::ChipSelf self{};
   self.uptime_s = now_s;
@@ -1017,20 +1029,34 @@ void on_uart_message(void* /*ctx*/, const hubproto::Header& h,
       // the wait — keying by the remote alone would let the bind overwrite the unbind and leave
       // the remote still switching the device it was moved off. A repeat of the same pair does
       // replace the one waiting.
+      const bool doing_bind = op == hubproto::BindOp::Bind;
+      bool queued = false;
+      portENTER_CRITICAL(&g_bind_mux);
       PendingBind* slot = nullptr;
       for (auto& pb : g_pending_bind) {
         if (pb.used && pb.button == h.entity_id && pb.target == target_id) { slot = &pb; break; }
         if (!pb.used && slot == nullptr) slot = &pb;
       }
-      if (slot == nullptr) {
+      if (slot != nullptr) {
+        // `used` last: until it is set the slot is invisible to the two tasks that drain this
+        // table, so neither can ever act on a half-written request and bind the remote to the
+        // device whose id happened to be left in the slot before.
+        slot->button = h.entity_id;
+        slot->target = target_id;
+        slot->bind = doing_bind;
+        slot->seq = h.seq;
+        slot->since_ms = now_ms();
+        slot->used = true;
+        queued = true;
+      }
+      portEXIT_CRITICAL(&g_bind_mux);
+      if (!queued) {
         send_ack(h, h.entity_id, hubproto::CmdAckStatus::Unreachable);
         break;
       }
-      *slot = PendingBind{true, h.entity_id, target_id, op == hubproto::BindOp::Bind, h.seq,
-                          now_ms()};
       ESP_LOGI(kTag, "queued: %s remote 0x%04x %s device 0x%04x — waiting for it to wake up",
-               slot->bind ? "bind" : "unbind", static_cast<unsigned>(h.entity_id),
-               slot->bind ? "to" : "from", static_cast<unsigned>(target_id));
+               doing_bind ? "bind" : "unbind", static_cast<unsigned>(h.entity_id),
+               doing_bind ? "to" : "from", static_cast<unsigned>(target_id));
       break;
     }
     case hubproto::MsgType::Command: {
@@ -1799,6 +1825,10 @@ bool raw_command_cb(std::uint8_t bufid) {
   // The remote's radio is on for a moment now: this is the only reliable time to bind it.
   // Oldest first, so an unbind the brain sent before a bind is applied before it.
   for (std::size_t done = 0; done < kPendingBinds; ++done) {
+    // Claim the request under the lock and free its slot in the same breath, so the heartbeat
+    // cannot time out the one being applied and answer the brain a second time.
+    PendingBind pb{};
+    portENTER_CRITICAL(&g_bind_mux);
     PendingBind* oldest = nullptr;
     for (auto& cand : g_pending_bind) {
       if (!cand.used || cand.button != e->entity_id) continue;
@@ -1806,8 +1836,13 @@ bool raw_command_cb(std::uint8_t bufid) {
         oldest = &cand;
       }
     }
-    if (oldest == nullptr) break;
-    PendingBind& pb = *oldest;
+    if (oldest != nullptr) {
+      pb = *oldest;
+      oldest->used = false;
+    }
+    portEXIT_CRITICAL(&g_bind_mux);
+    if (!pb.used) break;
+
     ZbEntity* target = find_by_entity(pb.target);
     if (target != nullptr) {
       apply_bind(*e, *target, pb.bind);
@@ -1815,7 +1850,6 @@ bool raw_command_cb(std::uint8_t bufid) {
     } else {
       send_ack_seq(pb.button, pb.seq, hubproto::CmdAckStatus::Unreachable);
     }
-    pb.used = false;
   }
   return false;
 }

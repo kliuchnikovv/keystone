@@ -152,3 +152,37 @@ describe('seeing a press', () => {
     expect(screen.getByText('Remote')).toBeTruthy();
   });
 });
+
+describe('binding a remote straight to a device', () => {
+  it('never binds without being told which device, and warns before, not after', () => {
+    // The warning matters: a bound remote loses double and triple for good, and the hub's
+    // own functions with them. Saying so after the fact is no use.
+    const request = vi.fn().mockResolvedValue({ ok: true });
+    show({ button: button({ seen: ['on'] }), request });
+    fireEvent.click(screen.getByText(/connect it straight to a device/i));
+    expect(request).not.toHaveBeenCalled();
+    expect(screen.getByText(/double and triple/i)).toBeTruthy();
+    fireEvent.click(screen.getByText('Table'));
+    expect(request).toHaveBeenCalledWith('button.bind', { entity: 0x0102, target: 0x0100 });
+  });
+
+  it('offers only devices on the remote\u2019s own chip', () => {
+    // A Zigbee bind reaches only what the Zigbee coordinator owns; offering a Matter device
+    // would hand the person a remote that is bound to nothing and does nothing.
+    const matterPlug: Entity = {
+      id: 0x0300, name: 'Hall', room: null, chip: 3, device: 'switch',
+      attrs: [{ id: 0x01, name: 'on_off', vt: 'bool', flags: ['r', 'w'], value: false }],
+    };
+    show({ button: button({ seen: ['on'] }), entities: [remoteEntity, plug, matterPlug] });
+    fireEvent.click(screen.getByText(/connect it straight to a device/i));
+    expect(screen.getByText('Table')).toBeTruthy();
+    expect(screen.queryByText('Hall')).toBeNull();
+  });
+
+  it('lets a bound remote go again', () => {
+    const request = vi.fn().mockResolvedValue({ ok: true });
+    show({ button: button({ seen: ['on'], bound_to: 0x0100 }), request });
+    fireEvent.click(screen.getByText(/disconnect it from/i));
+    expect(request).toHaveBeenCalledWith('button.unbind', { entity: 0x0102, target: 0x0100 });
+  });
+});

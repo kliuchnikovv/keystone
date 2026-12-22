@@ -91,11 +91,7 @@ class PressCounter {
   /** Call every loop. Drains anything that had to wait behind an earlier event, then fires the
    *  pending press once its window has closed. */
   Out on_tick(std::uint32_t now_ms) noexcept {
-    if (queued_.fire) {
-      const Out out = queued_;
-      queued_ = Out{};
-      return out;
-    }
+    if (n_ > 0) return pop();
     if (count_ == 0 || now_ms < deadline_) return Out{};
     return flush(now_ms);
   }
@@ -117,13 +113,30 @@ class PressCounter {
 
   void reset() noexcept { count_ = 0; }
 
-  /** Send `out` now, unless a press is still waiting — that one came first, so it goes first and
-   *  `out` waits its turn in the single slot. Nothing is ever dropped. */
+  /** Put `out` at the back of the queue, behind a press that is still waiting (that one
+   *  arrived first), and hand back the front. Order is the whole point: a hold starts a dim
+   *  ramp and the release that follows stops it. Let the release overtake the hold and the
+   *  ramp begins after its own stop, with nothing left to end it — the lamp walks to full
+   *  while the finger is long gone. Nothing is ever dropped, and nothing ever reorders. */
   Out emit(const Out& out, std::uint32_t now_ms) noexcept {
     const Out waiting = flush(now_ms);
-    if (!waiting.fire) return out;
-    queued_ = out;
-    return waiting;
+    if (waiting.fire) push(waiting);
+    push(out);
+    return pop();
+  }
+
+  void push(const Out& out) noexcept {
+    if (!out.fire || n_ >= kQueue) return;  // kQueue is the deepest a real sequence can go
+    queue_[(head_ + n_) % kQueue] = out;
+    ++n_;
+  }
+
+  Out pop() noexcept {
+    if (n_ == 0) return Out{};
+    const Out out = queue_[head_];
+    head_ = static_cast<std::uint8_t>((head_ + 1) % kQueue);
+    --n_;
+    return out;
   }
 
   /** Report whatever is waiting, as what it turned out to be. */
@@ -136,7 +149,12 @@ class PressCounter {
     return out;
   }
 
-  Out queued_{};
+  // A resolved press, the event that resolved it, and the release that may follow in the same
+  // breath: three is the deepest one incoming event can make the queue.
+  static constexpr std::uint8_t kQueue = 4;
+  Out queue_[kQueue]{};
+  std::uint8_t head_ = 0;
+  std::uint8_t n_ = 0;
   Gesture first_ = Gesture::Press;
   std::uint8_t count_ = 0;
   std::uint32_t deadline_ = 0;

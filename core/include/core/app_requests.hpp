@@ -466,6 +466,14 @@ Outcome button_bind(const Reg& reg, Map& map, const Reader& r, int args) {
   if (st->value_type != hubproto::ValueType::Bool) {
     return Outcome::fail(Err::BadArgs, "target has no on/off switch");
   }
+  // A radio binding reaches only what that radio owns: the Zigbee coordinator cannot bind a
+  // remote to a Matter device. Without this the hub would record a binding the radio can
+  // never make, and the remote would be dead in every direction at once — the chip refuses
+  // it, the hub's own functions are refused too (a bound remote has none), and its tile
+  // leaves the room. The owning chip is the entity id's high byte.
+  if ((target >> 8) != (button >> 8)) {
+    return Outcome::fail(Err::BadArgs, "it is on another chip");
+  }
   return detail::button_err<Map>(map.bind(button, target));
 }
 
