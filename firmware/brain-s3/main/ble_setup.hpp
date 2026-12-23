@@ -44,7 +44,15 @@ void set_wifi_ssid(const char* ssid);
 /** Wire callbacks before calling start(). */
 void set_callbacks(const Callbacks& cb);
 
-/** Push an `apply` status notification to the connected central (best-effort). */
+/** The connection that wrote the pending `apply`, or BLE_HS_CONN_HANDLE_NONE. The caller
+ *  binds its confirmation to this, so a press at the hub answers one phone's request. */
+std::uint16_t apply_conn();
+
+/** Whether that link is still up and encrypted with a full-length key. */
+bool conn_secure(std::uint16_t conn);
+
+/** Push an `apply` status notification to the central that asked (best-effort). A status
+ *  carrying a token is withheld unless that link is still up and encrypted. */
 void notify_apply_status(core::app::ble::ApplyStage stage,
                          const char* ip_or_null,
                          const char* name_or_null,

@@ -5211,7 +5211,8 @@ void setup_token_request(const char* token, std::uint32_t now) {
 
 // Defined with the BOOT button below: the physical yes a BLE pairing needs before the hub
 // hands over the token.
-bool ble_confirm_take(std::uint32_t now);
+bool ble_confirm_take(std::uint32_t now, std::uint16_t conn);
+void ble_confirm_pend(std::uint32_t now, std::uint16_t conn);
 
 void setup_ap_set(bool up) {
   const char* code = setup_code();
@@ -5303,14 +5304,12 @@ void setup_ap_set(bool up) {
       char existing[core::app::kMaxToken + 1] = {};
       const bool has_existing = restore_webtoken(existing, sizeof(existing));
       const char* active_tok = has_existing ? existing : ntok;
-      // Handing back an existing token gives this phone everything the hub can do, including
-      // remote access, over a link anyone in range could have opened. A person at the hub has
-      // to say yes first, by a short press on the BOOT button, and that yes is good for one
-      // request. A blank hub has no token to give away, so it needs no press.
-      if (has_existing && !ble_confirm_take(now)) {
-        ESP_LOGW(kTag, "ble_setup: refused — nobody confirmed it at the hub");
-        ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,
-                                       "press the button on the hub, then try again");
+      // Every apply waits for the person at the hub, whether the hub has a token to give back
+      // or is blank. A blank hub has nothing to disclose, but it has itself to give away:
+      // whoever sets its token and its network owns it from then on.
+      const std::uint16_t conn = ble_setup::apply_conn();
+      if (!ble_confirm_take(now, conn)) {
+        ble_confirm_pend(now, conn);
         std::memset(existing, 0, sizeof(existing));
         return;
       }
@@ -5391,27 +5390,55 @@ void setup_service(std::uint32_t now) {
 // 5-second hold we set g_setup_force = 1, exactly what the console `setup on` command does.
 // After the hold the button must be released before it can fire again; cross-session state
 // sits in the state machine, not in globals.
-// A pairing over BLE may be handed the token that unlocks the home, so it needs proof that a
-// person is standing at the hub. A short press on the same BOOT button opens a window in
-// which one pairing may receive it; outside the window the hub refuses and says what to do.
-// The window is deliberately short and single-use: it is a yes to one request, not a mode.
+// A pairing over BLE may be handed the token that unlocks the home; on a hub that has none
+// yet, whoever pairs first becomes its owner. Both need proof that a person is standing at
+// the hub, so the hub holds the request, asks for a short press on the BOOT button, and acts
+// only when the press answers THAT request.
+//
+// The press answers a request that was already waiting. A press that came first authorises
+// nothing — otherwise someone in range could wait for the owner to press their own button
+// and take the token with a request sent a moment sooner. And because a person at the hub
+// cannot tell which phone their press would answer, two requests at once are both refused.
 inline constexpr std::uint32_t kBleConfirmWindowMs = 60'000;
-std::atomic<std::uint32_t> g_ble_confirm_at{0};  // ms of the press, 0 = no window
-std::atomic<bool> g_ble_confirm_armed{false};
+std::atomic<std::uint16_t> g_ble_pending_conn{0xFFFF};
+std::atomic<std::uint32_t> g_ble_pending_at{0};  // ms of the request, 0 = none waiting
+std::atomic<std::uint32_t> g_ble_tap_at{0};      // ms of the press, 0 = nobody pressed
 
-/** Open the window. Called from the button task. */
-void ble_confirm_arm(std::uint32_t now) {
-  g_ble_confirm_at.store(now == 0 ? 1 : now);
-  g_ble_confirm_armed.store(true);
+/** A short press on the BOOT button. Called from the button task. */
+void ble_confirm_tap(std::uint32_t now) { g_ble_tap_at.store(now == 0 ? 1 : now); }
+
+/** Whether this request is the one a person at the hub answered. Spends the answer. */
+bool ble_confirm_take(std::uint32_t now, std::uint16_t conn) {
+  const std::uint32_t at = g_ble_pending_at.load();
+  if (at == 0 || now - at > kBleConfirmWindowMs) return false;   // nothing fresh was waiting
+  if (g_ble_pending_conn.load() != conn) return false;           // a different phone asked
+  const std::uint32_t tap = g_ble_tap_at.load();
+  if (tap == 0 || now - tap > kBleConfirmWindowMs) return false; // nobody pressed, or long ago
+  if (static_cast<std::int32_t>(tap - at) < 0) return false;     // the press came first
+  if (!ble_setup::conn_secure(conn)) return false;               // link gone or unencrypted
+  g_ble_pending_at.store(0);  // one press answers one request
+  g_ble_tap_at.store(0);
+  return true;
 }
 
-/** Spend the window, if it is open and fresh. One press answers one request. */
-bool ble_confirm_take(std::uint32_t now) {
-  if (!g_ble_confirm_armed.load()) return false;
-  const std::uint32_t at = g_ble_confirm_at.load();
-  g_ble_confirm_armed.store(false);  // spent either way: a stale press is not an answer
-  g_ble_confirm_at.store(0);
-  return now - at <= kBleConfirmWindowMs;
+/** Hold the request and ask for the press. */
+void ble_confirm_pend(std::uint32_t now, std::uint16_t conn) {
+  const std::uint32_t at = g_ble_pending_at.load();
+  const bool other_waiting =
+      at != 0 && now - at <= kBleConfirmWindowMs && g_ble_pending_conn.load() != conn;
+  g_ble_tap_at.store(0);  // any press made before this request is not an answer to it
+  if (other_waiting) {
+    g_ble_pending_at.store(0);
+    ESP_LOGW(kTag, "ble_setup: two pairings at once — refusing both");
+    ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,
+                                   "another phone is pairing with this hub; try again");
+    return;
+  }
+  g_ble_pending_conn.store(conn);
+  g_ble_pending_at.store(now == 0 ? 1 : now);
+  ESP_LOGW(kTag, "ble_setup: holding the request until someone presses the button on the hub");
+  ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,
+                                 "press the button on the hub, then try again");
 }
 
 inline constexpr gpio_num_t kSetupButtonGpio = GPIO_NUM_0;
@@ -5438,7 +5465,7 @@ void setup_button_task(void*) {
   while (true) {
     const bool pressed = gpio_get_level(kSetupButtonGpio) == 0;  // pulled up, active-low
     if (hold.tick(pressed)) g_setup_force = 1;
-    if (tap.tick(pressed)) ble_confirm_arm(now_ms(nullptr));
+    if (tap.tick(pressed)) ble_confirm_tap(now_ms(nullptr));
     vTaskDelay(pdMS_TO_TICKS(kSetupButtonPollMs));
   }
 }

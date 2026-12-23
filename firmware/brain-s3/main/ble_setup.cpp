@@ -53,6 +53,10 @@ constexpr ble_uuid128_t kChrAbortUuid = BLE_UUID128_INIT(
 
 std::atomic<bool> g_running{false};
 std::atomic<std::uint16_t> g_conn_handle{BLE_HS_CONN_HANDLE_NONE};
+// The connection that wrote the pending `apply`. The request is handled later, on the main
+// loop, and by then the peer may be gone and another one connected — the token must never
+// follow the handle instead of the phone that asked for it.
+std::atomic<std::uint16_t> g_apply_conn{BLE_HS_CONN_HANDLE_NONE};
 std::uint16_t g_scan_val_handle = 0;
 std::uint16_t g_apply_val_handle = 0;
 
@@ -134,7 +138,7 @@ int on_scan_write(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
   return 0;
 }
 
-int on_apply_write(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
+int on_apply_write(std::uint16_t conn_handle, std::uint16_t /*attr_handle*/,
                    ble_gatt_access_ctxt* ctxt, void* /*arg*/) {
   if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
   char body[256];
@@ -157,6 +161,7 @@ int on_apply_write(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
   }
 
   if (g_req_mu != nullptr) xSemaphoreTake(g_req_mu, portMAX_DELAY);
+  g_apply_conn.store(conn_handle);
   g_apply_req = req;
   if (g_req_mu != nullptr) xSemaphoreGive(g_req_mu);
   std::memset(&req, 0, sizeof(req));
@@ -292,6 +297,7 @@ void advertise() {
             break;
           case BLE_GAP_EVENT_DISCONNECT:
             g_conn_handle.store(BLE_HS_CONN_HANDLE_NONE);
+            g_apply_conn.store(BLE_HS_CONN_HANDLE_NONE);
             ESP_LOGI(kTag, "central disconnected (reason=%d)", ev->disconnect.reason);
             if (g_running.load()) advertise();
             break;
@@ -364,16 +370,44 @@ void set_wifi_ssid(const char* ssid) {
 
 void set_callbacks(const Callbacks& cb) { g_cb = cb; }
 
+std::uint16_t apply_conn() { return g_apply_conn.load(); }
+
+bool conn_secure(std::uint16_t conn) {
+  if (conn == BLE_HS_CONN_HANDLE_NONE) return false;
+  ble_gap_conn_desc desc{};
+  if (ble_gap_conn_find(conn, &desc) != 0) return false;  // gone
+  return desc.sec_state.encrypted && desc.sec_state.key_size >= 16;
+}
+
 void notify_apply_status(core::app::ble::ApplyStage stage,
                          const char* ip_or_null,
                          const char* name_or_null,
                          const char* error_or_null,
                          const char* token_or_null) {
   if (!g_running.load()) return;
+  // A status carrying the token goes to the connection that asked for it, and only while
+  // that link is still up and encrypted. Anything else — the peer dropped, a new central
+  // took the handle, encryption never happened — and the token stays on the hub.
+  const std::uint16_t target = g_apply_conn.load();
+  if (token_or_null != nullptr &&
+      (target == BLE_HS_CONN_HANDLE_NONE || !conn_secure(target))) {
+    ESP_LOGW(kTag, "withholding the token: the phone that asked is gone or the link is not encrypted");
+    stage = core::app::ble::ApplyStage::Failed;
+    error_or_null = "the secure link to this phone was lost; pair again";
+    token_or_null = nullptr;
+    ip_or_null = nullptr;
+    name_or_null = nullptr;
+  }
   char buf[256];
   const std::size_t n = core::app::ble::write_apply_status(
       buf, sizeof(buf), stage, ip_or_null, name_or_null, error_or_null, token_or_null);
-  if (n > 0) send_notify(g_apply_val_handle, buf, n);
+  if (n == 0) return;
+  const std::uint16_t conn = target != BLE_HS_CONN_HANDLE_NONE ? target : g_conn_handle.load();
+  if (conn == BLE_HS_CONN_HANDLE_NONE || g_apply_val_handle == 0) return;
+  os_mbuf* om = ble_hs_mbuf_from_flat(buf, static_cast<std::uint16_t>(n));
+  if (om == nullptr) return;
+  const int rc = ble_gatts_notify_custom(conn, g_apply_val_handle, om);
+  if (rc != 0) ESP_LOGW(kTag, "notify failed: rc=%d", rc);
 }
 
 void poll() {
