@@ -76,6 +76,7 @@
 #include "core/sun.hpp"
 #include "core/setup_mode.hpp"
 #include "core/button_hold.hpp"
+#include "core/ble_confirm.hpp"
 #include "core/button_tap.hpp"
 #include "driver/gpio.h"
 #include "ble_setup.hpp"
@@ -5213,6 +5214,7 @@ void setup_token_request(const char* token, std::uint32_t now) {
 // hands over the token.
 bool ble_confirm_take(std::uint32_t now, std::uint32_t gen);
 void ble_confirm_pend(std::uint32_t now, std::uint32_t gen);
+void ble_confirm_forget();
 
 void setup_ap_set(bool up) {
   const char* code = setup_code();
@@ -5345,6 +5347,7 @@ void setup_ap_set(bool up) {
       g_setup_policy.force(false);
     };
     bcb.on_abort = []() { g_setup_force = 2; };
+    bcb.on_disconnect = []() { ble_confirm_forget(); };
     ble_setup::set_callbacks(bcb);
     ble_setup::start();
     ESP_LOGW(kTag, "setup: access point %s is open (the code is on the label; `setup` shows it)", ssid);
@@ -5390,52 +5393,50 @@ void setup_service(std::uint32_t now) {
 // 5-second hold we set g_setup_force = 1, exactly what the console `setup on` command does.
 // After the hold the button must be released before it can fire again; cross-session state
 // sits in the state machine, not in globals.
-// A pairing over BLE may be handed the token that unlocks the home; on a hub that has none
-// yet, whoever pairs first becomes its owner. Both need proof that a person is standing at
-// the hub, so the hub holds the request, asks for a short press on the BOOT button, and acts
-// only when the press answers THAT request.
+// Whether a person at the hub said yes to a pairing. The rules — the press must come after
+// the request, it answers one request for one connection, and two at once are both refused —
+// live in core::BleConfirm, where they are host-tested: this path cannot be exercised without
+// a phone and a finger on the button, so the rules are proven off the hardware instead.
 //
-// The press answers a request that was already waiting. A press that came first authorises
-// nothing — otherwise someone in range could wait for the owner to press their own button
-// and take the token with a request sent a moment sooner. And because a person at the hub
-// cannot tell which phone their press would answer, two requests at once are both refused.
+// Whether the link is still up and encrypted stays here: that needs the radio.
 inline constexpr std::uint32_t kBleConfirmWindowMs = 60'000;
-std::atomic<std::uint32_t> g_ble_pending_gen{0};  // which connection asked; 0 = none
-std::atomic<std::uint32_t> g_ble_pending_at{0};  // ms of the request, 0 = none waiting
-std::atomic<std::uint32_t> g_ble_tap_at{0};      // ms of the press, 0 = nobody pressed
+core::BleConfirm g_ble_confirm{kBleConfirmWindowMs};
+portMUX_TYPE g_ble_confirm_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /** A short press on the BOOT button. Called from the button task. */
-void ble_confirm_tap(std::uint32_t now) { g_ble_tap_at.store(now == 0 ? 1 : now); }
+void ble_confirm_tap(std::uint32_t now) {
+  taskENTER_CRITICAL(&g_ble_confirm_mux);
+  g_ble_confirm.tap(now);
+  taskEXIT_CRITICAL(&g_ble_confirm_mux);
+}
 
-/** Whether this request is the one a person at the hub answered. Spends the answer. */
+/** Whether this request is the one that press answered. Spends the answer. */
 bool ble_confirm_take(std::uint32_t now, std::uint32_t gen) {
-  const std::uint32_t at = g_ble_pending_at.load();
-  if (at == 0 || now - at > kBleConfirmWindowMs) return false;   // nothing fresh was waiting
-  if (gen == 0 || g_ble_pending_gen.load() != gen) return false; // a different phone asked
-  const std::uint32_t tap = g_ble_tap_at.load();
-  if (tap == 0 || now - tap > kBleConfirmWindowMs) return false; // nobody pressed, or long ago
-  if (static_cast<std::int32_t>(tap - at) < 0) return false;     // the press came first
-  if (!ble_setup::conn_live(gen)) return false;                  // link gone or unencrypted
-  g_ble_pending_at.store(0);  // one press answers one request
-  g_ble_tap_at.store(0);
-  return true;
+  taskENTER_CRITICAL(&g_ble_confirm_mux);
+  const bool ok = g_ble_confirm.take(now, gen);
+  taskEXIT_CRITICAL(&g_ble_confirm_mux);
+  return ok && ble_setup::conn_live(gen);  // the radio's half of the question
+}
+
+/** The phone that asked is gone. Its request goes with it, so the next phone — a new
+ *  connection, and so a new number — is not told that another one is pairing. */
+void ble_confirm_forget() {
+  taskENTER_CRITICAL(&g_ble_confirm_mux);
+  g_ble_confirm.forget();
+  taskEXIT_CRITICAL(&g_ble_confirm_mux);
 }
 
 /** Hold the request and ask for the press. */
 void ble_confirm_pend(std::uint32_t now, std::uint32_t gen) {
-  const std::uint32_t at = g_ble_pending_at.load();
-  const bool other_waiting =
-      at != 0 && now - at <= kBleConfirmWindowMs && g_ble_pending_gen.load() != gen;
-  g_ble_tap_at.store(0);  // any press made before this request is not an answer to it
-  if (other_waiting) {
-    g_ble_pending_at.store(0);
+  taskENTER_CRITICAL(&g_ble_confirm_mux);
+  const auto verdict = g_ble_confirm.pend(now, gen);
+  taskEXIT_CRITICAL(&g_ble_confirm_mux);
+  if (verdict == core::BleConfirm::Pend::Conflict) {
     ESP_LOGW(kTag, "ble_setup: two pairings at once — refusing both");
     ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,
                                    "another phone is pairing with this hub; try again");
     return;
   }
-  g_ble_pending_gen.store(gen);
-  g_ble_pending_at.store(now == 0 ? 1 : now);
   ESP_LOGW(kTag, "ble_setup: holding the request until someone presses the button on the hub");
   ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,
                                  "press the button on the hub, then try again");

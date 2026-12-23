@@ -27,6 +27,9 @@ struct Callbacks {
   void (*on_apply)(const char* ssid, const char* password, const char* token, bool keep_wifi) = nullptr;
   /** Called from poll() on the main loop when `abort` arrives. */
   void (*on_abort)() = nullptr;
+  /** Called from poll() on the main loop after the central went away, so a request it
+   *  abandoned does not look like a second phone to the one that comes next. */
+  void (*on_disconnect)() = nullptr;
 };
 
 /** Fingerprint (SHA-256 of the TLS cert, "AA:BB:...") or nullptr if the firmware has

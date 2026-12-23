@@ -78,6 +78,7 @@ Callbacks g_cb{};
 
 std::atomic<bool> g_scan_pending{false};
 std::atomic<bool> g_apply_pending{false};
+std::atomic<bool> g_disconnected{false};
 std::atomic<bool> g_abort_pending{false};
 core::app::ble::ApplyRequest g_apply_req{};
 SemaphoreHandle_t g_req_mu = nullptr;
@@ -312,6 +313,7 @@ void advertise() {
             g_apply_gen.store(0);
             g_apply_pending.store(false);  // a request its asker abandoned is not a request
             std::memset(&g_apply_req, 0, sizeof(g_apply_req));
+            g_disconnected.store(true);
             ESP_LOGI(kTag, "central disconnected (reason=%d)", ev->disconnect.reason);
             if (g_running.load()) advertise();
             break;
@@ -427,6 +429,8 @@ void notify_apply_status(core::app::ble::ApplyStage stage,
 
 void poll() {
   if (!g_running.load()) return;
+
+  if (g_disconnected.exchange(false) && g_cb.on_disconnect != nullptr) g_cb.on_disconnect();
 
   if (g_abort_pending.exchange(false)) {
     if (g_cb.on_abort != nullptr) g_cb.on_abort();
