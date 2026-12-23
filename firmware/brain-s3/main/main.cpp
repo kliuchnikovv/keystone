@@ -5211,8 +5211,8 @@ void setup_token_request(const char* token, std::uint32_t now) {
 
 // Defined with the BOOT button below: the physical yes a BLE pairing needs before the hub
 // hands over the token.
-bool ble_confirm_take(std::uint32_t now, std::uint16_t conn);
-void ble_confirm_pend(std::uint32_t now, std::uint16_t conn);
+bool ble_confirm_take(std::uint32_t now, std::uint32_t gen);
+void ble_confirm_pend(std::uint32_t now, std::uint32_t gen);
 
 void setup_ap_set(bool up) {
   const char* code = setup_code();
@@ -5307,9 +5307,9 @@ void setup_ap_set(bool up) {
       // Every apply waits for the person at the hub, whether the hub has a token to give back
       // or is blank. A blank hub has nothing to disclose, but it has itself to give away:
       // whoever sets its token and its network owns it from then on.
-      const std::uint16_t conn = ble_setup::apply_conn();
-      if (!ble_confirm_take(now, conn)) {
-        ble_confirm_pend(now, conn);
+      const std::uint32_t gen = ble_setup::apply_gen();
+      if (!ble_confirm_take(now, gen)) {
+        ble_confirm_pend(now, gen);
         std::memset(existing, 0, sizeof(existing));
         return;
       }
@@ -5400,7 +5400,7 @@ void setup_service(std::uint32_t now) {
 // and take the token with a request sent a moment sooner. And because a person at the hub
 // cannot tell which phone their press would answer, two requests at once are both refused.
 inline constexpr std::uint32_t kBleConfirmWindowMs = 60'000;
-std::atomic<std::uint16_t> g_ble_pending_conn{0xFFFF};
+std::atomic<std::uint32_t> g_ble_pending_gen{0};  // which connection asked; 0 = none
 std::atomic<std::uint32_t> g_ble_pending_at{0};  // ms of the request, 0 = none waiting
 std::atomic<std::uint32_t> g_ble_tap_at{0};      // ms of the press, 0 = nobody pressed
 
@@ -5408,24 +5408,24 @@ std::atomic<std::uint32_t> g_ble_tap_at{0};      // ms of the press, 0 = nobody 
 void ble_confirm_tap(std::uint32_t now) { g_ble_tap_at.store(now == 0 ? 1 : now); }
 
 /** Whether this request is the one a person at the hub answered. Spends the answer. */
-bool ble_confirm_take(std::uint32_t now, std::uint16_t conn) {
+bool ble_confirm_take(std::uint32_t now, std::uint32_t gen) {
   const std::uint32_t at = g_ble_pending_at.load();
   if (at == 0 || now - at > kBleConfirmWindowMs) return false;   // nothing fresh was waiting
-  if (g_ble_pending_conn.load() != conn) return false;           // a different phone asked
+  if (gen == 0 || g_ble_pending_gen.load() != gen) return false; // a different phone asked
   const std::uint32_t tap = g_ble_tap_at.load();
   if (tap == 0 || now - tap > kBleConfirmWindowMs) return false; // nobody pressed, or long ago
   if (static_cast<std::int32_t>(tap - at) < 0) return false;     // the press came first
-  if (!ble_setup::conn_secure(conn)) return false;               // link gone or unencrypted
+  if (!ble_setup::conn_live(gen)) return false;                  // link gone or unencrypted
   g_ble_pending_at.store(0);  // one press answers one request
   g_ble_tap_at.store(0);
   return true;
 }
 
 /** Hold the request and ask for the press. */
-void ble_confirm_pend(std::uint32_t now, std::uint16_t conn) {
+void ble_confirm_pend(std::uint32_t now, std::uint32_t gen) {
   const std::uint32_t at = g_ble_pending_at.load();
   const bool other_waiting =
-      at != 0 && now - at <= kBleConfirmWindowMs && g_ble_pending_conn.load() != conn;
+      at != 0 && now - at <= kBleConfirmWindowMs && g_ble_pending_gen.load() != gen;
   g_ble_tap_at.store(0);  // any press made before this request is not an answer to it
   if (other_waiting) {
     g_ble_pending_at.store(0);
@@ -5434,7 +5434,7 @@ void ble_confirm_pend(std::uint32_t now, std::uint16_t conn) {
                                    "another phone is pairing with this hub; try again");
     return;
   }
-  g_ble_pending_conn.store(conn);
+  g_ble_pending_gen.store(gen);
   g_ble_pending_at.store(now == 0 ? 1 : now);
   ESP_LOGW(kTag, "ble_setup: holding the request until someone presses the button on the hub");
   ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,

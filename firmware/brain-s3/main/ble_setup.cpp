@@ -53,10 +53,17 @@ constexpr ble_uuid128_t kChrAbortUuid = BLE_UUID128_INIT(
 
 std::atomic<bool> g_running{false};
 std::atomic<std::uint16_t> g_conn_handle{BLE_HS_CONN_HANDLE_NONE};
-// The connection that wrote the pending `apply`. The request is handled later, on the main
+// Which connection wrote the pending `apply`. The request is handled later, on the main
 // loop, and by then the peer may be gone and another one connected — the token must never
 // follow the handle instead of the phone that asked for it.
+//
+// The handle alone cannot say that: the stack hands a new connection the number a closed one
+// had, so a peer that reconnects — or a different peer that takes the freed slot — looks
+// identical to the one that asked. Every connection therefore gets a number of its own that
+// is never reused, and that is what a request is bound to.
 std::atomic<std::uint16_t> g_apply_conn{BLE_HS_CONN_HANDLE_NONE};
+std::atomic<std::uint32_t> g_conn_gen{0};   // bumped for every connection, never reused
+std::atomic<std::uint32_t> g_apply_gen{0};  // the one that wrote the pending apply, 0 = none
 std::uint16_t g_scan_val_handle = 0;
 std::uint16_t g_apply_val_handle = 0;
 
@@ -162,6 +169,7 @@ int on_apply_write(std::uint16_t conn_handle, std::uint16_t /*attr_handle*/,
 
   if (g_req_mu != nullptr) xSemaphoreTake(g_req_mu, portMAX_DELAY);
   g_apply_conn.store(conn_handle);
+  g_apply_gen.store(g_conn_gen.load());
   g_apply_req = req;
   if (g_req_mu != nullptr) xSemaphoreGive(g_req_mu);
   std::memset(&req, 0, sizeof(req));
@@ -287,6 +295,7 @@ void advertise() {
       [](ble_gap_event* ev, void*) -> int {
         switch (ev->type) {
           case BLE_GAP_EVENT_CONNECT:
+            g_conn_gen.fetch_add(1);  // a connection of its own; no request may outlive it
             if (ev->connect.status == 0) {
               g_conn_handle.store(ev->connect.conn_handle);
               ESP_LOGI(kTag, "central connected (handle=%u)",
@@ -297,7 +306,12 @@ void advertise() {
             break;
           case BLE_GAP_EVENT_DISCONNECT:
             g_conn_handle.store(BLE_HS_CONN_HANDLE_NONE);
+  g_apply_conn.store(BLE_HS_CONN_HANDLE_NONE);
+  g_apply_gen.store(0);
             g_apply_conn.store(BLE_HS_CONN_HANDLE_NONE);
+            g_apply_gen.store(0);
+            g_apply_pending.store(false);  // a request its asker abandoned is not a request
+            std::memset(&g_apply_req, 0, sizeof(g_apply_req));
             ESP_LOGI(kTag, "central disconnected (reason=%d)", ev->disconnect.reason);
             if (g_running.load()) advertise();
             break;
@@ -370,9 +384,11 @@ void set_wifi_ssid(const char* ssid) {
 
 void set_callbacks(const Callbacks& cb) { g_cb = cb; }
 
-std::uint16_t apply_conn() { return g_apply_conn.load(); }
+std::uint32_t apply_gen() { return g_apply_gen.load(); }
 
-bool conn_secure(std::uint16_t conn) {
+bool conn_live(std::uint32_t gen) {
+  if (gen == 0 || gen != g_conn_gen.load()) return false;  // that connection is over
+  const std::uint16_t conn = g_apply_conn.load();
   if (conn == BLE_HS_CONN_HANDLE_NONE) return false;
   ble_gap_conn_desc desc{};
   if (ble_gap_conn_find(conn, &desc) != 0) return false;  // gone
@@ -389,8 +405,7 @@ void notify_apply_status(core::app::ble::ApplyStage stage,
   // that link is still up and encrypted. Anything else — the peer dropped, a new central
   // took the handle, encryption never happened — and the token stays on the hub.
   const std::uint16_t target = g_apply_conn.load();
-  if (token_or_null != nullptr &&
-      (target == BLE_HS_CONN_HANDLE_NONE || !conn_secure(target))) {
+  if (token_or_null != nullptr && !conn_live(g_apply_gen.load())) {
     ESP_LOGW(kTag, "withholding the token: the phone that asked is gone or the link is not encrypted");
     stage = core::app::ble::ApplyStage::Failed;
     error_or_null = "the secure link to this phone was lost; pair again";
@@ -498,6 +513,8 @@ bool start() {
   ble_svc_gap_device_name_set(g_name);
 
   g_conn_handle.store(BLE_HS_CONN_HANDLE_NONE);
+  g_apply_conn.store(BLE_HS_CONN_HANDLE_NONE);
+  g_apply_gen.store(0);
   g_scan_pending.store(false);
   g_apply_pending.store(false);
   g_abort_pending.store(false);
@@ -512,6 +529,8 @@ void stop() {
   if (!g_running.load()) return;
   g_running.store(false);
   g_conn_handle.store(BLE_HS_CONN_HANDLE_NONE);
+  g_apply_conn.store(BLE_HS_CONN_HANDLE_NONE);
+  g_apply_gen.store(0);
   ble_gap_adv_stop();
   int rc = nimble_port_stop();
   if (rc == 0) {
