@@ -574,10 +574,22 @@ std::uint32_t g_ev_flush_at_ms = 0;
 // on one task, so a per-task value set around the call is enough; rules are the one producer that sends from
 // inside the engine, so the fire hook sets it and the send observer takes it.
 thread_local core::CmdSource t_cmd_src = core::CmdSource::Unknown;
+// Which thing of the home caused it, when the source kind alone does not say: the remote
+// whose key was pressed. One send writes one history entry, so the entry has to carry this
+// — a second entry written beside it read as the hub sending the command twice.
+thread_local std::uint16_t t_cmd_ref = 0;
 struct CmdSrcScope {
   core::CmdSource prev;
-  explicit CmdSrcScope(core::CmdSource s) : prev(t_cmd_src) { t_cmd_src = s; }
-  ~CmdSrcScope() { t_cmd_src = prev; }
+  std::uint16_t prev_ref;
+  explicit CmdSrcScope(core::CmdSource s, std::uint16_t ref = 0)
+      : prev(t_cmd_src), prev_ref(t_cmd_ref) {
+    t_cmd_src = s;
+    t_cmd_ref = ref;
+  }
+  ~CmdSrcScope() {
+    t_cmd_src = prev;
+    t_cmd_ref = prev_ref;
+  }
 };
 core::CmdSource cmd_src_of(const char* kind) {
   if (std::strcmp(kind, "rule") == 0) return core::CmdSource::Rule;
@@ -835,7 +847,8 @@ SemaphoreHandle_t g_rec_mu = nullptr;
 
 void rec_note_command(void* /*ctx*/, std::uint16_t entity, std::uint8_t attr,
                       const hubproto::Value& v) {
-  ev_attr(core::EventKind::Command, entity, attr, &v, static_cast<std::uint8_t>(t_cmd_src));
+  ev_attr(core::EventKind::Command, entity, attr, &v, static_cast<std::uint8_t>(t_cmd_src),
+          t_cmd_ref);
   if (t_cmd_src == core::CmdSource::Rule) t_cmd_src = core::CmdSource::Unknown;  // set by the fire hook for this one send
   xSemaphoreTakeRecursive(g_rec_mu, portMAX_DELAY);
   g_rec->note_command(entity, attr, v);
@@ -2490,15 +2503,13 @@ void run_gesture(ChipRouter& bus, Dispatcher& disp, Registry& reg, std::uint32_t
   }
 
   if (b.op == core::Op::None) return;
-  CmdSrcScope src(core::CmdSource::Button);
+  CmdSrcScope src(core::CmdSource::Button, button);
   std::uint16_t seq = 0;
   switch (b.op) {
     case core::Op::Scene:
       run_scene(disp, reg, b.attr, now, "button");
       return;
     case core::Op::Set:
-      ev_attr(core::EventKind::Command, b.entity, b.attr, &b.value,
-              static_cast<std::uint8_t>(core::CmdSource::Button), button);
       disp.send(b.entity, b.attr, b.value, now, seq);
       return;
     case core::Op::Toggle: {
@@ -3830,7 +3841,13 @@ struct AppSource {
   // sent before. A snapshot is built over many calls from the encoder, so it takes its own
   // copy under the lock rather than reading the live table while it is being changed: a slot
   // caught halfway through being claimed reads as entity 0, which would go out on the wire.
-  Buttons buttons{};
+  //
+  // The copy is one shared buffer, NOT a member on the stack: AppSource is a local in the
+  // main loop, whose task has an 8 KB stack, and 832 bytes of button table overflowed it the
+  // first time a remote taught the hub a key — the press made the table dirty, the dirty
+  // table forced a resync, the resync built a snapshot, and the hub panicked. Only the main
+  // loop ever builds a snapshot, one at a time, so a single buffer is enough.
+  inline static Buttons buttons{};
   std::uint8_t button_slots[Buttons::kMaxButtons] = {};
   std::size_t n_buttons = 0;
 
@@ -3965,6 +3982,14 @@ struct AppSource {
     return h;
   }
 };
+
+// AppSource is a local in the main loop, and that task has an 8 KB stack. Growth here is
+// paid in stack, and the overflow it causes shows up as a panic on the rig rather than as a
+// compile error — which is how an 832-byte button table got in. Keep large tables out: hold
+// them in one shared buffer, as `buttons` above does.
+static_assert(sizeof(AppSource) <= 1024,
+              "AppSource lives on the main task's stack — keep big tables out of it");
+
 
 // Send the snapshot (in parts) to one client, or to all (fd < 0). Main loop only: the
 // buffer is shared.
@@ -6826,6 +6851,16 @@ extern "C" void app_main(void) {
                       r->out + off, r->out_cap - off, "%s:0x%04x",
                       core::app::button_op_name(bind.op), static_cast<unsigned>(bind.entity)));
                 }
+              }
+              // The keys the hub has heard but has no function for yet. Zigbee does not say
+              // what keys a remote has, so this list IS how a person finds out — and how
+              // they tell one key from another: press it and watch which name appears.
+              for (std::uint8_t g = 0; g < core::kGestures && off < r->out_cap; ++g) {
+                const auto gs = static_cast<core::Gesture>(g);
+                if (b->gestures[g].op != core::Op::None) continue;
+                if ((b->seen & core::seen_bit(core::event_of(gs))) == 0) continue;
+                off += static_cast<std::size_t>(std::snprintf(
+                    r->out + off, r->out_cap - off, " %s=-", core::gesture_name(gs)));
               }
               if (off < r->out_cap) {
                 off += static_cast<std::size_t>(std::snprintf(r->out + off, r->out_cap - off, "\n"));
