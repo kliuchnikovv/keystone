@@ -2490,9 +2490,12 @@ void on_button_event(std::uint16_t entity, std::uint8_t raw) {
     const auto ms = static_cast<std::uint32_t>(esp_timer_get_time() / 1000);
     // Counting is off until a key needs it, because the wait is felt in the hand — unless the
     // app's setup screen is open on this remote, where the person is asking to be shown that a
-    // second press reads as two.
+    // second press reads as two. A remote bound straight to a device is the one case the open
+    // screen does not change: the device has already acted on both presses, so a counted double
+    // could be shown but never assigned, and showing it would invite a refusal.
     const bool watching = rt->learn_until != 0 && ms < rt->learn_until;
-    const auto out = rt->press.on_event(ev, g_buttons->wants_synthesis(entity) || watching, ms);
+    const bool count = (g_buttons->wants_synthesis(entity) || watching) && !g_buttons->is_bound(entity);
+    const auto out = rt->press.on_event(ev, count, ms);
     if (out.fire && !out.release) {
       fire.gesture = static_cast<std::uint8_t>(out.gesture);
       have = true;

@@ -178,8 +178,9 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
         ) : (
           <Text style={[styles.foot, { color: t.muted }]}>
             This remote talks to {deviceTitle(entities.find((e) => e.id === button.bound_to) ?? entity)} directly, so
-            it keeps working while the hub is down — and nothing counts the presses, so a key
-            cannot do one thing twice over.
+            it keeps working while the hub is down. The hub still sees every press — that is how
+            the keys light up here — but it does not count repeats, so a key cannot do one thing
+            on one press and another on two.
           </Text>
         )}
 
@@ -194,8 +195,8 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
             <Text style={[styles.pickerTitle, { color: t.muted }]}>Which device should it talk to?</Text>
             <Text style={[styles.foot, { color: t.muted, paddingHorizontal: 8 }]}>
               It will switch that device by itself, so it keeps working while the hub is down.
-              In exchange the hub stops seeing the presses, so double and triple presses — and
-              everything else set here — go away for this remote.
+              The hub goes on seeing the presses, but it stops acting on them: double and triple
+              presses — and everything else set here — go away for this remote.
             </Text>
             {bindable.map((e) => (
               <Pressable

@@ -327,3 +327,16 @@ TEST_CASE("the table says which scenes its buttons apply") {
   CHECK(m.clear(0x0100, Gesture::On));
   CHECK_FALSE(m.uses_scene(7));
 }
+
+TEST_CASE("ButtonMap says whether a remote is bound straight to a device") {
+  // The hub counts repeats only while someone can use them. A bound remote acts on the device
+  // itself, so a counted double has nothing it could be given to — the setup screen must be
+  // able to ask, rather than invite the person into an assignment that is refused.
+  Map m;
+  CHECK(m.is_bound(0x0104) == false);  // nothing known about it yet
+  REQUIRE(m.bind(0x0104, 0x0103) == Map::Err::Ok);
+  CHECK(m.is_bound(0x0104) == true);
+  CHECK(m.is_bound(0x0105) == false);
+  m.unbind(0x0104);
+  CHECK(m.is_bound(0x0104) == false);
+}

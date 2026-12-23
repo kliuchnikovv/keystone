@@ -109,7 +109,10 @@ describe('the setup screen', () => {
   it('explains that a direct binding rules out a double press', () => {
     show({ button: button({ seen: ['on', 'off'], bound_to: 0x0100 }) });
     expect(screen.queryByText('the button, twice')).toBeNull();
-    expect(screen.getByText(/counts the presses/i)).toBeTruthy();
+    // It must say both halves: the hub still sees the presses (the rig showed them arriving),
+    // and it does not count repeats, which is what rules the double press out.
+    expect(screen.getByText(/still sees every press/i)).toBeTruthy();
+    expect(screen.getByText(/does not count repeats/i)).toBeTruthy();
   });
 
   it('says hold does nothing on a target that cannot dim', () => {

@@ -281,6 +281,13 @@ class ButtonMap {
     return only;
   }
 
+  /** True while this remote is bound straight to a device. Such a remote acts on the device
+   *  itself, so the hub neither counts its repeats nor runs anything for it. */
+  bool is_bound(std::uint16_t button) const noexcept {
+    const Button* e = find(button);
+    return e != nullptr && e->bound_to != 0;
+  }
+
   bool has_native_actions(std::uint16_t button) const noexcept {
     const Button* e = find(button);
     if (e == nullptr) return false;
