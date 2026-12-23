@@ -5,20 +5,26 @@
 // asking — anyone in range can open a link — so the hub asks for a short press on its own
 // button and acts only when that press answers the request that was already waiting.
 //
-// Three rules, and each one is a hole somebody could otherwise walk through:
-//   - the press must come AFTER the request. A press that came first authorises nothing, or
-//     someone in range could wait for the owner to press the button for their own phone and
-//     take the token with a request sent a moment sooner.
-//   - the press answers ONE request, for ONE connection. Connections are identified by a
+// One rule carries it: a press answers the request that was pending at the moment it
+// happened, and nothing else. Not "the request pending when the phone asks again", which is
+// how a press meant for one phone ends up approving another — there are at least three ways
+// for a request to leave its place between the asking and the press (its phone drops, a
+// second phone clashes with it, or it simply goes stale while the person walks to the hub),
+// and each one frees that place for somebody who is still connected.
+//
+// Around it:
+//   - the press is spent by the request it answered; it answers ONE. Connections are
+//     identified by a
 //     number the caller never reuses — the stack's own handles are reused, so a peer that
 //     reconnects, or a different one taking the freed slot, would otherwise match.
 //   - two requests at once are both refused. A person at the hub cannot tell which phone
 //     their press would answer. An attacker can make pairing fail; they must not be able to
 //     make it approve them.
-//   - a request whose phone goes away poisons the window. The person was told to press the
+//   - a request that is refused — because its phone went away, or because two came at once —
+//     poisons the window. The person was told to press the
 //     button and is walking to the hub; their phone dropping must not let somebody else take
 //     that request's place, because the press they are about to make was meant for it.
-//     Ordering cannot catch that one: the intruder's request really does arrive first.
+//     Ordering cannot catch those: the intruder's request really does arrive first.
 //     So nothing is approved until the interrupted request would have expired anyway, and
 //     the phone is told to wait rather than to press a button that would refuse it.
 //
@@ -40,19 +46,39 @@ class BleConfirm {
 
   explicit BleConfirm(std::uint32_t window_ms) noexcept : window_(window_ms) {}
 
-  /** A short press on the hub's button. */
-  void tap(std::uint32_t now) noexcept { tap_at_ = stamp(now); }
+  /** A short press on the hub's button. It answers whatever was pending at that moment —
+   *  which is the whole rule, and the reason it cannot be moved onto another request later. */
+  void tap(std::uint32_t now) noexcept {
+    tap_at_ = stamp(now);
+    tap_gen_ = waiting(now) ? gen_ : 0;  // 0: nothing was pending, so it answers nothing
+  }
 
   /** Hold a request and ask for the press. */
   Pend pend(std::uint32_t now, std::uint32_t gen) noexcept {
+    // A request nobody answered in time is as good as abandoned, and leaves the same gap: the
+    // person may still be walking to the hub. Poison from the moment it ran out, not from now,
+    // so a hub nobody has touched for an hour is not held back by it.
+    if (at_ != 0 && now - at_ > window_) {
+      const std::uint32_t ran_out = at_ + window_;
+      at_ = 0;
+      gen_ = 0;
+      tap_at_ = 0;
+      tap_gen_ = 0;
+      abandoned_at_ = stamp(ran_out);
+    }
     if (abandoned_at_ != 0 && now - abandoned_at_ <= window_) {
       tap_at_ = 0;
+      tap_gen_ = 0;
       return Pend::Interrupted;
     }
     const bool other_waiting = waiting(now) && gen_ != gen;
     tap_at_ = 0;  // a press made before this request is not an answer to it
+    tap_gen_ = 0;
     if (other_waiting) {
-      at_ = 0;
+      // Refusing both has to mean nothing is approved for that window, for the same reason an
+      // interrupted pairing does: the press the first phone asked for is still on its way. Just
+      // dropping the held request would let the second phone ask again and be waiting for it.
+      abandon(now);
       return Pend::Conflict;
     }
     gen_ = gen;
@@ -64,10 +90,11 @@ class BleConfirm {
   bool take(std::uint32_t now, std::uint32_t gen) noexcept {
     if (abandoned_at_ != 0 && now - abandoned_at_ <= window_) return false;
     if (gen == 0 || !waiting(now) || gen_ != gen) return false;
-    if (tap_at_ == 0 || now - tap_at_ > window_) return false;       // nobody pressed, or long ago
-    if (static_cast<std::int32_t>(tap_at_ - at_) < 0) return false;  // the press came first
+    if (tap_at_ == 0 || now - tap_at_ > window_) return false;  // nobody pressed, or long ago
+    if (tap_gen_ != gen) return false;  // the press answered a different request, or none
     at_ = 0;
     tap_at_ = 0;
+    tap_gen_ = 0;
     return true;
   }
 
@@ -79,6 +106,7 @@ class BleConfirm {
     at_ = 0;
     gen_ = 0;
     tap_at_ = 0;
+    tap_gen_ = 0;
     abandoned_at_ = stamp(now);
   }
 
@@ -89,7 +117,8 @@ class BleConfirm {
 
   std::uint32_t window_;
   std::uint32_t at_ = 0;      // when the held request arrived, 0 = none
-  std::uint32_t tap_at_ = 0;  // when the button was pressed, 0 = not pressed
+  std::uint32_t tap_at_ = 0;   // when the button was pressed, 0 = not pressed
+  std::uint32_t tap_gen_ = 0;  // which request was pending then; 0 = none, so it answers none
   std::uint32_t gen_ = 0;     // which connection the held request belongs to
   std::uint32_t abandoned_at_ = 0;  // when a held request lost its phone, 0 = none
 };

@@ -90,6 +90,33 @@ TEST_CASE("a press prompted by an interrupted pairing cannot approve a new one")
   CHECK_FALSE(c.take(4'000, 8));
 }
 
+TEST_CASE("asking twice does not clear the way past a refused clash") {
+  // The clash refuses both, but if it only drops the held request, the intruder has merely to
+  // ask again: with nothing held, the second ask is accepted and the owner's press — still on
+  // its way, still meant for their own phone — lands on it. Refusing both has to mean nothing
+  // is approved for that window, exactly as an interrupted pairing does.
+  BleConfirm c(60'000);
+  c.pend(1'000, 7);                                          // the owner asked, told to press
+  CHECK(c.pend(1'500, 9) == BleConfirm::Pend::Conflict);     // somebody else asks: both refused
+  CHECK(c.pend(2'000, 9) == BleConfirm::Pend::Interrupted);  // and asking again gains nothing
+  c.tap(3'000);                                              // the owner presses
+  CHECK_FALSE(c.take(4'000, 9));
+  CHECK_FALSE(c.take(4'000, 7));
+}
+
+TEST_CASE("a slow walk to the hub does not hand the press to whoever asked meanwhile") {
+  // Nobody presses the button the same second they are asked. If the request simply goes
+  // stale while the person is walking, its place is free, and a request that slips into the
+  // gap is waiting when the press lands — the third way into the same room, after a dropped
+  // phone and a refused clash. A press answers the request that was pending when it happened,
+  // or it answers nothing.
+  BleConfirm c(60'000);
+  c.pend(1'000, 7);                 // the owner asked, and was told to press
+  c.pend(62'000, 9);                // the owner's request has gone stale; somebody else asks
+  c.tap(63'000);                    // the owner presses, meaning it for their own phone
+  CHECK_FALSE(c.take(64'000, 9));
+}
+
 TEST_CASE("after an interrupted pairing the hub asks for a wait, not for a press") {
   // Asking for a press it will refuse teaches the person that the button does nothing.
   BleConfirm c(60'000);
