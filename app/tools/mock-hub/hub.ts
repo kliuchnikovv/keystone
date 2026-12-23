@@ -715,6 +715,13 @@ export class MockHub {
         this.resync();
         return ok();
       }
+      case 'button.learn': {
+        // The real hub starts counting presses for this remote; the mock has no presses to
+        // count, so there is nothing to do but agree it is a remote.
+        const b = this.remote(args.entity);
+        if (b === null) return no('not_found', 'no such button');
+        return ok();
+      }
       case 'button.bind':
       case 'button.unbind': {
         const b = this.remote(args.entity);

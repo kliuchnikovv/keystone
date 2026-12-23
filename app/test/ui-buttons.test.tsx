@@ -98,6 +98,14 @@ describe('the setup screen', () => {
     expect(screen.getAllByText('Switches Table itself').length).toBe(2);
   });
 
+  // Without this the screen asks the person to press twice and the hub never counts, so
+  // "the button, twice" could not light up however hard they tried.
+  it('tells the hub to count presses while it is open', () => {
+    const request = vi.fn().mockResolvedValue({});
+    show({ button: button({ seen: ['on'] }), request });
+    expect(request).toHaveBeenCalledWith('button.learn', { entity: 0x0102 });
+  });
+
   it('explains that a direct binding rules out a double press', () => {
     show({ button: button({ seen: ['on', 'off'], bound_to: 0x0100 }) });
     expect(screen.queryByText('the button, twice')).toBeNull();
@@ -168,7 +176,8 @@ describe('binding a remote straight to a device', () => {
     const request = vi.fn().mockResolvedValue({ ok: true });
     show({ button: button({ seen: ['on'] }), request });
     fireEvent.click(screen.getByText(/connect it straight to a device/i));
-    expect(request).not.toHaveBeenCalled();
+    // The screen also arms press counting on mount; what must not have happened is a bind.
+    expect(request).not.toHaveBeenCalledWith('button.bind', expect.anything());
     expect(screen.getByText(/double and triple/i)).toBeTruthy();
     fireEvent.click(screen.getByText('Table'));
     expect(request).toHaveBeenCalledWith('button.bind', { entity: 0x0102, target: 0x0100 });

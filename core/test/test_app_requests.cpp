@@ -94,6 +94,8 @@ struct Home {
   Outcome button_clear(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_clear(reg, buttons, r, g); }); }
   Outcome button_bind(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_bind(reg, buttons, r, g); }); }
   Outcome button_unbind(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_unbind(reg, buttons, r, g); }); }
+  std::uint16_t learned = 0;
+  Outcome button_learn(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_learn(reg, r, g, learned); }); }
   // The device has been heard to send these codes; the hub learns them from real presses.
   void heard(hubproto::attr::ButtonEvent ev) { buttons.note_seen(0x0104, ev); }
 };
@@ -1385,4 +1387,22 @@ TEST_CASE("a remote cannot be bound to a device on another chip") {
   CHECK(std::string(o.msg).find("chip") != std::string::npos);
   CHECK(h.buttons.find(0x0104) == nullptr);  // nothing was written
   CHECK(h.button_bind(R"({"entity":260,"target":257})").ok);  // its own chip is fine
+}
+
+// Counting presses costs latency, so the hub only counts for a remote that has something on
+// its double or triple. That left the person no way to ever see a double: the setup screen
+// asks them to press, and a press the hub does not count can never read as two. `button.learn`
+// is the screen saying "I am watching this remote now".
+TEST_CASE("button.learn names the remote to count presses for") {
+  Home h;
+  const auto o = h.button_learn(R"({"entity":260})");
+  CHECK(o.ok);
+  CHECK(h.learned == 260);
+}
+
+TEST_CASE("button.learn refuses anything that is not a remote") {
+  Home h;
+  CHECK(h.button_learn(R"({"entity":257})").err == Err::BadArgs);   // a plug
+  CHECK(h.button_learn(R"({"entity":9999})").err == Err::NotFound);
+  CHECK(h.button_learn(R"({})").err == Err::BadArgs);
 }

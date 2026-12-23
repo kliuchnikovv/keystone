@@ -1572,8 +1572,16 @@ bool g_buttons_dirty = false;  // persist + resync, done by the main loop
 struct ButtonRuntime {
   std::uint16_t entity = 0;
   bool armed = false;  // the chip has been told about this remote's direct binding
+  // While the app's setup screen is open on this remote, presses are counted even though
+  // nothing on it needs counting (`button.learn`). Milliseconds on the esp_timer clock;
+  // 0 = nobody is watching.
+  std::uint32_t learn_until = 0;
   core::PressCounter press;
 };
+// Long enough that a person reading the screen and trying their keys is not cut off mid-try,
+// short enough that a screen left open on a table stops costing every press 400 ms before
+// long. The screen re-arms it while it stays open.
+inline constexpr std::uint32_t kButtonLearnMs = 120'000;
 ButtonRuntime g_btn_rt[Buttons::kMaxButtons];
 
 // Two ramps: a dim-while-held needs one per finger, and two hands on two remotes is already
@@ -2479,8 +2487,12 @@ void on_button_event(std::uint16_t entity, std::uint8_t raw) {
   }
   ButtonRuntime* rt = button_runtime(entity);
   if (rt != nullptr) {
-    const auto out = rt->press.on_event(ev, g_buttons->wants_synthesis(entity),
-                                        static_cast<std::uint32_t>(esp_timer_get_time() / 1000));
+    const auto ms = static_cast<std::uint32_t>(esp_timer_get_time() / 1000);
+    // Counting is off until a key needs it, because the wait is felt in the hand — unless the
+    // app's setup screen is open on this remote, where the person is asking to be shown that a
+    // second press reads as two.
+    const bool watching = rt->learn_until != 0 && ms < rt->learn_until;
+    const auto out = rt->press.on_event(ev, g_buttons->wants_synthesis(entity) || watching, ms);
     if (out.fire && !out.release) {
       fire.gesture = static_cast<std::uint8_t>(out.gesture);
       have = true;
@@ -4534,6 +4546,18 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
                      : core::app::button_clear(reg, *g_buttons, reader, m.args);
     xSemaphoreGive(g_btn_mu);
     if (o.ok) persist_buttons(*g_buttons);
+  } else if (!std::strcmp(op, "button.learn")) {
+    std::uint16_t who = 0;
+    o = core::app::button_learn(reg, reader, m.args, who);
+    if (o.ok) {
+      xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+      ButtonRuntime* rt = button_runtime(who);
+      if (rt != nullptr) {
+        rt->learn_until = static_cast<std::uint32_t>(esp_timer_get_time() / 1000) + kButtonLearnMs;
+      }
+      xSemaphoreGive(g_btn_mu);
+      if (rt == nullptr) o = Outcome::fail(Err::TableFull, "no room for more buttons");
+    }
   } else if (!std::strcmp(op, "button.bind") || !std::strcmp(op, "button.unbind")) {
     const bool bind = std::strcmp(op, "button.bind") == 0;
     std::int64_t e = 0, t64 = 0;

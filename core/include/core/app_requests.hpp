@@ -489,6 +489,24 @@ Outcome button_unbind(const Reg& reg, Map& map, const Reader& r, int args) {
   return Outcome::done();
 }
 
+/** `button.learn {entity}` — the app's setup screen is open on this remote, so count its
+ *  presses even though nothing on it needs counting yet.
+ *
+ *  Counting is normally off until a key has a double or a triple on it, because waiting out
+ *  the window to learn a press was single is felt in the hand. That rule left the person with
+ *  no way in: the screen asks them to press a key twice to see which row it is, and a press
+ *  nobody counts can never read as two. While the screen is open the latency costs nothing —
+ *  they are setting the remote up, not using it — so the screen says it is watching, and the
+ *  caller keeps that window open for as long as it lasts. This only names the remote; how long
+ *  the window runs is the caller's to decide. */
+template <typename Reg, typename Reader>
+Outcome button_learn(const Reg& reg, const Reader& r, int args, std::uint16_t& entity) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  Outcome fail;
+  if (!detail::button_entity(reg, r, args, entity, fail)) return fail;
+  return Outcome::done();
+}
+
 // ---- names ---------------------------------------------------------------------------
 
 template <typename Reg, typename Reader>

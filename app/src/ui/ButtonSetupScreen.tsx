@@ -23,6 +23,10 @@ import { useTheme } from './theme';
  *  presses in a row read as two. */
 const FLASH_MS = 700;
 
+/** How often the screen tells the hub it is still watching this remote. Comfortably inside the
+ *  hub's own window, so a slow link cannot let the counting lapse while the screen is open. */
+const LEARN_REFRESH_MS = 60_000;
+
 export interface ButtonSetupScreenProps {
   entity: Entity;
   button: ButtonRow;
@@ -53,6 +57,19 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
     const id = setTimeout(() => setLit(false), FLASH_MS);
     return () => clearTimeout(id);
   }, [pressedAt]);
+
+  // The hub does not count presses until a key needs counting, so without this the person
+  // could never see that pressing twice reads as two — the very thing this screen asks them
+  // to try. Telling the hub we are watching costs a press 400 ms, which is why it is tied to
+  // the screen being open and is re-armed rather than left on.
+  const entityId = entity.id;
+  useEffect(() => {
+    let alive = true;
+    const arm = () => { if (alive) void request('button.learn', { entity: entityId }).catch(() => {}); };
+    arm();
+    const id = setInterval(arm, LEARN_REFRESH_MS);
+    return () => { alive = false; clearInterval(id); };
+  }, [entityId, request]);
 
   const rows = gestureRows(button);
   const devices = entities.filter(
