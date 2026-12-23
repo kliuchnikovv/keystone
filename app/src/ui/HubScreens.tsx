@@ -1,6 +1,7 @@
 // The hub's own screens: each one thing, opened from Settings.
-import { useCallback, useEffect, useState } from 'react';
-import { Pressable, ScrollView, Share, StyleSheet, Text, View } from './kit';
+import { useState } from 'react';
+import { Pressable, Share, StyleSheet, Text, View } from './kit';
+import { useAccessInfo } from '../hooks/useAccessInfo';
 import type { Commands } from '../hooks/useCommands';
 import type { HubConnection } from '../hooks/useHub';
 import { chipRows, chipSummary } from '../model/health';
@@ -56,17 +57,9 @@ export function HubHealthScreen({
   );
 }
 
-/** Wi-Fi: the network the hub is on, and how to change it. */
-export function WifiScreen({ home, commands, onBack }: { home: HomeState; commands: Commands; onBack(): void }) {
-  return (
-    <HubSubScreen title="Wi-Fi" onBack={onBack}>
-      <WifiCard home={home} commands={commands} />
-    </HubSubScreen>
-  );
-}
-
-/** Remote access: the token, the certificate, the relay. */
-export function RemoteAccessScreen({
+/** Network: the hub's Wi-Fi and remote access (token, certificate, relay). */
+export function NetworkScreen({
+  home,
   client,
   commands,
   hubUrl,
@@ -74,6 +67,7 @@ export function RemoteAccessScreen({
   onUseRelay,
   onBack,
 }: {
+  home: HomeState;
   client: HubConnection;
   commands: Commands;
   hubUrl?: string;
@@ -82,7 +76,8 @@ export function RemoteAccessScreen({
   onBack(): void;
 }) {
   return (
-    <HubSubScreen title="Remote access" onBack={onBack}>
+    <HubSubScreen title="Network" onBack={onBack}>
+      <WifiCard home={home} commands={commands} />
       <AccessCard client={client} commands={commands} {...(hubUrl ? { hubUrl } : {})} {...(onTokenChange ? { onTokenChange } : {})} {...(onUseRelay ? { onUseRelay } : {})} />
     </HubSubScreen>
   );
@@ -148,24 +143,8 @@ export function AccessSettingsScreen({
   onBack(): void;
 }) {
   const t = useTheme();
-  const [info, setInfo] = useState<{ token: string; fingerprint: string } | null>(null);
+  const { info } = useAccessInfo(client);
   const [showToken, setShowToken] = useState(false);
-
-  const load = useCallback(async () => {
-    try {
-      const r = await client.req('access.get');
-      setInfo({
-        token: String(r.token ?? ''),
-        fingerprint: String(r.fingerprint ?? ''),
-      });
-    } catch {
-      setInfo(null);
-    }
-  }, [client]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
 
   const qr =
     info && info.token && hubUrl

@@ -55,6 +55,19 @@ describe('bleSetup helpers', () => {
       nets: [{ ssid: 'Home', rssi: -45, sec: 'wpa2' }],
     });
     expect(parseBleApplyStatus('{"state":"joining"}')).toEqual({ state: 'joining' });
+    expect(parseBleApplyStatus('{"state":"ok","ip":"192.168.0.33","token":"existing-token"}')).toEqual({
+      state: 'ok',
+      ip: '192.168.0.33',
+      token: 'existing-token',
+    });
+    expect(parseBleHubInfo('{"model":"keystone","name":"Keystone-48C0","fp":"AA:BB","ssid":"MyWiFi"}')).toEqual({
+      model: 'keystone',
+      fw: '',
+      mac: '',
+      name: 'Keystone-48C0',
+      fp: 'AA:BB',
+      ssid: 'MyWiFi',
+    });
     expect(parseBleApplyStatus('{"state":"failed","error":"bad password"}')).toEqual({
       state: 'failed',
       error: 'bad password',

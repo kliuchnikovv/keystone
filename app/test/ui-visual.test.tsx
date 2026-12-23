@@ -139,21 +139,16 @@ describe('Scenes', () => {
 });
 
 describe('Connect screen', () => {
-  it('lets the person look at the token', () => {
+  it('hides manual token and fingerprint inputs', () => {
     render(<ConnectScreen onSave={() => {}} />);
-    const token = screen.getByLabelText('Token') as HTMLInputElement;
-    expect(token.type).toBe('password');
-    fireEvent.click(screen.getByLabelText('Show token'));
-    expect((screen.getByLabelText('Token') as HTMLInputElement).type).toBe('text');
-    fireEvent.click(screen.getByLabelText('Hide token'));
-    expect((screen.getByLabelText('Token') as HTMLInputElement).type).toBe('password');
+    expect(screen.queryByLabelText('Token')).toBeNull();
+    expect(screen.queryByLabelText('Certificate fingerprint')).toBeNull();
   });
 
   it('keeps Connect dark until there is something to connect to', () => {
-    render(<ConnectScreen onSave={() => {}} />);
+    render(<ConnectScreen initial={{ url: '', token: 'twelve-chars' }} onSave={() => {}} />);
     expect((screen.getByLabelText('Connect') as HTMLButtonElement).disabled).toBe(true);
     fireEvent.change(screen.getByLabelText('Hub address'), { target: { value: '192.168.0.202' } });
-    fireEvent.change(screen.getByLabelText('Token'), { target: { value: 'twelve-chars' } });
     expect((screen.getByLabelText('Connect') as HTMLButtonElement).disabled).toBe(false);
   });
 });

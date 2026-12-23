@@ -15,8 +15,7 @@ export interface SettingsScreenProps {
   /** The sub-screens Settings opens — one door per thing about the hub. */
   onOpenHub(): void;
   onOpenHistory(): void;
-  onOpenWifi(): void;
-  onOpenRemoteAccess(): void;
+  onOpenNetwork(): void;
   onOpenAccess?(): void;
   onOpenFirmware(): void;
   onOpenLocation(): void;
@@ -84,8 +83,7 @@ export function SettingsScreen({
   mode,
   onOpenHub,
   onOpenHistory,
-  onOpenWifi,
-  onOpenRemoteAccess,
+  onOpenNetwork,
   onOpenAccess,
   onOpenFirmware,
   onOpenLocation,
@@ -138,8 +136,7 @@ export function SettingsScreen({
       <Text style={[styles.label, { color: t.muted }]}>HUB</Text>
       <SettingsRow glyph="hub" label="Hub & health" value={chipValue} onPress={onOpenHub} a11y="Hub & health" />
       <SettingsRow glyph="history" label="History" onPress={onOpenHistory} a11y="History" />
-      <SettingsRow glyph="wifi" label="Wi-Fi" value={wifi} onPress={onOpenWifi} a11y="Wi-Fi" />
-      <SettingsRow glyph="signal" label="Remote access" onPress={onOpenRemoteAccess} a11y="Remote access" />
+      <SettingsRow glyph="wifi" label="Network" value={wifi} onPress={onOpenNetwork} a11y="Network" />
       {onOpenAccess ? (
         <SettingsRow glyph="home" label="Access & family" onPress={onOpenAccess} a11y="Access & family" />
       ) : null}

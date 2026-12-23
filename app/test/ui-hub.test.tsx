@@ -23,7 +23,7 @@ const click = (label: string) => fireEvent.click(screen.getByLabelText(label));
 const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
 
 /** The screens behind the Settings rows. */
-type Door = 'Hub & health' | 'Wi-Fi' | 'Remote access' | 'Firmware updates' | 'Location' | 'History';
+type Door = 'Hub & health' | 'Network' | 'Firmware updates' | 'Location' | 'History';
 
 async function openHub(props: { onUseRelay?(url: string): void; mode?: ThemeMode; onMode?(m: ThemeMode): void } = {}, door: Door = 'Hub & health') {
   render(
@@ -49,7 +49,7 @@ describe('the hub tab', () => {
   });
 
   it('the token is hidden until it is asked for', async () => {
-    await openHub({}, 'Remote access');
+    await openHub({}, 'Network');
     await screen.findByLabelText('Show the token');
     expect(screen.queryByText(hub.token)).toBeNull();
     click('Show the token');
@@ -59,7 +59,7 @@ describe('the hub tab', () => {
   });
 
   it('sets up a relay and takes it away again', async () => {
-    await openHub({}, 'Remote access');
+    await openHub({}, 'Network');
     click('Set up relay');
     await screen.findByLabelText('Relay server');
     type('Relay server', 'relay.example.com');
@@ -75,7 +75,7 @@ describe('the hub tab', () => {
 
   it('shows the address the app uses through the relay', async () => {
     const used: string[] = [];
-    await openHub({ onUseRelay: (u) => used.push(u) }, 'Remote access');
+    await openHub({ onUseRelay: (u) => used.push(u) }, 'Network');
     click('Set up relay');
     await screen.findByLabelText('Relay server');
     type('Relay server', 'relay.example.com');
@@ -88,7 +88,7 @@ describe('the hub tab', () => {
   });
 
   it('sets up a relay without a secret — the hub uses the one in its firmware', async () => {
-    await openHub({}, 'Remote access');
+    await openHub({}, 'Network');
     click('Set up relay');
     await screen.findByLabelText('Relay server');
     type('Relay server', 'relay.example.com');

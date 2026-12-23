@@ -10,6 +10,8 @@ export interface BleHubInfo {
   mac: string;
   name: string;
   fp: string;
+  /** Current Wi-Fi SSID if the hub is already connected to a network. */
+  ssid?: string;
 }
 
 export interface BleWifiNetwork {
@@ -26,7 +28,7 @@ export interface BleScanFrame {
 
 export type BleApplyStatus =
   | { state: 'joining' }
-  | { state: 'ok'; ip?: string; name?: string }
+  | { state: 'ok'; ip?: string; name?: string; token?: string }
   | { state: 'failed'; error: string };
 
 /** True when a BLE advertisement belongs to a Keystone hub in setup mode. */
@@ -45,6 +47,7 @@ export function parseBleHubInfo(raw: string): BleHubInfo | null {
       mac: typeof o.mac === 'string' ? o.mac : '',
       name: typeof o.name === 'string' ? o.name : '',
       fp: typeof o.fp === 'string' ? o.fp : '',
+      ...(typeof o.ssid === 'string' && o.ssid.length > 0 ? { ssid: o.ssid } : {}),
     };
   } catch {
     return null;
@@ -83,6 +86,7 @@ export function parseBleApplyStatus(raw: string): BleApplyStatus | null {
         state: 'ok',
         ...(typeof o.ip === 'string' ? { ip: o.ip } : {}),
         ...(typeof o.name === 'string' ? { name: o.name } : {}),
+        ...(typeof o.token === 'string' && o.token.length >= 8 ? { token: o.token } : {}),
       };
     }
     if (o.state === 'failed') {

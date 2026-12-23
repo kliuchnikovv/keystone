@@ -229,7 +229,7 @@ describe('Connection problems', () => {  it('a wrong token is explained and can 
 describe('Connect screen', () => {
   it('rejects bad input and says why, then saves a normalized address', () => {
     const onSave = vi.fn();
-    render(<ConnectScreen onSave={onSave} />);
+    render(<ConnectScreen initial={{ url: '', token: 'twelve-chars' }} onSave={onSave} />);
     const connect = screen.getByLabelText('Connect');
     expect((connect as HTMLButtonElement).disabled).toBe(true); // nothing to connect to yet
     fireEvent.click(connect);
@@ -240,12 +240,6 @@ describe('Connect screen', () => {
     expect((screen.getByLabelText('Connect') as HTMLButtonElement).disabled).toBe(true);
 
     fireEvent.change(screen.getByLabelText('Hub address'), { target: { value: '192.168.0.202' } });
-    fireEvent.change(screen.getByLabelText('Token'), { target: { value: 'four' } });
-    expect(screen.getByText('The token is at least 8 characters')).toBeTruthy();
-    expect((screen.getByLabelText('Connect') as HTMLButtonElement).disabled).toBe(true);
-    expect(onSave).not.toHaveBeenCalled();
-
-    fireEvent.change(screen.getByLabelText('Token'), { target: { value: 'twelve-chars' } });
     fireEvent.click(screen.getByLabelText('Connect'));
     expect(onSave).toHaveBeenCalledWith({ url: 'ws://192.168.0.202:8080/ws', token: 'twelve-chars' });
   });
@@ -282,16 +276,16 @@ describe('Hub discovery on the connect screen', () => {
     expect(screen.queryByLabelText('Hubs on this network')).toBeNull();
   });
 
-  it('says it is searching, then lists hubs; tapping one fills the address but never the fingerprint', () => {
+  it('says it is searching, then lists hubs; tapping one fills the address without showing a fingerprint field', () => {
     const { rerender } = render(<ConnectScreen onSave={() => {}} discovery={{ available: true, hubs: [] }} />);
     expect(screen.getByText('Searching your network…')).toBeTruthy();
     rerender(<ConnectScreen onSave={() => {}} discovery={{ available: true, hubs: [found] }} />);
     expect(screen.getByText('192.168.0.202:8443 · encrypted')).toBeTruthy();
     fireEvent.click(screen.getByLabelText('Use hub home'));
     expect((screen.getByLabelText('Hub address') as HTMLInputElement).value).toBe('wss://192.168.0.202:8443/ws');
-    // Discovery is unauthenticated: the pin must still come from the person.
-    expect((screen.getByLabelText('Certificate fingerprint') as HTMLInputElement).value).toBe('');
-    expect(screen.getByText(/does not prove it is yours/)).toBeTruthy();
+    // Manual token and fingerprint fields are no longer shown on ConnectScreen.
+    expect(screen.queryByLabelText('Certificate fingerprint')).toBeNull();
+    expect(screen.queryByLabelText('Token')).toBeNull();
   });
 
   it('a plain hub fills a ws:// address and clears a stale fingerprint', () => {
@@ -306,34 +300,29 @@ describe('Hub discovery on the connect screen', () => {
 describe('Certificate fingerprint', () => {
   const colons = 'D7:C0:8E:E0:28:AA:C6:DE:7C:D8:F2:90:62:5F:08:A7:84:34:42:AD:D9:20:8F:A9:27:6A:71:9D:AC:96:B7:71';
 
-  it('the field appears only for wss:// and a bad value is refused', () => {
-    const onSave = vi.fn();
-    render(<ConnectScreen onSave={onSave} />);
-    fireEvent.change(screen.getByLabelText('Hub address'), { target: { value: '10.0.0.5' } });
-    expect(screen.queryByLabelText('Certificate fingerprint')).toBeNull();
+  it('does not expose manual fingerprint or token inputs on ConnectScreen', () => {
+    render(<ConnectScreen onSave={() => {}} />);
     fireEvent.change(screen.getByLabelText('Hub address'), { target: { value: 'wss://10.0.0.5:8443/ws' } });
-    fireEvent.change(screen.getByLabelText('Token'), { target: { value: 'twelve-chars' } });
-    fireEvent.change(screen.getByLabelText('Certificate fingerprint'), { target: { value: 'abc' } });
-    fireEvent.click(screen.getByLabelText('Connect'));
-    expect(screen.getByText(/not a SHA-256 fingerprint/)).toBeTruthy();
-    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText('Certificate fingerprint')).toBeNull();
+    expect(screen.queryByLabelText('Token')).toBeNull();
   });
 
-  it('a valid fingerprint is saved in its canonical form', () => {
+  it('preserves an existing fingerprint from initial settings in canonical form', () => {
     const onSave = vi.fn();
-    render(<ConnectScreen onSave={onSave} />);
-    fireEvent.change(screen.getByLabelText('Hub address'), { target: { value: 'wss://10.0.0.5:8443/ws' } });
-    fireEvent.change(screen.getByLabelText('Token'), { target: { value: 'twelve-chars' } });
-    fireEvent.change(screen.getByLabelText('Certificate fingerprint'), { target: { value: colons.toLowerCase().replace(/:/g, '') } });
+    render(
+      <ConnectScreen
+        initial={{ url: 'wss://10.0.0.5:8443/ws', token: 'twelve-chars', fingerprint: colons.toLowerCase().replace(/:/g, '') }}
+        onSave={onSave}
+      />,
+    );
     fireEvent.click(screen.getByLabelText('Connect'));
     expect(onSave).toHaveBeenCalledWith({ url: 'wss://10.0.0.5:8443/ws', token: 'twelve-chars', fingerprint: colons });
   });
 
-  it('an empty fingerprint field means "not pinned"', () => {
+  it('an empty fingerprint means "not pinned"', () => {
     const onSave = vi.fn();
-    render(<ConnectScreen onSave={onSave} />);
+    render(<ConnectScreen initial={{ url: '', token: 'twelve-chars' }} onSave={onSave} />);
     fireEvent.change(screen.getByLabelText('Hub address'), { target: { value: 'wss://10.0.0.5:8443/ws' } });
-    fireEvent.change(screen.getByLabelText('Token'), { target: { value: 'twelve-chars' } });
     fireEvent.click(screen.getByLabelText('Connect'));
     expect(onSave).toHaveBeenCalledWith({ url: 'wss://10.0.0.5:8443/ws', token: 'twelve-chars' });
   });

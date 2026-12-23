@@ -39,12 +39,13 @@ import { radius, space, useTheme } from './theme';
 type Mode = 'local' | 'relay' | 'cloud';
 
 /** What stopped the connection. The screen turns each into words under the form. */
-export type ConnectFailure = 'token' | 'certificate' | 'pin' | 'unreachable' | 'version';
+export type ConnectFailure = 'token' | 'certificate' | 'pin' | 'unpaired' | 'unreachable' | 'version';
 
 const FAILURE_TEXT: Record<ConnectFailure, string> = {
   token: 'The hub rejected the token.',
   certificate: "This hub's certificate changed. Someone may be intercepting the connection.",
   pin: "This browser can't pin a certificate. Use the mobile app.",
+  unpaired: "This phone doesn't have the hub's certificate yet. Re-pair via Bluetooth (hold BOOT for 5 s) or scan the hub QR.",
   unreachable: "Can't reach the hub. Check Wi-Fi.",
   version: 'This app and the hub speak different protocol versions.',
 };
@@ -317,6 +318,22 @@ export function ConnectScreen({
             <Text style={[styles.warn, { color: t.warn }]}>
               This connection is not encrypted: use it on your own network only.
             </Text>
+          )}
+
+          {mode === 'local' && candidate.url !== '' && isSecure(candidate.url) && !isRelayUrl(candidate.url) && fingerprint.trim() === '' && (
+            <Note
+              tone="quiet"
+              title="This phone needs to pair with the hub."
+              text="Local wss:// connections require the hub's certificate. Re-pair via Bluetooth (hold BOOT for 5 s) or scan the hub QR from another phone."
+            />
+          )}
+
+          {problem === 'token' && candidate.url !== '' && (
+            <Note
+              tone="quiet"
+              title="No access token saved on this phone."
+              text="Scan the hub QR from another family phone or use Bluetooth setup (hold BOOT for 5 s) to pair this phone."
+            />
           )}
 
           {failure ? (
