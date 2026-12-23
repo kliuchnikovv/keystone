@@ -1618,7 +1618,7 @@ void log_joined_simple_desc(esp_zb_zdp_status_t status,
   // What this endpoint is, in the hub's terms (core/zcl_profile.hpp).
   const zcl::Profile p = zcl::classify(clusters, desc->app_input_cluster_count,
                                        clusters + desc->app_input_cluster_count,
-                                       desc->app_output_cluster_count);
+                                       desc->app_output_cluster_count, desc->app_device_id);
   if (p.ias) {
     begin_ias(short_addr, desc->endpoint, p);
     return;

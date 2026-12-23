@@ -508,6 +508,19 @@ void ws_event_handler(void*, esp_event_base_t, std::int32_t event_id, void* even
   }
 }
 
+void generate_random_secret(char* out, std::size_t cap) {
+  if (out == nullptr || cap == 0) return;
+  std::uint8_t rnd[32] = {};
+  esp_fill_random(rnd, sizeof(rnd));
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::size_t pos = 0;
+  for (std::size_t i = 0; i < sizeof(rnd) && pos + 2 < cap; ++i) {
+    out[pos++] = kHex[(rnd[i] >> 4) & 0x0F];
+    out[pos++] = kHex[rnd[i] & 0x0F];
+  }
+  out[pos] = '\0';
+}
+
 }  // namespace
 
 // ---- public API ------------------------------------------------------------------
@@ -538,14 +551,7 @@ bool configure(const char* url, const char* secret) {
     // No secret in NVS and none baked into the firmware: generate a random
     // 256-bit secret so the hub can self-register on a TOFU-enabled relay
     // without asking the end user for a secret.
-    std::uint8_t rnd[32] = {};
-    esp_fill_random(rnd, sizeof(rnd));
-    static constexpr char kHex[] = "0123456789abcdef";
-    for (std::size_t i = 0; i < sizeof(rnd) && i * 2 + 1 < sizeof(sec); ++i) {
-      sec[i * 2] = kHex[(rnd[i] >> 4) & 0x0F];
-      sec[i * 2 + 1] = kHex[rnd[i] & 0x0F];
-    }
-    sec[sizeof(rnd) * 2] = '\0';
+    generate_random_secret(sec, sizeof(sec));
     generated = true;
     from_baked = false;
     ESP_LOGI(kTag, "generated random relay secret (TOFU)");
@@ -608,7 +614,8 @@ void describe(char* buf, std::size_t cap) {
                 conn ? "connected" : "disconnected",
                 (conn && g_tunnel_authed) ? " (authenticated)" : "",
                 static_cast<unsigned>(n_authed), g_url, id,
-                g_secret_baked ? "baked into the firmware" : "in NVS");
+                g_secret[0] == '\0' ? "none"
+                                    : (g_secret_baked ? "baked into the firmware" : "in NVS"));
   std::snprintf(buf + std::strlen(buf), cap - std::strlen(buf),
                 "  auth failures in the window: %d (lockout at %d, 60 s), dropped frames: %u\n",
                 fails, kAuthFailLimit, static_cast<unsigned>(g_dropped));
@@ -648,11 +655,23 @@ bool start(const char* token, HubInfoFn info) {
       nvs_close(h);
       if (have_url) {
         if (!have_sec) {
-          // No secret in NVS: the one baked into the firmware is used.
+          // No secret in NVS: prefer the one baked into the firmware.
           const char* b = baked_secret();
           if (b != nullptr && b[0] != '\0') {
             std::strncpy(g_secret, b, sizeof(g_secret) - 1);
             g_secret_baked = true;
+          } else {
+            // Self-heal migration from baked-secret firmware to TOFU firmware:
+            // generate a 256-bit secret and persist it so the tunnel opens on boot.
+            generate_random_secret(g_secret, sizeof(g_secret));
+            g_secret_baked = false;
+            nvs_handle_t h2;
+            if (nvs_open(kNvs, NVS_READWRITE, &h2) == ESP_OK) {
+              nvs_set_str(h2, "relay_sec", g_secret);
+              nvs_commit(h2);
+              nvs_close(h2);
+            }
+            ESP_LOGI(kTag, "no relay secret in NVS or firmware - generated random secret (TOFU)");
           }
         }
         ESP_LOGI(kTag, "loaded relay config from NVS: %s", g_url);

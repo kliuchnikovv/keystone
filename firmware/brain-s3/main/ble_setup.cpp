@@ -60,6 +60,7 @@ char g_name[32] = "keystone";
 char g_fp[80] = "";
 char g_mac[24] = "";
 char g_fw[32] = "";
+char g_wifi_ssid[core::kMaxSsidLen + 1] = "";
 std::uint8_t g_addr_type = 0;
 
 Callbacks g_cb{};
@@ -101,13 +102,14 @@ int on_info_read(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
                  ble_gatt_access_ctxt* ctxt, void* /*arg*/) {
   if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) return BLE_ATT_ERR_UNLIKELY;
 
-  char payload[256];
+  char payload[320];
   core::app::ble::HubInfo info;
   info.model = "keystone";
   info.fw = g_fw;
   info.mac = g_mac;
   info.name = g_name;
   info.fp = g_fp;
+  info.ssid = g_wifi_ssid;
   const std::size_t n = core::app::ble::write_info(info, payload, sizeof(payload));
   if (n == 0) return BLE_ATT_ERR_INSUFFICIENT_RES;
 
@@ -347,16 +349,25 @@ void set_fw_version(const char* fw) {
   }
 }
 
+void set_wifi_ssid(const char* ssid) {
+  if (ssid != nullptr) {
+    std::snprintf(g_wifi_ssid, sizeof(g_wifi_ssid), "%s", ssid);
+  } else {
+    g_wifi_ssid[0] = '\0';
+  }
+}
+
 void set_callbacks(const Callbacks& cb) { g_cb = cb; }
 
 void notify_apply_status(core::app::ble::ApplyStage stage,
                          const char* ip_or_null,
                          const char* name_or_null,
-                         const char* error_or_null) {
+                         const char* error_or_null,
+                         const char* token_or_null) {
   if (!g_running.load()) return;
-  char buf[160];
+  char buf[256];
   const std::size_t n = core::app::ble::write_apply_status(
-      buf, sizeof(buf), stage, ip_or_null, name_or_null, error_or_null);
+      buf, sizeof(buf), stage, ip_or_null, name_or_null, error_or_null, token_or_null);
   if (n > 0) send_notify(g_apply_val_handle, buf, n);
 }
 
@@ -397,7 +408,7 @@ void poll() {
     req = g_apply_req;
     std::memset(&g_apply_req, 0, sizeof(g_apply_req));
     if (g_req_mu != nullptr) xSemaphoreGive(g_req_mu);
-    g_cb.on_apply(req.ssid, req.password, req.token);
+    g_cb.on_apply(req.ssid, req.password, req.token, req.keep_wifi);
     std::memset(&req, 0, sizeof(req));
   }
 }

@@ -81,6 +81,16 @@ inline bool is_metered_socket(std::uint32_t caps) noexcept {
   return (caps & kCapOnOff) != 0 && (caps & (kCapPower | kCapEnergy)) != 0;
 }
 
+// Zigbee Simple Descriptor `app_device_id` values that denote a plug-in unit / outlet rather
+// than a lamp. IKEA's TRETAKT (unlike INSPELNING) has no power-metering clusters, yet still
+// shares the bulb firmware and advertises Level Control (0x0008); its ZLL/ZHA device ID
+// (`0x010A` On/Off Plug-in Unit, `0x010B` Dimmable Plug-in Unit, `0x0009` Mains Power Outlet,
+// `0x0002` On/Off Output) is what tells us it is a plug.
+inline bool is_plug_device_id(std::uint16_t app_device_id) noexcept {
+  return app_device_id == 0x0002u || app_device_id == 0x0009u ||
+         app_device_id == 0x010Au || app_device_id == 0x010Bu;
+}
+
 // What an entity is, from the caps it carries: the same rule as classify(), but from the
 // caps alone. An entity restored from NVS stores its caps (not the cluster list), so this
 // is how a rule change reaches devices that are already paired.
@@ -121,7 +131,7 @@ inline bool has(const std::uint16_t* list, std::size_t n, std::uint16_t id) noex
 
 // `in`: the endpoint's input (server) clusters; `out`: its output (client) clusters.
 inline Profile classify(const std::uint16_t* in, std::size_t n_in, const std::uint16_t* out,
-                        std::size_t n_out) noexcept {
+                        std::size_t n_out, std::uint16_t app_device_id = 0) noexcept {
   using detail::has;
   Profile p;
   std::uint32_t c = 0;
@@ -157,9 +167,10 @@ inline Profile classify(const std::uint16_t* in, std::size_t n_in, const std::ui
   const bool sensor_attrs =
       (c & (kCapTemperature | kCapHumidity | kCapIlluminance)) != 0;
 
-  // A socket that measures its own power is a plug: drop the dimming caps, so we neither read
+  // A socket (either metered, or explicitly typed as a plug-in unit / outlet by its
+  // Simple Descriptor app_device_id) is a plug: drop the dimming caps, so we neither read
   // nor declare a brightness we do not model.
-  const bool socket = is_metered_socket(c);
+  const bool socket = is_metered_socket(c) || (on_off && is_plug_device_id(app_device_id));
   if (socket) {
     c &= ~kCapDimming;
     p.color_caps_pending = false;

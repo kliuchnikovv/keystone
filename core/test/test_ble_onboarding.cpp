@@ -247,3 +247,41 @@ TEST_CASE("abort recognises both explicit {op:abort} and empty bodies") {
   CHECK(is_empty_abort("\0", 1));
   CHECK_FALSE(is_empty_abort("x", 1));
 }
+
+TEST_CASE("HubInfo includes current Wi-Fi ssid only when non-empty") {
+  char buf[256];
+  HubInfo info;
+  info.name = "Keystone-48C0";
+  info.ssid = "MyHomeWiFi";
+  const std::size_t n = write_info(info, buf, sizeof(buf));
+  REQUIRE(n > 0);
+  Reader r;
+  REQUIRE(r.parse(buf, n));
+  CHECK(r.string_equals(r.find(r.root(), "ssid"), "MyHomeWiFi"));
+}
+
+TEST_CASE("apply request with keep_wifi skips Wi-Fi credentials and still validates token") {
+  Reader r;
+  ApplyRequest req;
+
+  REQUIRE(parse_into(r, R"({"keep_wifi":true,"token":"abcdefgh"})"));
+  CHECK(parse_apply_request(r, req).ok);
+  CHECK(req.keep_wifi);
+  CHECK(std::string(req.token) == "abcdefgh");
+  CHECK(std::string(req.ssid).empty());
+
+  REQUIRE(parse_into(r, R"({"keep_wifi":true,"token":"short"})"));
+  CHECK_FALSE(parse_apply_request(r, req).ok);
+}
+
+TEST_CASE("apply status Ok includes active token when provided") {
+  char buf[256];
+  const std::size_t n =
+      write_apply_status(buf, sizeof(buf), ApplyStage::Ok, "192.168.0.33", "home", nullptr, "existing-token-123");
+  REQUIRE(n > 0);
+  Reader r;
+  REQUIRE(r.parse(buf, n));
+  CHECK(r.string_equals(r.find(r.root(), "state"), "ok"));
+  CHECK(r.string_equals(r.find(r.root(), "ip"), "192.168.0.33"));
+  CHECK(r.string_equals(r.find(r.root(), "token"), "existing-token-123"));
+}

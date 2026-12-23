@@ -4703,6 +4703,14 @@ void setup_ap_set(bool up) {
     ble_setup::set_hub_name(ssid);
     ble_setup::set_mac(mac_str);
     if (appsrv::tls_available()) ble_setup::set_fingerprint(appsrv::cert_fingerprint());
+    char cur_ssid[core::kMaxSsidLen + 1] = {};
+    char cur_ip[24] = {};
+    int cur_rssi = 0;
+    if (wifi_current(cur_ssid, sizeof(cur_ssid), cur_rssi, cur_ip, sizeof(cur_ip))) {
+      ble_setup::set_wifi_ssid(cur_ssid);
+    } else {
+      ble_setup::set_wifi_ssid("");
+    }
     ble_setup::Callbacks bcb{};
     bcb.on_scan = [](core::app::ble::Network* out, std::size_t cap) -> std::size_t {
       static EXT_RAM_BSS_ATTR char ssids[16][core::kMaxSsidLen + 1];
@@ -4748,13 +4756,37 @@ void setup_ap_set(bool up) {
       }
       return n;
     };
-    bcb.on_apply = [](const char* nssid, const char* npass, const char* ntok) {
+    bcb.on_apply = [](const char* nssid, const char* npass, const char* ntok, bool keep_wifi) {
       const std::uint32_t now = now_ms(nullptr);
       char existing[core::app::kMaxToken + 1] = {};
-      if (!restore_webtoken(existing, sizeof(existing))) {
+      const bool has_existing = restore_webtoken(existing, sizeof(existing));
+      const char* active_tok = has_existing ? existing : ntok;
+      if (!has_existing) {
         setup_token_request(ntok, now);
       } else {
         ESP_LOGI(kTag, "ble_setup: keeping existing webtoken (multi-device safe)");
+      }
+      char cur_ssid[core::kMaxSsidLen + 1] = {};
+      char cur_ip[24] = {};
+      int cur_rssi = 0;
+      const bool have_ip = wifi_current(cur_ssid, sizeof(cur_ssid), cur_rssi, cur_ip, sizeof(cur_ip));
+      if (keep_wifi) {
+        if (!have_ip) {
+          ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,
+                                         "hub is not connected to Wi-Fi");
+          std::memset(existing, 0, sizeof(existing));
+          return;
+        }
+        ESP_LOGI(kTag, "ble_setup: re-pair on existing Wi-Fi '%s' (%s)", cur_ssid, cur_ip);
+        ble_setup::notify_apply_status(core::app::ble::ApplyStage::Ok, cur_ip, nullptr, nullptr, active_tok);
+        std::memset(existing, 0, sizeof(existing));
+        g_setup_policy.force(false);
+        return;
+      }
+      if (has_existing) {
+        // Tell the phone the active token we kept so it does not try to connect with its newly generated one.
+        ble_setup::notify_apply_status(core::app::ble::ApplyStage::Ok, have_ip ? cur_ip : nullptr, nullptr, nullptr,
+                                       active_tok);
       }
       std::memset(existing, 0, sizeof(existing));
       wifi_request(nssid, npass, now);
@@ -5536,12 +5568,24 @@ extern "C" void app_main(void) {
       // here: clear_chip() fires on thread-c6 reboot / HELLO resyncs too, when
       // the devices are still paired and will be re-declared immediately.
       std::uint16_t gone = 0;
+      bool any_gone = false;
       while (g_gone_q != nullptr && xQueueReceive(g_gone_q, &gone, 0) == pdTRUE) {
+        any_gone = true;
+        // Skip broadcasting removal if the entity was already re-declared in the
+        // same HELLO->QUERY->DECLARE cycle (otherwise the app drops a live device).
+        if (reg.find(gone) != nullptr) continue;
         if (hub_client_count() == 0) continue;
         char b[64];
         core::JsonWriter w(b, sizeof(b));
         core::app::encode_entity_removed(w, gone);
         if (w.ok()) hub_broadcast(b, w.size());
+      }
+      if (any_gone) {
+        // Force a snapshot resync on the next check: if HELLO->QUERY->DECLARE
+        // dropped and immediately re-declared the same entities within the 1 s
+        // check window, `fp == app_last_fp` would otherwise skip the snapshot
+        // and leave connected apps missing those devices until reconnect.
+        g_app_resync.store(true);
       }
       // Matter devices explicitly unpaired (UNDECLARE from chip 0x03): forget
       // their name, room and desired state so a recycled 0x03xx id never
