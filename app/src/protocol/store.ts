@@ -109,7 +109,7 @@ export function reduce(s: HomeState, m: ServerMessage): HomeState {
         schedules: [...base.schedules, ...(m.schedules ?? [])],
         timers: [...base.timers, ...(m.timers ?? [])],
         scenes: [...base.scenes, ...(m.scenes ?? [])],
-        buttons: [...base.buttons, ...(m.buttons ?? [])],
+        buttons: [...base.buttons, ...(m.buttons ?? []).map(withoutZeroBinding)],
       };
       return (m.last ?? true) ? { ...next, status: 'ready', error: null } : next;
     }
@@ -178,6 +178,14 @@ function sameValue(a: unknown, b: unknown): boolean {
 export function findEntity(s: HomeState, id: number): Entity | undefined {
   return s.entities.find((e) => e.id === id);
 }
+/** The hub writes `bound_to` as an entity id and 0 for "bound to nothing"
+ *  (docs/app-protocol.md §5), while the app asks `bound_to !== null`. Translate at the
+ *  boundary: left as 0 a free remote reads as bound to entity 0, which is no device, so its
+ *  setup screen offers to disconnect it from nothing and never offers to bind it. */
+function withoutZeroBinding(b: Button): Button {
+  return b.bound_to === 0 ? { ...b, bound_to: null } : b;
+}
+
 export function attrValue(s: HomeState, entity: number, attr: number): Entity['attrs'][number]['value'] | undefined {
   return findEntity(s, entity)?.attrs.find((a) => a.id === attr)?.value;
 }

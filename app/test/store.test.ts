@@ -143,3 +143,25 @@ describe('reduce', () => {
     expect(e.attrs.find((a) => a.id === 0x01)?.value).toBeNull();
   });
 });
+
+describe('a remote that is bound to nothing', () => {
+  it('reads the wire 0 as no binding at all', () => {
+    // The hub writes bound_to as an entity id and 0 for "none" (docs/app-protocol.md §5),
+    // but the app asks `bound_to !== null` everywhere. Left as 0 the remote reads as bound
+    // to entity 0: its setup screen offers to disconnect it from a device that does not
+    // exist, and never offers to bind it to one.
+    const s = reduce(initialState, {
+      ...snapshot(),
+      buttons: [{ entity: 0x0104, seen: ['on'], bound_to: 0, bind_pending: false, gestures: [] }],
+    } as ServerMessage);
+    expect(s.buttons[0]?.bound_to).toBeNull();
+  });
+
+  it('keeps a real binding as it is', () => {
+    const s = reduce(initialState, {
+      ...snapshot(),
+      buttons: [{ entity: 0x0104, seen: ['on'], bound_to: 0x0103, bind_pending: false, gestures: [] }],
+    } as ServerMessage);
+    expect(s.buttons[0]?.bound_to).toBe(0x0103);
+  });
+});
