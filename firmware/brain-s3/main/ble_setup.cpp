@@ -212,12 +212,17 @@ const ble_gatt_chr_def kChrs[] = {
         .cpfd = nullptr,
     },
     {
+        // The Wi-Fi password goes up this characteristic and the hub's token comes back down
+        // it, so it is the one that must not be readable by anyone listening in range: an
+        // encrypted link is required, which makes the stack pair before the first write.
+        // "Just works" pairing stops a passive listener, not an active man in the middle —
+        // that is what the button press at the hub is for.
         .uuid = &kChrApplyUuid.u,
         .access_cb = on_apply_write,
         .arg = nullptr,
         .descriptors = nullptr,
-        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY,
-        .min_key_size = 0,
+        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_NOTIFY,
+        .min_key_size = 16,
         .val_handle = &g_apply_val_handle,
         .cpfd = nullptr,
     },
@@ -431,6 +436,15 @@ bool start() {
 
   ble_hs_cfg.sync_cb = on_sync;
   ble_hs_cfg.reset_cb = on_reset;
+  // LE Secure Connections, so the link is encrypted with an ECDH key rather than the legacy
+  // pairing one. No display and no keypad on the hub, so this is "just works": it keeps a
+  // passive listener out but cannot prove who is on the other end. The person's press on the
+  // BOOT button is what authorises the pairing; this only keeps the token off the air.
+  ble_hs_cfg.sm_sc = 1;
+  ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
+  ble_hs_cfg.sm_bonding = 1;
+  ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+  ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 
   ble_svc_gap_init();
   ble_svc_gatt_init();

@@ -76,6 +76,7 @@
 #include "core/sun.hpp"
 #include "core/setup_mode.hpp"
 #include "core/button_hold.hpp"
+#include "core/button_tap.hpp"
 #include "driver/gpio.h"
 #include "ble_setup.hpp"
 #include "core/thread_dataset.hpp"
@@ -5208,6 +5209,10 @@ void setup_token_request(const char* token, std::uint32_t now) {
   g_new_token.pending = true;
 }
 
+// Defined with the BOOT button below: the physical yes a BLE pairing needs before the hub
+// hands over the token.
+bool ble_confirm_take(std::uint32_t now);
+
 void setup_ap_set(bool up) {
   const char* code = setup_code();
   if (up) {
@@ -5298,6 +5303,17 @@ void setup_ap_set(bool up) {
       char existing[core::app::kMaxToken + 1] = {};
       const bool has_existing = restore_webtoken(existing, sizeof(existing));
       const char* active_tok = has_existing ? existing : ntok;
+      // Handing back an existing token gives this phone everything the hub can do, including
+      // remote access, over a link anyone in range could have opened. A person at the hub has
+      // to say yes first, by a short press on the BOOT button, and that yes is good for one
+      // request. A blank hub has no token to give away, so it needs no press.
+      if (has_existing && !ble_confirm_take(now)) {
+        ESP_LOGW(kTag, "ble_setup: refused — nobody confirmed it at the hub");
+        ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,
+                                       "press the button on the hub, then try again");
+        std::memset(existing, 0, sizeof(existing));
+        return;
+      }
       if (!has_existing) {
         setup_token_request(ntok, now);
       } else {
@@ -5375,6 +5391,29 @@ void setup_service(std::uint32_t now) {
 // 5-second hold we set g_setup_force = 1, exactly what the console `setup on` command does.
 // After the hold the button must be released before it can fire again; cross-session state
 // sits in the state machine, not in globals.
+// A pairing over BLE may be handed the token that unlocks the home, so it needs proof that a
+// person is standing at the hub. A short press on the same BOOT button opens a window in
+// which one pairing may receive it; outside the window the hub refuses and says what to do.
+// The window is deliberately short and single-use: it is a yes to one request, not a mode.
+inline constexpr std::uint32_t kBleConfirmWindowMs = 60'000;
+std::atomic<std::uint32_t> g_ble_confirm_at{0};  // ms of the press, 0 = no window
+std::atomic<bool> g_ble_confirm_armed{false};
+
+/** Open the window. Called from the button task. */
+void ble_confirm_arm(std::uint32_t now) {
+  g_ble_confirm_at.store(now == 0 ? 1 : now);
+  g_ble_confirm_armed.store(true);
+}
+
+/** Spend the window, if it is open and fresh. One press answers one request. */
+bool ble_confirm_take(std::uint32_t now) {
+  if (!g_ble_confirm_armed.load()) return false;
+  const std::uint32_t at = g_ble_confirm_at.load();
+  g_ble_confirm_armed.store(false);  // spent either way: a stale press is not an answer
+  g_ble_confirm_at.store(0);
+  return now - at <= kBleConfirmWindowMs;
+}
+
 inline constexpr gpio_num_t kSetupButtonGpio = GPIO_NUM_0;
 inline constexpr std::uint32_t kSetupButtonPollMs = 50;      // 20 Hz
 inline constexpr std::uint32_t kSetupButtonHoldMs = 5000;    // 5 s
@@ -5390,12 +5429,16 @@ void setup_button_task(void*) {
   gpio_config(&cfg);
   core::ButtonHold hold(kSetupButtonHoldMs / kSetupButtonPollMs,
                         kSetupButtonDebounceMs / kSetupButtonPollMs);
+  // Shorter than 1.5 s is a tap: the person's yes to a pairing. Longer is the hold above,
+  // and ButtonTap is built so that one can never be read as the other.
+  core::ButtonTap tap(1500 / kSetupButtonPollMs, kSetupButtonDebounceMs / kSetupButtonPollMs);
   // No ESP_LOG* from this task — ESP_LOGW goes through newlib's vfprintf, which at Matter-build
   // call depth needs 4+ KB of stack and overflows (reboot loop each time the fire path ran).
   // The main loop logs in setup_service() when it picks up g_setup_force.
   while (true) {
     const bool pressed = gpio_get_level(kSetupButtonGpio) == 0;  // pulled up, active-low
     if (hold.tick(pressed)) g_setup_force = 1;
+    if (tap.tick(pressed)) ble_confirm_arm(now_ms(nullptr));
     vTaskDelay(pdMS_TO_TICKS(kSetupButtonPollMs));
   }
 }
