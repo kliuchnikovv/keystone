@@ -15,6 +15,12 @@
 //   - two requests at once are both refused. A person at the hub cannot tell which phone
 //     their press would answer. An attacker can make pairing fail; they must not be able to
 //     make it approve them.
+//   - a request whose phone goes away poisons the window. The person was told to press the
+//     button and is walking to the hub; their phone dropping must not let somebody else take
+//     that request's place, because the press they are about to make was meant for it.
+//     Ordering cannot catch that one: the intruder's request really does arrive first.
+//     So nothing is approved until the interrupted request would have expired anyway, and
+//     the phone is told to wait rather than to press a button that would refuse it.
 //
 // Times are milliseconds from the caller's clock and may wrap; comparisons carry the wrap.
 // Whether the link is still up and encrypted is the caller's to check — that needs the radio.
@@ -28,7 +34,8 @@ class BleConfirm {
  public:
   enum class Pend {
     Waiting,   // held; the person at the hub is being asked to press the button
-    Conflict,  // another phone was already waiting: both are refused
+    Conflict,     // another phone was already waiting: both are refused
+    Interrupted,  // a pairing was interrupted; nothing can be approved until that settles
   };
 
   explicit BleConfirm(std::uint32_t window_ms) noexcept : window_(window_ms) {}
@@ -38,6 +45,10 @@ class BleConfirm {
 
   /** Hold a request and ask for the press. */
   Pend pend(std::uint32_t now, std::uint32_t gen) noexcept {
+    if (abandoned_at_ != 0 && now - abandoned_at_ <= window_) {
+      tap_at_ = 0;
+      return Pend::Interrupted;
+    }
     const bool other_waiting = waiting(now) && gen_ != gen;
     tap_at_ = 0;  // a press made before this request is not an answer to it
     if (other_waiting) {
@@ -51,6 +62,7 @@ class BleConfirm {
 
   /** Whether this request is the one a person at the hub answered. Spends the answer. */
   bool take(std::uint32_t now, std::uint32_t gen) noexcept {
+    if (abandoned_at_ != 0 && now - abandoned_at_ <= window_) return false;
     if (gen == 0 || !waiting(now) || gen_ != gen) return false;
     if (tap_at_ == 0 || now - tap_at_ > window_) return false;       // nobody pressed, or long ago
     if (static_cast<std::int32_t>(tap_at_ - at_) < 0) return false;  // the press came first
@@ -60,9 +72,14 @@ class BleConfirm {
   }
 
   /** The phone that asked is gone; its request goes with it. */
-  void forget() noexcept {
+  /** The phone that asked has gone away. Its request goes with it, and nothing is approved
+   *  until it would have expired: the press it asked for may still be on its way. */
+  void abandon(std::uint32_t now) noexcept {
+    if (at_ == 0) return;  // nothing was waiting; a central that just left is not an interruption
     at_ = 0;
     gen_ = 0;
+    tap_at_ = 0;
+    abandoned_at_ = stamp(now);
   }
 
  private:
@@ -74,6 +91,7 @@ class BleConfirm {
   std::uint32_t at_ = 0;      // when the held request arrived, 0 = none
   std::uint32_t tap_at_ = 0;  // when the button was pressed, 0 = not pressed
   std::uint32_t gen_ = 0;     // which connection the held request belongs to
+  std::uint32_t abandoned_at_ = 0;  // when a held request lost its phone, 0 = none
 };
 
 }  // namespace core

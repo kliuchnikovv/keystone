@@ -71,21 +71,50 @@ TEST_CASE("a press older than the window is not an answer") {
 TEST_CASE("a request its asker abandoned is forgotten") {
   BleConfirm c(60'000);
   c.pend(1'000, 7);
-  c.forget();           // the phone disconnected
+  c.abandon(1'500);     // the phone disconnected
   c.tap(2'000);
   CHECK_FALSE(c.take(3'000, 7));
 }
 
-TEST_CASE("a phone that dropped mid-pairing does not lock the next one out") {
-  // Without forgetting the abandoned request, the same phone coming back — a new connection,
-  // so a new number — looks like a second phone, and is told another is pairing for a whole
-  // minute. The person sees their own retry refused with a reason that is not true.
+TEST_CASE("a press prompted by an interrupted pairing cannot approve a new one") {
+  // The person was told to press the button for THEIR phone, and is walking to the hub. Their
+  // phone drops on the way. If the hub simply forgot that request, somebody in range could
+  // take its place, and the press — made in good faith, for a request that no longer exists —
+  // would approve them instead. Ordering cannot catch it: the intruder's request really did
+  // arrive before the press.
+  BleConfirm c(60'000);
+  c.pend(1'000, 7);        // the owner's phone asked, and was told to press
+  c.abandon(1'500);        // it dropped
+  c.pend(2'000, 8);        // somebody else asks
+  c.tap(3'000);            // the owner presses, meaning it for their own phone
+  CHECK_FALSE(c.take(4'000, 8));
+}
+
+TEST_CASE("after an interrupted pairing the hub asks for a wait, not for a press") {
+  // Asking for a press it will refuse teaches the person that the button does nothing.
   BleConfirm c(60'000);
   c.pend(1'000, 7);
-  c.forget();
-  CHECK(c.pend(2'000, 8) == BleConfirm::Pend::Waiting);
-  c.tap(3'000);
-  CHECK(c.take(4'000, 8));
+  c.abandon(1'500);
+  CHECK(c.pend(2'000, 8) == BleConfirm::Pend::Interrupted);
+  CHECK(c.pend(2'000, 7) == BleConfirm::Pend::Interrupted);  // the same phone waits too
+}
+
+TEST_CASE("once the interrupted pairing is stale, pairing works again") {
+  BleConfirm c(60'000);
+  c.pend(1'000, 7);
+  c.abandon(1'500);
+  CHECK(c.pend(62'000, 8) == BleConfirm::Pend::Waiting);
+  c.tap(63'000);
+  CHECK(c.take(64'000, 8));
+}
+
+TEST_CASE("an interrupted pairing with nothing pending does not block anybody") {
+  // A central that connects and leaves without asking for anything is not an interruption.
+  BleConfirm c(60'000);
+  c.abandon(1'000);
+  CHECK(c.pend(1'500, 7) == BleConfirm::Pend::Waiting);
+  c.tap(2'000);
+  CHECK(c.take(2'500, 7));
 }
 
 TEST_CASE("connection 0 is never approved") {

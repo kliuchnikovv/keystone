@@ -5214,7 +5214,7 @@ void setup_token_request(const char* token, std::uint32_t now) {
 // hands over the token.
 bool ble_confirm_take(std::uint32_t now, std::uint32_t gen);
 void ble_confirm_pend(std::uint32_t now, std::uint32_t gen);
-void ble_confirm_forget();
+void ble_confirm_abandon(std::uint32_t now);
 
 void setup_ap_set(bool up) {
   const char* code = setup_code();
@@ -5347,7 +5347,7 @@ void setup_ap_set(bool up) {
       g_setup_policy.force(false);
     };
     bcb.on_abort = []() { g_setup_force = 2; };
-    bcb.on_disconnect = []() { ble_confirm_forget(); };
+    bcb.on_disconnect = []() { ble_confirm_abandon(now_ms(nullptr)); };
     ble_setup::set_callbacks(bcb);
     ble_setup::start();
     ESP_LOGW(kTag, "setup: access point %s is open (the code is on the label; `setup` shows it)", ssid);
@@ -5418,11 +5418,12 @@ bool ble_confirm_take(std::uint32_t now, std::uint32_t gen) {
   return ok && ble_setup::conn_live(gen);  // the radio's half of the question
 }
 
-/** The phone that asked is gone. Its request goes with it, so the next phone — a new
- *  connection, and so a new number — is not told that another one is pairing. */
-void ble_confirm_forget() {
+/** The phone that asked has gone away. Its request goes with it, and nothing is approved
+ *  until it would have expired: the person it told to press the button may still be on the
+ *  way, and that press must not land on somebody who took its place. */
+void ble_confirm_abandon(std::uint32_t now) {
   taskENTER_CRITICAL(&g_ble_confirm_mux);
-  g_ble_confirm.forget();
+  g_ble_confirm.abandon(now);
   taskEXIT_CRITICAL(&g_ble_confirm_mux);
 }
 
@@ -5435,6 +5436,12 @@ void ble_confirm_pend(std::uint32_t now, std::uint32_t gen) {
     ESP_LOGW(kTag, "ble_setup: two pairings at once — refusing both");
     ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,
                                    "another phone is pairing with this hub; try again");
+    return;
+  }
+  if (verdict == core::BleConfirm::Pend::Interrupted) {
+    ESP_LOGW(kTag, "ble_setup: a pairing was interrupted — nothing is approved for a minute");
+    ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,
+                                   "a pairing was interrupted; wait a minute and start again");
     return;
   }
   ESP_LOGW(kTag, "ble_setup: holding the request until someone presses the button on the hub");
