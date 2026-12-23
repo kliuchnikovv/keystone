@@ -3,7 +3,7 @@ import { allRooms, groupByRoom, hasOwnRoom, roomChoices, roomCount, roomFromName
 import type { Entity } from '../src/protocol/messages';
 
 function device(name: string | null, id = 0x0100, room: string | null = null): Entity {
-  return { id, chip: 1, device: 'light', name, room, attrs: [] };
+  return { id, chip: 1, device: 'light', name, room, role: null, attrs: [] };
 }
 
 describe('rooms come from the device name', () => {

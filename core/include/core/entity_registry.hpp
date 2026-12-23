@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "core/entity_names.hpp"
+#include "core/entity_roles.hpp"
 #include "core/entity_rooms.hpp"
 #include "hubproto/payload.hpp"
 
@@ -40,6 +41,7 @@ class EntityRegistry {
   using Entity = EntityT<MaxAttrs>;
   using Names = EntityNames<MaxEntities, MaxNameLen>;
   using Rooms = EntityRooms<MaxEntities>;
+  using Roles = EntityRoles<MaxEntities>;
 
   /** How many entities the table holds. A caller that needs a buffer for them
    * (the radio coordinator, when it reports the entities it drops) sizes it
@@ -100,6 +102,19 @@ class EntityRegistry {
     return rooms_.get_room(entity_id);
   }
 
+  // Roles: what a device is *used for* ("lamp", "kettle"). The radio says what a
+  // device is; this says what the person put on the socket, and it only changes
+  // how the app draws it.
+  Roles& roles() noexcept { return roles_; }
+  const Roles& roles() const noexcept { return roles_; }
+  bool set_role(std::uint16_t entity_id, const char* role) noexcept {
+    return roles_.set_role(entity_id, role);
+  }
+  bool clear_role(std::uint16_t entity_id) noexcept { return roles_.clear_role(entity_id); }
+  const char* role_of(std::uint16_t entity_id) const noexcept {
+    return roles_.get_role(entity_id);
+  }
+
   const char* name_of(std::uint16_t entity_id) const noexcept {
     return names_.get_name(entity_id);
   }
@@ -145,6 +160,7 @@ class EntityRegistry {
   Entity entities_[MaxEntities] = {};
   Names  names_{};
   Rooms  rooms_{};
+  Roles  roles_{};
 };
 
 // ---- implementation -------------------------------------------------------

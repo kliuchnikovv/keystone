@@ -22,7 +22,7 @@ const attr = (id: number, name: string, vt: Attr['vt'], value: Attr['value'], fl
 const lamp = (on: boolean): Entity => ({
   id: 0x100,
   name: 'Floor lamp',
-  room: 'Living room',
+  room: 'Living room', role: null,
   chip: 1,
   device: 'light',
   attrs: [attr(1, 'on_off', 'bool', on, ['r', 'w', 'rep'])],
@@ -59,7 +59,7 @@ describe('the climate sensor card', () => {
     const sensor: Entity = {
       id: 0x300,
       name: 'Climate',
-      room: 'Bedroom',
+      room: 'Bedroom', role: null,
       chip: 1,
       device: 'sensor',
       attrs: [
@@ -95,7 +95,7 @@ describe('a lone sensor in a room', () => {
     const sensor: Entity = {
       id: 0x300,
       name: 'Climate',
-      room: 'Bedroom',
+      room: 'Bedroom', role: null,
       chip: 1,
       device: 'sensor',
       attrs: [attr(0x10, 'temperature', 'i16', 234), attr(0x11, 'humidity', 'u16', 580)],
@@ -119,7 +119,7 @@ describe('a Matter temperature sensor', () => {
     const sensor = {
       id: 0x0300,
       name: 'Climate',
-      room: null,
+      room: null, role: null,
       chip: 3,
       device: 'sensor',
       attrs: [

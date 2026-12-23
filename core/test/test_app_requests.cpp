@@ -71,6 +71,8 @@ struct Home {
   Outcome name_clear(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::name_clear(reg, r, g); }); }
   Outcome room_set(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::room_set(reg, r, g); }); }
   Outcome room_clear(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::room_clear(reg, r, g); }); }
+  Outcome role_set(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::role_set(reg, r, g); }); }
+  Outcome role_clear(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::role_clear(reg, r, g); }); }
   Outcome rule_add(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::rule_add(reg, scenes, rules, r, g); }); }
   Outcome rule_del(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::rule_del(rules, r, g); }); }
   Outcome sched_add(const std::string& a, std::int32_t today = 0) { return call(a, [&](Reader& r, int g) { return core::app::schedule_add(reg, scenes, sched, r, g, today); }); }
@@ -218,6 +220,64 @@ TEST_CASE("room.set puts a Matter device in a room") {
   declare(h.reg, 3, 0x0300, hubproto::DeviceType::Light, {{0x01, ValueType::Bool, 0x07}});
   CHECK(h.room_set(R"({"entity":768,"room":"Kitchen"})").ok);
   CHECK(std::string(h.reg.room_of(0x0300)) == "Kitchen");
+}
+
+// ---- roles -----------------------------------------------------------------------------
+
+TEST_CASE("role.set says what a socket is for, role.clear forgets it") {
+  Home h;
+  auto o = h.role_set(R"({"entity":256,"role":"kettle"})");
+  CHECK(o.ok);
+  CHECK(std::string(h.reg.role_of(0x0100)) == "kettle");
+  // The role only changes how the app draws it: the radio's device type stays.
+  CHECK(h.reg.find(0x0100)->device_type == hubproto::DeviceType::Switch);
+
+  // Two sockets can hold the same kind of appliance.
+  CHECK(h.role_set(R"({"entity":259,"role":"kettle"})").ok);
+  CHECK(std::string(h.reg.role_of(0x0103)) == "kettle");
+
+  CHECK(h.role_set(R"({"entity":256,"role":"string_lights"})").ok);
+  CHECK(std::string(h.reg.role_of(0x0100)) == "string_lights");
+
+  CHECK(h.role_clear(R"({"entity":256})").ok);
+  CHECK(h.reg.role_of(0x0100) == nullptr);
+  CHECK(std::string(h.reg.role_of(0x0103)) == "kettle");
+}
+
+TEST_CASE("role.set rejects anything but a slug, and unknown or chip entities") {
+  Home h;
+  struct Case { const char* args; Err err; };
+  const Case bad[] = {
+      {R"({"entity":256,"role":""})", Err::BadArgs},
+      {R"({"entity":256,"role":"Kettle"})", Err::BadArgs},        // the app holds the words
+      {R"({"entity":256,"role":"string lights"})", Err::BadArgs},  // no spaces
+      {R"({"entity":256,"role":"string-lights"})", Err::BadArgs},  // no dashes
+      {R"({"entity":256,"role":"2fan"})", Err::BadArgs},           // starts with a letter
+      {R"({"entity":256,"role":"christmas_lights_tree"})", Err::BadArgs},  // too long
+      {R"({"entity":256,"role":7})", Err::BadArgs},
+      {R"({"entity":256})", Err::BadArgs},
+      {R"({"role":"lamp"})", Err::BadArgs},
+      {R"({"entity":99999,"role":"lamp"})", Err::BadArgs},
+      {R"({"entity":4660,"role":"lamp"})", Err::NotFound},
+      {R"({"entity":1,"role":"lamp"})", Err::NotFound},   // a chip is a radio, not an appliance
+  };
+  for (const auto& c : bad) {
+    CAPTURE(std::string(c.args));
+    const auto o = h.role_set(c.args);
+    CHECK_FALSE(o.ok);
+    CHECK(o.err == c.err);
+  }
+  CHECK(h.role_clear(R"({"entity":4660})").err == Err::NotFound);
+  CHECK(h.role_clear(R"({"entity":1})").err == Err::NotFound);
+  // Nothing of the above landed.
+  CHECK(h.reg.role_of(0x0100) == nullptr);
+}
+
+TEST_CASE("role.set works for a Matter device too") {
+  Home h;
+  declare(h.reg, 3, 0x0300, hubproto::DeviceType::Light, {{0x01, ValueType::Bool, 0x07}});
+  CHECK(h.role_set(R"({"entity":768,"role":"night_light"})").ok);
+  CHECK(std::string(h.reg.role_of(0x0300)) == "night_light");
 }
 
 // ---- rules ---------------------------------------------------------------------------

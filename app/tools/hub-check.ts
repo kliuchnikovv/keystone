@@ -369,6 +369,39 @@ if (process.argv.includes('--mutate')) {
       ];
       return JSON.stringify(got) === JSON.stringify(['bad_args', 'bad_args', 'bad_args', 'not_found', 'bad_args']) ? true : got.join(',');
     });
+    await check('role.set says what a plug is used for and the hub pushes it; role.clear puts it back', async () => {
+      const roleOf = () => c.getSnapshot().entities.find((e) => e.id === ent)?.role ?? null;
+      const orig_role = roleOf();
+      try {
+        await c.req('role.set', { entity: ent, role: 'kettle' });
+        if (!(await waitFor(() => roleOf() === 'kettle'))) return 'role not pushed';
+        // The role must not touch what the radio declared: the device type stays.
+        const dev = c.getSnapshot().entities.find((e) => e.id === ent)?.device;
+        if (dev !== target.device) return `device type changed to ${String(dev)}`;
+        await c.req('role.clear', { entity: ent });
+        return (await waitFor(() => roleOf() === null)) ? true : 'role not cleared';
+      } finally {
+        if (orig_role !== null) await c.req('role.set', { entity: ent, role: orig_role });
+        await waitFor(() => roleOf() === orig_role);
+      }
+    });
+    await check('role.set rejects anything but a slug, and unknown or chip entities', async () => {
+      const chip = c.getSnapshot().entities.find((e) => e.device === 'chip');
+      const got = [
+        await code(c.req('role.set', { entity: ent, role: 'Kettle' })),
+        await code(c.req('role.set', { entity: ent, role: 'string lights' })),
+        await code(c.req('role.set', { entity: ent, role: '' })),
+        await code(c.req('role.set', { entity: ent, role: 'christmas_lights_tree' })),
+        await code(c.req('role.set', { entity: ent })),
+        await code(c.req('role.set', { entity: 65000, role: 'lamp' })),
+      ];
+      const want = ['bad_args', 'bad_args', 'bad_args', 'bad_args', 'bad_args', 'not_found'];
+      if (chip !== undefined) {
+        got.push(await code(c.req('role.set', { entity: chip.id, role: 'lamp' })));
+        want.push('not_found');  // a chip is a radio, not an appliance
+      }
+      return JSON.stringify(got) === JSON.stringify(want) ? true : got.join(',');
+    });
     await check('schedule.add returns its index, shows up for everyone, schedule.del removes it', async () => {
       const r = await c.req('schedule.add', { time: '03:33', days: 'weekdays', entity: ent, action: 'off' });
       const idx = r.index as number;

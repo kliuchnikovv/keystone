@@ -134,6 +134,13 @@ export function DevicesScreen({
             return ok;
           }}
           roomOptions={roomChoices(home.entities)}
+          onSetRole={async (role) => {
+            // What the socket is used for lives in the hub next to the name and the
+            // room, so every phone and the web see the same icon.
+            return (
+              (await commands.request(role === null ? 'role.clear' : 'role.set', role === null ? { entity: open.id } : { entity: open.id, role })) !== null
+            );
+          }}
           {...(canIdentifyDevice(home, open)
             ? {
                 onIdentify: async () => (await commands.request('identify', { entity: open.id })) !== null,

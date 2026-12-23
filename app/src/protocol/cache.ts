@@ -149,7 +149,10 @@ function entityOf(v: unknown): Entity | null {
   // The room the hub assigned, or null. An older cache has no such field at all.
   const room = e.room === null || e.room === undefined ? null : str(e.room);
   if (room === null && e.room !== null && e.room !== undefined) return null;
-  return { id, name, room, chip, device, attrs: list(e.attrs).map(attrOf).filter((a): a is Attr => a !== null) };
+  // What the socket is used for, or null. An older cache has no such field either.
+  const role = e.role === null || e.role === undefined ? null : str(e.role);
+  if (role === null && e.role !== null && e.role !== undefined) return null;
+  return { id, name, room, role, chip, device, attrs: list(e.attrs).map(attrOf).filter((a): a is Attr => a !== null) };
 }
 
 function chipOf(v: unknown): Chip | null {

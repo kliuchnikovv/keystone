@@ -6,11 +6,13 @@ import { ActivityIndicator, Pressable, StyleSheet, Text, View } from './kit';
 import { hsvToCss, xyToHsv } from '../model/color';
 import { MAX_NAME_CHARS, nameProblem } from '../model/names';
 import { allRooms, roomOf, stripRoomPrefix } from '../model/rooms';
+import { rolesByGroup } from '../model/roles';
 import { attrLabel, formatValue } from '../model/format';
 import {
   attrOf,
   colorAttr,
-  deviceIcon,
+  entityIcon,
+  entityLabel,
   deviceLabel,
   deviceTitle,
   isKnownOff,
@@ -47,6 +49,9 @@ export interface DeviceSheetProps {
   onSetRoom?(room: string | null): Promise<boolean>;
   /** The rooms the picker offers: the ones in the home, and the ones a name can name. */
   roomOptions?: string[];
+  /** Say what the device is used for ("kettle"), or forget it (null). A plug is not an
+   *  appliance: this is what gives it the right icon. Resolves true when the hub accepted. */
+  onSetRole?(role: string | null): Promise<boolean>;
   /** Zigbee devices only: blink the device so it can be found / take it off the network. */
   onIdentify?(): Promise<boolean>;
   /** Zigbee devices only: push a vendor firmware file to the device. Resolves true when the hub accepted it. */
@@ -73,6 +78,7 @@ export function DeviceSheet({
   onRename,
   onSetRoom,
   roomOptions,
+  onSetRole,
   onIdentify,
   onStartUpdate,
   ota,
@@ -84,6 +90,7 @@ export function DeviceSheet({
   const t = useTheme();
   const [renaming, setRenaming] = useState(false);
   const [changingRoom, setChangingRoom] = useState(false);
+  const [changingRole, setChangingRole] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [confirmingRemove, setConfirmingRemove] = useState(false);
   const sw = primarySwitch(entity);
@@ -114,7 +121,7 @@ export function DeviceSheet({
   return (
     <Sheet visible={visible} title={title} onCancel={onClose}>
       <Text style={[styles.subtitle, { color: t.muted }]}>
-        {[deviceLabel(entity.device), powered ? 'On' : sw ? 'Off' : 'reading', status === 'online' ? null : status]
+        {[entityLabel(entity), powered ? 'On' : sw ? 'Off' : 'reading', status === 'online' ? null : status]
           .filter((part): part is string => part !== null)
           .join(' · ')}
       </Text>
@@ -127,7 +134,7 @@ export function DeviceSheet({
           onPress={() => send(sw.id, !powered)}
           style={[styles.toggle, { borderColor: t.border, backgroundColor: t.fill, opacity: reachable ? 1 : 0.5 }]}
         >
-          <Glyph name={deviceIcon(entity.device)} size={20} color={powered ? t.accent : t.muted} filled={powered} />
+          <Glyph name={entityIcon(entity)} size={20} color={powered ? t.accent : t.muted} filled={powered} />
           <Text style={[styles.toggleText, { color: t.text }]}>{powered ? 'Turn off' : 'Turn on'}</Text>
           {isPending(sw.id) && <ActivityIndicator size="small" color={t.accent} />}
         </Pressable>
@@ -242,6 +249,66 @@ export function DeviceSheet({
         </View>
       )}
 
+      {changingRole && (
+        <View style={[styles.block, { borderTopColor: t.border }]}>
+          <Text style={{ color: t.muted, fontSize: 13, marginBottom: 8 }}>
+            What is plugged in? It changes the icon and the name, nothing else.
+          </Text>
+          {rolesByGroup().map((group) => (
+            <View key={group.group} style={{ marginBottom: 10 }}>
+              <Text style={[styles.groupLabel, { color: t.muted }]}>{group.label}</Text>
+              <View style={styles.roomPicker}>
+                {group.roles.map((role) => {
+                  const current = entity.role === role.slug;
+                  return (
+                    <Pressable
+                      key={role.slug}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: current }}
+                      accessibilityLabel={current ? `${role.label} (what it is now)` : role.label}
+                      onPress={async () => {
+                        if (onSetRole === undefined) return;
+                        const ok = await onSetRole(role.slug);
+                        if (ok) { setChangingRole(false); notify?.(`Now shown as ${role.label.toLowerCase()}`); }
+                      }}
+                      style={[
+                        styles.roleChip,
+                        { borderColor: current ? t.accent : t.border, backgroundColor: current ? t.accentSoft : t.fill },
+                      ]}
+                    >
+                      <Glyph name={role.glyph} size={16} color={current ? t.accent : t.muted} />
+                      <Text style={{ color: current ? t.accent : t.text, fontSize: 13 }}>{role.label}</Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          ))}
+          <View style={styles.roomPicker}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Use the icon of the device type"
+              onPress={async () => {
+                if (onSetRole === undefined) return;
+                const ok = await onSetRole(null);
+                if (ok) { setChangingRole(false); notify?.('Back to the default icon'); }
+              }}
+              style={[styles.roomChip, { borderColor: t.border, backgroundColor: t.fill }]}
+            >
+              <Text style={{ color: t.muted, fontSize: 13 }}>Default icon</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Cancel the appliance change"
+              onPress={() => setChangingRole(false)}
+              style={[styles.roomChip, { borderColor: t.border, backgroundColor: t.fill }]}
+            >
+              <Text style={{ color: t.muted, fontSize: 13 }}>Cancel</Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
+
       <View style={[styles.rows, { borderTopColor: t.border }]}>
         <SheetRow
           label="Rename"
@@ -256,7 +323,16 @@ export function DeviceSheet({
             glyph={<Glyph name="room" size={18} color={t.muted} />}
             onPress={() => setChangingRoom(true)}
           />
-        )}        {onIdentify ? (
+        )}
+        {onSetRole !== undefined && (
+          <SheetRow
+            label="What is this?"
+            a11y={`Say what ${title} is used for`}
+            glyph={<Glyph name={entityIcon(entity)} size={18} color={t.muted} />}
+            onPress={() => setChangingRole(true)}
+          />
+        )}
+        {onIdentify ? (
           <SheetRow
             label="Blink"
             a11y={`Identify ${title}`}
@@ -549,6 +625,11 @@ const styles = StyleSheet.create({
   renameButtons: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 10, flexWrap: 'wrap' },
   roomPicker: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   roomChip: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 6 },
+  roleChip: {
+    flexDirection: 'row', alignItems: 'center', gap: 6,
+    borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 6,
+  },
+  groupLabel: { fontSize: 10.5, letterSpacing: 0.6, textTransform: 'uppercase', marginBottom: 6 },
   stepper: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   modes: { flexDirection: 'row', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end', flex: 1 },
   chipPill: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 9, paddingVertical: 4 },

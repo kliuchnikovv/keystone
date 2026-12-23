@@ -338,6 +338,77 @@ Outcome room_clear(Reg& reg, const Reader& r, int args) {
   return Outcome::done();
 }
 
+// ---- roles -------------------------------------------------------------------------------
+//
+// A role says what a device is *used for*: the socket by the tree is the Christmas
+// lights, the one in the kitchen is the kettle. It changes the icon and the words the
+// app shows and nothing else — `device_type` stays what the radio declared, so the
+// Matter device type does not move and Apple Home keeps the accessory it already has.
+//
+// The hub checks the shape of the slug, not its meaning: the dictionary of appliances
+// lives in the app, which draws the glyphs (see core/entity_roles.hpp). A slug the app
+// does not know simply falls back to the icon of the device type, so a newer app can
+// use a role an older hub never heard of, and the other way round.
+
+/** How long a role slug may be, in bytes (without the terminator). */
+inline constexpr std::size_t kMaxRoleBytes = 15;
+
+/** A role slug: 1..15 of [a-z0-9_], starting with a letter ("string_lights"). Machine-
+ *  readable on purpose — the person sees the app's words for it, not this. */
+inline bool valid_role_slug(const char* s) noexcept {
+  if (s == nullptr) return false;
+  if (!(s[0] >= 'a' && s[0] <= 'z')) return false;
+  std::size_t len = 0;
+  for (const char* p = s; *p != '\0'; ++p) {
+    const char c = *p;
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    if (!ok) return false;
+    if (++len > kMaxRoleBytes) return false;
+  }
+  return len > 0;
+}
+
+template <typename Reg, typename Reader>
+Outcome role_set(Reg& reg, const Reader& r, int args) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  std::int64_t e = 0;
+  if (!detail::get_int(r, args, "entity", e) || e < 0 || e > 0xFFFF) {
+    return Outcome::fail(Err::BadArgs, "entity");
+  }
+  const auto id = static_cast<std::uint16_t>(e);
+  // A chip is a radio, not an appliance: it has no role. A Matter device on the
+  // pseudo-chip does, like any other device.
+  const auto* ent = reg.find(id);
+  if (ent == nullptr || ent->device_type == hubproto::DeviceType::Chip) {
+    return Outcome::fail(Err::NotFound, "no such entity");
+  }
+  char role[kMaxRoleBytes + 2];
+  if (!r.get_string(r.find(args, "role"), role, sizeof(role))) {
+    return Outcome::fail(Err::BadArgs, "role");
+  }
+  if (!valid_role_slug(role)) {
+    return Outcome::fail(Err::BadArgs, "role: up to 15 of a-z, 0-9 and _");
+  }
+  if (!reg.set_role(id, role)) return Outcome::fail(Err::TableFull, "no room for more roles");
+  return Outcome::done();
+}
+
+template <typename Reg, typename Reader>
+Outcome role_clear(Reg& reg, const Reader& r, int args) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  std::int64_t e = 0;
+  if (!detail::get_int(r, args, "entity", e) || e < 0 || e > 0xFFFF) {
+    return Outcome::fail(Err::BadArgs, "entity");
+  }
+  const auto id = static_cast<std::uint16_t>(e);
+  const auto* ent = reg.find(id);
+  if (ent == nullptr || ent->device_type == hubproto::DeviceType::Chip) {
+    return Outcome::fail(Err::NotFound, "no such entity");
+  }
+  reg.clear_role(id);
+  return Outcome::done();
+}
+
 // ---- history -------------------------------------------------------------------------
 
 // `history`: {"before": seq, "limit": n, "entity": id}, every member optional. `before` pages back

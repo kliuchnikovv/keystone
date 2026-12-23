@@ -264,7 +264,7 @@ describe('Rules', () => {
     hub.entities.push({
       id: 0x0f80,
       name: 'My phone',
-      room: null,
+      room: null, role: null,
       chip: 0xfe,
       device: 'phone',
       attrs: [{ id: 0x52, name: 'home', vt: 'bool', flags: ['r', 'rep'], value: true }],
@@ -1025,7 +1025,7 @@ describe('The corners', () => {
   it('a schedule offers only the on/off switch, not another kind of yes/no', () => {
     const entities: Entity[] = [
       ...defaultEntities(),
-      { id: 0x200, name: 'box', room: null, chip: 1, device: 'switch',
+      { id: 0x200, name: 'box', room: null, role: null, chip: 1, device: 'switch',
         attrs: [{ id: 0x02, name: 'door_open', vt: 'bool', flags: ['r', 'w'], value: false }] },
     ];
     render(<AutomationBuilder entities={entities} scenes={[]} hasLocation={false} initial={emptyAutomationDraft('timeOfDay')}

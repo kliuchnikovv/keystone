@@ -87,7 +87,7 @@ a client must treat part 0 as "start over" at any time:
 ```jsonc
 { "type": "snapshot", "part": 0, "last": true,
   "entities": [
-    { "id": 256, "name": "plug1", "room": "Kitchen", "chip": 1, "device": "switch",
+    { "id": 256, "name": "plug1", "room": "Kitchen", "role": "kettle", "chip": 1, "device": "switch",
       "attrs": [
         { "id": 1,  "name": "on_off",    "vt": "bool", "flags": ["r","w","rep"], "value": true },
         { "id": 19, "name": "power_w",   "vt": "u16",  "flags": ["r","rep"],     "value": 3 },
@@ -111,6 +111,17 @@ independent: a room is shared by as many devices as the person likes, it is not
 unique, and it is set by `room.set` (§5) — not by the name. A client that
 finds `room: null` may fall back to the room a name suggests (`kitchen_plug`),
 but the hub never does.
+
+`role` is what the device is **used for** (`null` when the person never said),
+set by `role.set` (§5): a plug is not an appliance, and the socket by the tree is
+the Christmas lights while the one in the kitchen is the kettle. It is a
+machine-readable slug (1..15 of `a-z`, `0-9`, `_`, starting with a letter) and it
+changes only how a client draws and names the device — `device` stays what the
+radio declared, so the Matter device type does not move and a controller keeps the
+accessory it already has. The hub checks the slug's shape, not its meaning: the
+dictionary of appliances and their icons lives in the client (`app/src/model/roles.ts`),
+so a slug the client does not know must read as no role at all — it falls back to
+the icon of `device` instead of showing nothing.
 
 Incremental events (no `id`, pushed as they happen):
 
@@ -172,6 +183,7 @@ so they also update the desired state (reconciler).
 | op | args | notes |
 |---|---|---|
 | `name.set` / `name.clear` | `entity`, `name` | names `[a-z][a-z0-9_]{0,22}` (start with a letter, so never mistaken for a numeric id), unique; chips cannot be named |
+| `role.set` / `role.clear` | `entity`, `role` | what the device is used for: a slug of 1..15 characters, `a-z`, `0-9` and `_`, starting with a letter (`kettle`, `string_lights`); anything else is `bad_args`. It changes the icon and the words a client shows and nothing else — the device type, and with it the Matter device type, stays as declared. Any number of devices may share a role. Kept in NVS (key `ent_roles`, separate from the names and the rooms), so it survives a reboot and a re-pairing. Chips have no role (`not_found`); a Matter device does. `role.clear` takes only `entity`; clearing a device that had no role is `ok` |
 | `room.set` / `room.clear` | `entity`, `room` | where the device lives: up to 15 characters, letters, digits, single spaces and a little punctuation (`- _ . , & ' ( )`), at least one letter, no space at either edge (`bad_args` names the field); the same room may be given to any number of devices, and a device keeps the room it was in when it is renamed. Kept in NVS, so it survives a reboot and a re-pairing. Chips are not devices, so they have no room (`not_found`) — a Matter device does, and it hangs off the pseudo-chip like any other. `room.clear` takes only `entity`; taking a device out of a room it was not in is `ok` |
 | `rule.add` | rule (§6) | `res.result.index`. `then` must be writable (`read_only` otherwise); `when` and `and` may be any attribute, a chip's telemetry included; values are checked against the attribute's type and range |
 | `rule.del` | `index` | later rules shift down |

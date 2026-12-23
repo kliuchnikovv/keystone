@@ -122,7 +122,7 @@ describe('Mid-session disconnect', () => {
     const plug = {
       id: 0x0100,
       name: 'plug1',
-      room: null,
+      room: null, role: null,
       chip: 1,
       device: 'switch' as const,
       attrs: [{ id: 1, name: 'on_off', vt: 'bool' as const, value: true, flags: ['r' as const, 'w' as const] }],
@@ -219,7 +219,7 @@ describe('Mid-session disconnect', () => {
     const sensor = {
       id: 0x0300,
       name: 'Hallway sensor',
-      room: null,
+      room: null, role: null,
       chip: 3,
       device: 'sensor' as const,
       attrs: [

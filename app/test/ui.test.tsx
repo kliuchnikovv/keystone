@@ -159,7 +159,7 @@ describe('Adding, finding and removing devices', () => {
       {
         id: 0x0300,
         name: 'tinfoil',
-        room: null,
+        room: null, role: null,
         chip: 3, // the Matter pseudo-chip: the hub's own commissioner holds it
         device: 'sensor',
         attrs: [{ id: 0x10, name: 'temperature', vt: 'i16', flags: ['r', 'rep'], value: 240 }],

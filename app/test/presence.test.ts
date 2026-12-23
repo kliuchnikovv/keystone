@@ -12,7 +12,7 @@ import {
 const phone = (value: Value | null): Entity => ({
   id: 0x0f80,
   name: 'Anna phone',
-  room: null,
+  room: null, role: null,
   chip: 0xfe,
   device: 'phone',
   attrs: [{ id: 0x52, name: 'home', vt: 'bool', flags: ['r', 'rep'], value } as Attr],

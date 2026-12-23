@@ -8,7 +8,13 @@ export type GlyphName =
   | 'phone'
   | 'home' | 'automation' | 'hub' | 'history' | 'plus' | 'pencil' | 'chevron' | 'back' | 'play' | 'check'
   | 'bolt' | 'chip' | 'signal' | 'eye' | 'eyeOff' | 'battery' | 'humidity' | 'plug'
-  | 'settings' | 'chevronRight' | 'trash' | 'wifi' | 'timer' | 'schedule' | 'rule' | 'scene' | 'room' | 'qr';
+  | 'settings' | 'chevronRight' | 'trash' | 'wifi' | 'timer' | 'schedule' | 'rule' | 'scene' | 'room' | 'qr'
+  // What a socket is used for (src/model/roles.ts): the appliance, not the plug.
+  | 'lamp' | 'stringLights' | 'fan' | 'heater' | 'airConditioner' | 'humidifier' | 'airPurifier'
+  | 'kettle' | 'coffee' | 'fridge' | 'microwave' | 'dishwasher' | 'oven'
+  | 'washer' | 'dryer' | 'iron' | 'vacuum'
+  | 'tv' | 'speaker' | 'console' | 'computer' | 'printer' | 'router'
+  | 'aquarium' | 'pump' | 'boiler' | 'plants' | 'tools';
 
 export interface GlyphProps {
   name: GlyphName;
@@ -315,6 +321,238 @@ function icon(name: GlyphName, c: Stroke, on: Solid): ReactNode {
           <Rect x="14" y="3" width="7" height="7" rx="1" {...c} />
           <Rect x="3" y="14" width="7" height="7" rx="1" {...c} />
           <Path d="M14 14h3v3h-3zM19 19h2v2h-2z" {...on} />
+        </>
+      );
+
+    /* ---- what a socket is used for (src/model/roles.ts) ---- */
+    case 'lamp':
+      return (
+        <>
+          {/* a trapeze shade over a stem and a foot: a floor or table lamp */}
+          <Path d="M5.5 11 9 3.5h6L18.5 11Z" {...on} />
+          <Path d="M12 11v8" {...c} />
+          <Path d="M8 19.5h8" {...c} />
+        </>
+      );
+    case 'stringLights':
+      return (
+        <>
+          {/* a wire with three bulbs hanging off it on short leads */}
+          <Path d="M2.5 6.5h19" {...c} />
+          <Path d="M6 6.5v2.6M12 6.5v2.6M18 6.5v2.6" {...c} />
+          <Path d="M4.2 9.1h3.6c0 3.4-1.1 5.1-1.8 5.1s-1.8-1.7-1.8-5.1Z" {...on} />
+          <Path d="M10.2 9.1h3.6c0 3.4-1.1 5.1-1.8 5.1s-1.8-1.7-1.8-5.1Z" {...on} />
+          <Path d="M16.2 9.1h3.6c0 3.4-1.1 5.1-1.8 5.1s-1.8-1.7-1.8-5.1Z" {...on} />
+        </>
+      );
+    case 'fan':
+      return (
+        <>
+          <Path d="M10.8 16.4a6.1 6.1 0 0 1-8.6-7l5.4 1.45a6.1 6.1 0 0 1 7-8.62l-1.45 5.41a6.1 6.1 0 0 1 8.62 7l-5.41-1.45a6.1 6.1 0 0 1-7 8.62Z" {...on} />
+          <Circle cx="12" cy="12" r="2" {...c} />
+        </>
+      );
+    case 'heater':
+      return (
+        <>
+          <Rect x="3" y="7" width="18" height="12" rx="2" {...on} />
+          <Path d="M8 7v12M12 7v12M16 7v12" {...c} />
+          <Path d="M6 3.5c0 1 1 1.2 1 2.5M11 3.5c0 1 1 1.2 1 2.5M16 3.5c0 1 1 1.2 1 2.5" {...c} />
+        </>
+      );
+    case 'airConditioner':
+      return (
+        <>
+          <Rect x="2" y="4" width="20" height="8" rx="2" {...on} />
+          <Path d="M6 9h12" {...c} />
+          <Path d="M7 15c0 2 2 2 2 4M12 15c0 2 2 2 2 4M17 15c0 2 2 2 2 4" {...c} />
+        </>
+      );
+    case 'humidifier':
+      return (
+        <>
+          <Path d="M7 11h10v8a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-8Z" {...on} />
+          <Path d="M9.5 8.5c0-2 2.5-2.5 2.5-5.5M15 8.5c0-1.6-1.5-2-1.5-3.5" {...c} />
+        </>
+      );
+    case 'airPurifier':
+      return (
+        <>
+          <Rect x="5" y="3" width="14" height="18" rx="3" {...on} />
+          <Circle cx="12" cy="10" r="3" {...c} />
+          <Path d="M9 17h6" {...c} />
+        </>
+      );
+    case 'kettle':
+      return (
+        <>
+          {/* a rounded body, a lid with a knob, and a spout */}
+          <Path d="M7.5 21a9 9 0 0 1 0-9h9a9 9 0 0 1 0 9Z" {...on} />
+          <Path d="M10 12V9.5h4V12" {...c} />
+          <Path d="M12 9.5V7.6" {...c} />
+          <Path d="m16.9 13.6 3.6-1.6.4 2.6-3.6 1.3" {...c} />
+        </>
+      );
+    case 'coffee':
+      return (
+        <>
+          <Path d="M4 9h12v6a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4V9Z" {...on} />
+          <Path d="M16 11h2a2 2 0 0 1 0 4h-2" {...c} />
+          <Path d="M8 2.5v3M12 2.5v3" {...c} />
+        </>
+      );
+    case 'fridge':
+      return (
+        <>
+          <Rect x="6" y="2" width="12" height="20" rx="2" {...on} />
+          <Path d="M6 10h12" {...c} />
+          <Path d="M9 5.5v2.5M9 12.5v3" {...c} />
+        </>
+      );
+    case 'microwave':
+      return (
+        <>
+          <Rect x="2" y="5" width="20" height="14" rx="2" {...on} />
+          <Rect x="5" y="8" width="10" height="8" rx="1" {...c} />
+          <Path d="M18.5 9v6" {...c} />
+        </>
+      );
+    case 'dishwasher':
+      return (
+        <>
+          <Rect x="4" y="2" width="16" height="20" rx="2" {...on} />
+          <Path d="M4 7h16" {...c} />
+          <Circle cx="12" cy="14" r="4" {...c} />
+        </>
+      );
+    case 'oven':
+      return (
+        <>
+          <Rect x="3" y="3" width="18" height="18" rx="2" {...on} />
+          <Path d="M3 9h18" {...c} />
+          <Circle cx="7" cy="6" r="1" {...c} />
+          <Circle cx="11" cy="6" r="1" {...c} />
+          <Path d="M8 15h8" {...c} />
+        </>
+      );
+    case 'washer':
+      return (
+        <>
+          <Rect x="4" y="2" width="16" height="20" rx="2" {...on} />
+          <Circle cx="12" cy="14" r="4.5" {...c} />
+          <Circle cx="8" cy="6" r="1" {...c} />
+          <Circle cx="16" cy="6" r="1" {...c} />
+        </>
+      );
+    case 'dryer':
+      return (
+        <>
+          <Rect x="4" y="2" width="16" height="20" rx="2" {...on} />
+          <Circle cx="12" cy="14" r="4.5" {...c} />
+          <Path d="M10 12.5c1.5 1 2.5 2.5 4 3.5" {...c} />
+          <Circle cx="8" cy="6" r="1" {...c} />
+        </>
+      );
+    case 'iron':
+      return (
+        <>
+          <Path d="M3 16h13a5 5 0 0 0 5-5H8a5 5 0 0 0-5 5Z" {...on} />
+          <Path d="M3 19h18" {...c} />
+          <Path d="M11 11V8h7" {...c} />
+        </>
+      );
+    case 'vacuum':
+      return (
+        <>
+          <Circle cx="12" cy="13" r="8" {...on} />
+          <Circle cx="12" cy="13" r="2.5" {...c} />
+          <Path d="M8 5.8 9.5 8.5" {...c} />
+        </>
+      );
+    case 'tv':
+      return (
+        <>
+          <Rect x="2" y="4" width="20" height="13" rx="2" {...on} />
+          <Path d="M8 21h8M12 17v4" {...c} />
+        </>
+      );
+    case 'speaker':
+      return (
+        <>
+          <Rect x="6" y="2" width="12" height="20" rx="2" {...on} />
+          <Circle cx="12" cy="15" r="3.2" {...c} />
+          <Circle cx="12" cy="7" r="1.2" {...c} />
+        </>
+      );
+    case 'console':
+      return (
+        <>
+          <Path d="M7 8h10a5 5 0 0 1 4.6 7l-1 2.3a2 2 0 0 1-3.3.6L15 16H9l-2.3 1.9a2 2 0 0 1-3.3-.6l-1-2.3A5 5 0 0 1 7 8Z" {...on} />
+          <Path d="M7.5 11.5v2M6.5 12.5h2" {...c} />
+          <Circle cx="16.5" cy="12.5" r="1" {...c} />
+        </>
+      );
+    case 'computer':
+      return (
+        <>
+          <Rect x="3" y="4" width="18" height="12" rx="2" {...on} />
+          <Path d="M2 19h20" {...c} />
+        </>
+      );
+    case 'printer':
+      return (
+        <>
+          <Path d="M7 8V3h10v5" {...c} />
+          <Rect x="3" y="8" width="18" height="8" rx="2" {...on} />
+          <Path d="M7 13h10v8H7z" {...c} />
+        </>
+      );
+    case 'router':
+      return (
+        <>
+          <Rect x="3" y="13" width="18" height="7" rx="2" {...on} />
+          <Path d="M7 16.5h.01M11 16.5h.01" {...c} />
+          <Path d="M8 9.5 12 5.5l4 4" {...c} />
+        </>
+      );
+    case 'aquarium':
+      return (
+        <>
+          <Rect x="2" y="5" width="20" height="14" rx="2" {...on} />
+          <Path d="M6 14c2-2 5-2 7 0" {...c} />
+          <Path d="M14 10.5c1.5-1.5 3-1.5 4 0-1 1.5-2.5 1.5-4 0Z" {...c} />
+        </>
+      );
+    case 'pump':
+      return (
+        <>
+          <Circle cx="10" cy="14" r="6" {...on} />
+          <Path d="M10 8V4h6v4" {...c} />
+          <Path d="M16 14h5" {...c} />
+        </>
+      );
+    case 'boiler':
+      return (
+        <>
+          <Rect x="6" y="3" width="12" height="14" rx="3" {...on} />
+          <Path d="M9 17v4M15 17v4" {...c} />
+          <Path d="M9 8h6" {...c} />
+        </>
+      );
+    case 'plants':
+      return (
+        <>
+          <Path d="M12 20v-7" {...c} />
+          <Path d="M12 13c-4 0-6-2-6-6 4 0 6 2 6 6Z" {...on} />
+          <Path d="M12 13c0-3 2-5 5-5 0 3-2 5-5 5Z" {...on} />
+          <Path d="M8 20.5h8" {...c} />
+        </>
+      );
+    case 'tools':
+      return (
+        <>
+          <Path d="M14.5 3a4.5 4.5 0 0 0-4 6.6L3 17v4h4l7.4-7.5A4.5 4.5 0 1 0 14.5 3Z" {...on} />
+          <Circle cx="16" cy="7.5" r="1.3" {...c} />
         </>
       );
   }

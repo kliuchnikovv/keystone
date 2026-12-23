@@ -838,7 +838,7 @@ describe('the cached state', () => {
       {
         id: 0x0100,
         name: 'plug1',
-        room: 'Kitchen',
+        room: 'Kitchen', role: null,
         chip: 1,
         device: 'switch',
         attrs: [{ id: 0x01, name: 'on_off', vt: 'bool' as const, flags: ['r' as const, 'w' as const], value: true }],

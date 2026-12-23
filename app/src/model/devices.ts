@@ -1,6 +1,7 @@
 // Presenting entities as devices: titles, glyphs, which attribute is the main switch.
 import type { GlyphName } from '../ui/Glyph';
 import { brightnessPercent, formatValue } from './format';
+import { roleDef } from './roles';
 import type { Attr, DeviceOtaPhase, DeviceOtaStatus, Entity } from '../protocol/messages';
 import type { HomeState } from '../protocol/store';
 
@@ -39,8 +40,20 @@ export function deviceLabel(device: string): string {
 export function deviceIcon(device: string): GlyphName {
   return DEVICE_GLYPHS[device] ?? 'chip';
 }
+
+// What a device is *used for* wins over what the radio says it *is*: a plug the
+// person called a kettle is drawn and named as a kettle, while `device` (and with
+// it the Matter device type) stays a switch. A role this app does not know reads
+// as no role at all, so an older app paired with a newer hub still draws something.
+export function entityIcon(e: Entity): GlyphName {
+  return roleDef(e.role)?.glyph ?? deviceIcon(e.device);
+}
+export function entityLabel(e: Entity): string {
+  return roleDef(e.role)?.label ?? deviceLabel(e.device);
+}
+
 export function deviceTitle(e: Entity): string {
-  return e.name ?? `${deviceLabel(e.device)} ${hexId(e.id)}`;
+  return e.name ?? `${entityLabel(e)} ${hexId(e.id)}`;
 }
 
 /** The writable on/off attribute, if the device has one: it becomes the card's switch. */

@@ -8,7 +8,7 @@
 // finger stays, it lights up — that is the app counting the long press.
 import { useEffect, useRef, useState } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from './kit';
-import { attrOf, deviceIcon, deviceTitle, primarySwitch } from '../model/devices';
+import { attrOf, deviceTitle, entityIcon, primarySwitch } from '../model/devices';
 import { cToF } from '../model/temperature';
 import { stripRoomPrefix } from '../model/rooms';
 import type { Entity } from '../protocol/messages';
@@ -130,7 +130,7 @@ export function DeviceWidget({
       accessibilityLabel={`${title} is ${spoken}`}
       style={[styles.tile, { backgroundColor: lit ? t.accent : t.fill }]}
     >
-      <Glyph name={deviceIcon(entity.device)} size={21} color={lit ? t.onAccent : t.muted} filled={on} />
+      <Glyph name={entityIcon(entity)} size={21} color={lit ? t.onAccent : t.muted} filled={on} />
     </View>
   );
 

@@ -13,6 +13,7 @@ const attr = (id: number, name: string, vt: Attr['vt'], value: Attr['value'], fl
 });
 
 const entity = (id: number, device: string, name: string, attrs: Attr[], room: string | null = null): Entity => ({
+  role: null,
   id,
   name,
   room,

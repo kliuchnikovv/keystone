@@ -124,7 +124,7 @@ describe('devices', () => {
     expect(s.text(3000)).toBe('3000 K');
   });
   it('named devices come first, alphabetically; unnamed by id', () => {
-    const named = (id: number, name: string | null): Entity => ({ id, name, room: null, chip: 1, device: 'switch', attrs: [] });
+    const named = (id: number, name: string | null): Entity => ({ id, name, room: null, role: null, chip: 1, device: 'switch', attrs: [] });
     const sorted = sortedDevices([named(9, null), named(3, 'zeta'), named(5, null), named(4, 'alpha')]);
     expect(sorted.map((e) => e.id)).toEqual([4, 3, 5, 9]);
   });
@@ -194,9 +194,9 @@ describe('the room as a button grid', () => {
     flags,
   });
   const w: Attr['flags'] = ['r', 'w', 'rep'];
-  const plug: Entity = { id: 0x100, name: 'plug1', room: null, chip: 1, device: 'switch', attrs: [attr(1, 'on_off', 'bool', true, w), attr(0x13, 'power_w', 'u16', 24)] };
-  const lamp: Entity = { id: 0x101, name: 'lamp', room: null, chip: 1, device: 'light', attrs: [attr(1, 'on_off', 'bool', false, w), attr(2, 'brightness', 'u8', 128)] };
-  const sensor: Entity = { id: 0x102, name: null, room: null, chip: 1, device: 'occupancy', attrs: [attr(0x50, 'occupied', 'bool', true)] };
+  const plug: Entity = { id: 0x100, name: 'plug1', room: null, role: null, chip: 1, device: 'switch', attrs: [attr(1, 'on_off', 'bool', true, w), attr(0x13, 'power_w', 'u16', 24)] };
+  const lamp: Entity = { id: 0x101, name: 'lamp', room: null, role: null, chip: 1, device: 'light', attrs: [attr(1, 'on_off', 'bool', false, w), attr(2, 'brightness', 'u8', 128)] };
+  const sensor: Entity = { id: 0x102, name: null, room: null, role: null, chip: 1, device: 'occupancy', attrs: [attr(0x50, 'occupied', 'bool', true)] };
 
   it('the summary counts what is on and what it draws', () => {
     expect(roomSummary([plug, lamp, sensor])).toEqual({ on: 1, total: 2, watts: 24 });
@@ -211,7 +211,7 @@ describe('the room as a button grid', () => {
     const climate: Entity = {
       id: 0x103,
       name: 'climate',
-      room: null,
+      room: null, role: null,
       chip: 1,
       device: 'sensor',
       attrs: [attr(0x10, 'temperature', 'i16', 215), attr(0x11, 'humidity', 'u16', 480), attr(0x12, 'illuminance', 'u16', 320)],

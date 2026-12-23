@@ -18,6 +18,23 @@ function liveState() {
 }
 
 describe('the cache format', () => {
+  it('remembers what each socket is used for', () => {
+    const s = liveState();
+    s.entities[0]!.role = 'kettle';
+    const back = decodeCache(encodeCache(s, URL, 1700000000000));
+    expect(back!.entities[0]!.role).toBe('kettle');
+  });
+
+  it('reads a cache written before roles existed', () => {
+    const s = liveState();
+    const text = encodeCache(s, URL, 1700000000000);
+    const raw = JSON.parse(text) as { entities: Record<string, unknown>[] };
+    for (const e of raw.entities) delete e.role;
+    const back = decodeCache(JSON.stringify(raw));
+    expect(back).not.toBeNull();
+    expect(back!.entities[0]!.role).toBeNull();
+  });
+
   it('keeps the whole home and reads it back', () => {
     const s = liveState();
     const text = encodeCache(s, URL, 1700000000000);

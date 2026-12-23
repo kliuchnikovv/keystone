@@ -18,7 +18,7 @@ const attr = (id: number, name: string, vt: Attr['vt'], value: Attr['value'], fl
   value,
   flags,
 });
-const entity = (device: string, name: string, attrs: Attr[]): Entity => ({ id: 0x200, name, room: null, chip: 1, device, attrs });
+const entity = (device: string, name: string, attrs: Attr[]): Entity => ({ id: 0x200, name, room: null, role: null, chip: 1, device, attrs });
 
 function sheet(e: Entity, onSet = vi.fn()) {
   render(
@@ -149,5 +149,67 @@ describe('device sheet', () => {
     expect(screen.queryByText('Idle')).toBeNull();
     expect(screen.getByText('This button has no settings here — it can trigger rules.')).toBeTruthy();
     expect(screen.getByText('90 %')).toBeTruthy();
+  });
+});
+
+describe('saying what is plugged in', () => {
+  function sheetWithRole(e: Entity, onSetRole = vi.fn(async () => true)) {
+    render(
+      <DeviceSheet
+        entity={e}
+        status="online"
+        reachable
+        visible
+        isPending={() => false}
+        onSet={() => {}}
+        onClose={() => {}}
+        onRename={async () => true}
+        onSetRole={onSetRole}
+      />,
+    );
+    return onSetRole;
+  }
+
+  it('offers the question and sends the slug the person picked', async () => {
+    const plug: Entity = { id: 0x100, name: 'Table', room: null, role: null, chip: 1, device: 'switch', attrs: [] };
+    const onSetRole = sheetWithRole(plug);
+
+    fireEvent.click(screen.getByLabelText('Say what Table is used for'));
+    fireEvent.click(screen.getByLabelText('String lights'));
+    expect(onSetRole).toHaveBeenCalledWith('string_lights');
+  });
+
+  it('marks what the device is now, and can go back to the default icon', async () => {
+    const plug: Entity = { id: 0x100, name: 'Table', room: null, role: 'kettle', chip: 1, device: 'switch', attrs: [] };
+    const onSetRole = sheetWithRole(plug);
+
+    fireEvent.click(screen.getByLabelText('Say what Table is used for'));
+    expect(screen.getByLabelText('Kettle (what it is now)')).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('Use the icon of the device type'));
+    expect(onSetRole).toHaveBeenCalledWith(null);
+  });
+
+  it('says what the device is used for instead of its device type', () => {
+    const plug: Entity = { id: 0x100, name: 'Table', room: null, role: 'kettle', chip: 1, device: 'switch', attrs: [] };
+    sheetWithRole(plug);
+    // The subtitle reads "Kettle · …", not "Plug · …".
+    expect(screen.getByText(/^Kettle · /)).toBeTruthy();
+  });
+
+  it('does not offer the question when the hub cannot answer it', () => {
+    const plug: Entity = { id: 0x100, name: 'Table', room: null, role: null, chip: 1, device: 'switch', attrs: [] };
+    render(
+      <DeviceSheet
+        entity={plug}
+        status="online"
+        reachable
+        visible
+        isPending={() => false}
+        onSet={() => {}}
+        onClose={() => {}}
+        onRename={async () => true}
+      />,
+    );
+    expect(screen.queryByLabelText('Say what Table is used for')).toBeNull();
   });
 });

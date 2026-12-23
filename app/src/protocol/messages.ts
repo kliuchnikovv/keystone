@@ -24,6 +24,10 @@ export interface Entity {
   name: string | null;
   /** The room the person put the device in, or null. */
   room: string | null;
+  /** What the device is used for ("kettle", "string_lights"), or null. It only
+   *  changes the icon and the words; `device` stays what the radio declared, and
+   *  a slug this app does not know (src/model/roles.ts) reads as no role. */
+  role: string | null;
   chip: number;
   device: string;
   attrs: Attr[];

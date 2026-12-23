@@ -73,6 +73,11 @@ the WebSocket+JSON protocol in [../docs/app-protocol.md](../docs/app-protocol.md
 - `src/model/names.ts` — the rules for a human-readable device name (up to 15 characters,
   spaces and Cyrillic allowed, nothing that looks like an id); `src/model/rooms.ts` — the room
   a device belongs to, taken from the beginning of its name.
+- `src/model/roles.ts` — what a socket is *used for* (a plug is not an appliance: the one by
+  the tree is the Christmas lights, the one in the kitchen is the kettle). The hub stores the
+  slug the person picked; the words and the glyph live here, so a new appliance is an app
+  release. A slug this build does not know reads as no role at all — the device keeps the icon
+  of its device type. Picked in the device sheet under "What is this?".
 - `src/ui/theme.tsx` — the theme: three palettes (`sandstone` — follows the phone's light/dark,
   `ember` — the dark glass look, `paper` — the always-light look of the remote-access mock: cream
   page, white cards with a hairline, terracotta, green for what works) and the spacing/radius

@@ -501,6 +501,14 @@ WebSocket itself and sends `presence.report`.
 
 ## What a plug is *for* — a role the person picks (icon and words)
 
+> **Status: built (not on hardware yet).** The hub stores a role per entity
+> (`core/entity_roles.hpp`, NVS key `ent_roles`), `role.set` / `role.clear` are in
+> the app protocol and the console (`role`), and the app draws the appliance from a
+> dictionary of 31 roles and 28 new glyphs. **One decision changed on the way:** the
+> role is a **slug** (`string_lights`), not an enum — see "What it costs" below. What
+> is still open is the Matter device type, the suggestion from the name, and whether
+> the dictionary should ever take free text.
+
 **Question:** a plug is not an appliance. In a real home the socket in the
 corner *is* the Christmas lights, the one by the bed *is* a lamp, the one in
 the kitchen *is* the kettle. The hub only ever learns "On/Off + metering ⇒
@@ -523,10 +531,17 @@ confused.
 
 ### What it costs
 
-- `core/include/core/entity_roles.hpp` — a new fixed-capacity table modelled
-  on `EntityRooms`, but holding **one byte per entity** (an enum from a fixed
-  dictionary), not free text: an unknown string would have no icon to draw.
-  NVS key `ent_roles`, blob v1, bounded all-or-nothing load, host tests.
+- `core/include/core/entity_roles.hpp` — a new fixed-capacity table modelled on
+  `EntityRooms`. **Built with a 16-byte slug per entity, not the enum this section
+  first proposed.** The enum would have put the dictionary of appliances in two
+  places — the firmware and the app — and every new icon would then need a hub
+  reflash and both halves kept in step; this project has been bitten by exactly that
+  kind of drift before (chip ids, frame formats). With a slug the hub checks the
+  *shape* (1..15 of `a-z`, `0-9`, `_`) and never the meaning, so a new appliance is
+  an app release, and a slug the app does not know falls back to the icon of the
+  device type instead of showing nothing. The cost is 18 bytes per entity in NVS
+  instead of 1 (64 entities = 1.2 KB). NVS key `ent_roles`, blob v1, bounded
+  all-or-nothing load, host tests.
 - `core/include/core/app_requests.hpp` — `role.set {entity, role}` /
   `role.clear {entity}`, validated against the dictionary; `not_found` for a
   chip entity, same as `name.set` and `room.set`.
@@ -568,15 +583,19 @@ changes for a home that never opens the sheet.
   and automations the person set up there (this already happened once — see
   CLAUDE.md § "A plug is a plug, not a lamp"). If we do it at all, it must be
   an explicit, warned-about action, not a side effect of picking an icon.
-- **Fixed dictionary or free text?** A dictionary gives an icon and
-  translatable words; free text gives everyone's edge case. A middle road:
-  dictionary for the icon, the device *name* for everything else.
-- **Not only plugs.** An in-wall relay, a dimmer behind a sconce and a generic
-  switch have the same problem; the field should be on every entity, not on
-  `switch` alone.
+- **Fixed dictionary or free text?** Built as a dictionary in the app (the hub
+  takes any well-formed slug, so the dictionary can grow without touching the
+  firmware). Free text would give everyone's edge case but has no icon to draw;
+  the middle road stands: dictionary for the icon, the device *name* for the rest.
+- **Not only plugs.** Built on every entity, not on `switch` alone: an in-wall
+  relay, a dimmer behind a sconce and a Matter device all take a role (a chip does
+  not — it is a radio, not an appliance).
 - **Guessing from the name.** "christmas lights" or "kettle" in the device name
   could pre-select the role when the sheet opens — a suggestion the person
   confirms, never a silent decision.
-- **Icon drawing cost.** ~30 new glyphs is the bulk of the work, not the
-  protocol. They must read at 36 px in both palettes and stay in one visual
-  family with the existing 21.
+- **Icon drawing cost.** 28 new glyphs are drawn (`app/src/ui/Glyph.tsx`), in the
+  same 24×24 lucide geometry as the existing ones; `night_light`, `charger` and
+  `socket` reuse glyphs that were already there. **Not yet checked by eye at 36 px
+  in both palettes**, and not exported into `docs/design/` — the icon sprite of the
+  spec (`docs/design/icons/build-icons.mjs`) and `docs/design-brief.md` still show
+  the old set.

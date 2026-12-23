@@ -92,7 +92,7 @@ export function defaultEntities(): Entity[] {
     {
       id: DEVICE_FIRST_ENTITY,
       name: 'plug1',
-      room: null,
+      room: null, role: null,
       chip: 1,
       device: 'switch',
       attrs: [
@@ -104,7 +104,7 @@ export function defaultEntities(): Entity[] {
     {
       id: DEVICE_FIRST_ENTITY + 1,
       name: 'lamp',
-      room: null,
+      room: null, role: null,
       chip: 1,
       device: 'light',
       attrs: [
@@ -115,7 +115,7 @@ export function defaultEntities(): Entity[] {
     {
       id: DEVICE_FIRST_ENTITY + 2,
       name: null,
-      room: null,
+      room: null, role: null,
       chip: 1,
       device: 'occupancy',
       attrs: [attr(0x50, 'occupied', 'bool', ['r', 'rep'], false)],
@@ -123,7 +123,7 @@ export function defaultEntities(): Entity[] {
     {
       id: DEVICE_FIRST_ENTITY + 3,
       name: 'Climate',
-      room: 'Bedroom',
+      room: 'Bedroom', role: null,
       chip: 1,
       device: 'sensor',
       attrs: [
@@ -279,7 +279,7 @@ export class MockHub {
   /** A device joining while the network is open: it appears in every client's list. */
   simulateJoin(id: number, name: string | null = null): void {
     this.entities.push({
-      id, name, room: null, chip: 1, device: 'switch',
+      id, name, room: null, role: null, chip: 1, device: 'switch',
       attrs: [attr(0x01, 'on_off', 'bool', ['r', 'w', 'rep'], false)],
     });
     this.resync();
@@ -475,7 +475,7 @@ export class MockHub {
       this.entities.push({
         id: 0x0200 + i,
         name: null,
-        room: null,
+        room: null, role: null,
         chip: 1,
         device: 'switch',
         attrs: [attr(0x01, 'on_off', 'bool', ['r', 'w', 'rep'], false)],
@@ -564,6 +564,28 @@ export class MockHub {
         const e = this.entities.find((x) => x.id === args.entity);
         if (!e) return no('not_found', 'entity');
         e.room = null;
+        this.broadcast({ type: 'entity', op: 'add', entity: e });
+        return ok();
+      }
+      case 'role.set': {
+        if (typeof args.entity !== 'number') return no('bad_args', 'entity');
+        const e = this.entities.find((x) => x.id === args.entity);
+        if (!e) return no('not_found', 'entity');
+        if (typeof args.role !== 'string') return no('bad_args', 'role');
+        // The hub's rule (`valid_role_slug`): 1..15 of a-z, 0-9 and _, starting with
+        // a letter. It checks the shape, not the meaning: the app holds the dictionary.
+        if (!/^[a-z][a-z0-9_]{0,14}$/.test(args.role)) {
+          return no('bad_args', 'role: up to 15 of a-z, 0-9 and _');
+        }
+        e.role = args.role;
+        this.broadcast({ type: 'entity', op: 'add', entity: e });
+        return ok();
+      }
+      case 'role.clear': {
+        if (typeof args.entity !== 'number') return no('bad_args', 'entity');
+        const e = this.entities.find((x) => x.id === args.entity);
+        if (!e) return no('not_found', 'entity');
+        e.role = null;
         this.broadcast({ type: 'entity', op: 'add', entity: e });
         return ok();
       }
@@ -773,7 +795,7 @@ export class MockHub {
           const phoneEntity: Entity = {
             id: entity,
             name,
-            room: null,
+            room: null, role: null,
             chip: 0xfe,
             device: 'phone',
             attrs: [attr(0x52, 'home', 'bool', ['r', 'rep'], home)],
