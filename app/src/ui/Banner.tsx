@@ -20,8 +20,7 @@ export function connectionNotice(s: HomeState): { text: string; tone: 'warn' | '
       // On the initial load we show the last known state instead of a banner.
       return null;
     case 'reconnecting':
-      // No banner while reconnecting: the last known state stays on screen.
-      return null;
+      return { text: `Reconnecting to hub${staleNote(s)}`, tone: 'warn' };
     case 'unauthorized':
       return { text: 'Authentication failed', tone: 'bad' };
     case 'incompatible':
@@ -81,27 +80,39 @@ export function Banner({ state, url, action }: { state: HomeState; url?: string;
   if (!n) return null;
   const hint = url ? secureHint(url, state) : null;
   return (
-    <View accessibilityRole="alert" style={[styles.banner, { backgroundColor: n.tone === 'bad' ? t.bad : t.warn }]}>
-      <Text style={styles.text}>{n.text}</Text>
+    <View
+      accessibilityRole="alert"
+      style={[
+        styles.banner,
+        { backgroundColor: n.tone === 'bad' ? t.bad : t.warn },
+        Platform.OS === 'ios'
+          ? { shadowColor: '#000', shadowOpacity: 0.16, shadowRadius: 12, shadowOffset: { width: 0, height: 4 } }
+          : { elevation: 4 },
+      ]}
+    >
+      <View style={styles.row}>
+        <Text style={styles.text}>{n.text}</Text>
+        {action ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={action.label}
+            onPress={action.onPress}
+            style={styles.action}
+          >
+            <Text style={styles.actionText}>{action.label}</Text>
+          </Pressable>
+        ) : null}
+      </View>
       {hint ? <Text style={styles.hint}>{hint}</Text> : null}
-      {action ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={action.label}
-          onPress={action.onPress}
-          style={styles.action}
-        >
-          <Text style={styles.actionText}>{action.label}</Text>
-        </Pressable>
-      ) : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  banner: { paddingVertical: 8, paddingHorizontal: 14 },
-  text: { color: '#fff', fontWeight: '600', textAlign: 'center' },
-  hint: { color: '#fff', textAlign: 'center', fontSize: 12, marginTop: 3 },
-  action: { alignSelf: 'center', marginTop: 8, paddingHorizontal: 14, paddingVertical: 6, borderRadius: 999, borderWidth: 1, borderColor: '#fff' },
-  actionText: { color: '#fff', fontWeight: '600', fontSize: 13 },
+  banner: { borderRadius: 16, paddingVertical: 10, paddingHorizontal: 14 },
+  row: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
+  text: { color: '#fff', fontWeight: '600', fontSize: 13, flex: 1 },
+  hint: { color: '#fff', fontSize: 12, marginTop: 4, opacity: 0.92 },
+  action: { paddingHorizontal: 12, paddingVertical: 5, borderRadius: 999, borderWidth: 1, borderColor: 'rgba(255,255,255,0.75)' },
+  actionText: { color: '#fff', fontWeight: '600', fontSize: 12 },
 });

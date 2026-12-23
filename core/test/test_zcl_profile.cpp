@@ -46,6 +46,16 @@ TEST_CASE("an IKEA plug that also reports a Level cluster is still a plug") {
   CHECK((p.caps & kCapLevel) == 0);
 }
 
+TEST_CASE("an unmetered IKEA TRETAKT plug with Level cluster is a plug when app_device_id says plug") {
+  // TRETAKT has On/Off + Level without metering, but its ZLL/ZHA device_id is 0x010A (On/Off Plug-in Unit).
+  const std::uint16_t in[] = {0x0000, 0x0006, 0x0008};
+  const auto p = classify(in, 3, nullptr, 0, 0x010A);
+  REQUIRE(p.valid);
+  CHECK(p.type == DeviceType::Switch);
+  CHECK(ids(p) == std::vector<std::uint8_t>{A::kOnOff});
+  CHECK((p.caps & kCapLevel) == 0);
+}
+
 TEST_CASE("a lamp without metering stays a dimmable light") {
   const auto p = classify_in({0x0000, 0x0006, 0x0008});
   REQUIRE(p.valid);

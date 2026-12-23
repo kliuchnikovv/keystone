@@ -24,8 +24,7 @@ function renderSettings(over: Partial<Parameters<typeof SettingsScreen>[0]> = {}
     mode: 'light' as const,
     onOpenHub: vi.fn(),
     onOpenHistory: vi.fn(),
-    onOpenWifi: vi.fn(),
-    onOpenRemoteAccess: vi.fn(),
+    onOpenNetwork: vi.fn(),
     onOpenFirmware: vi.fn(),
     onOpenLocation: vi.fn(),
     onOpenDisplay: vi.fn(),
@@ -43,12 +42,11 @@ describe('the settings screen', () => {
     expect(screen.getByText(/Connected · firmware 1.6/)).toBeTruthy();
   });
 
-  it('lists the hub, history, wifi and remote access', () => {
+  it('lists the hub, history and network', () => {
     renderSettings();
     expect(screen.getByLabelText('Hub & health')).toBeTruthy();
     expect(screen.getByLabelText('History')).toBeTruthy();
-    expect(screen.getByLabelText('Wi-Fi')).toBeTruthy();
-    expect(screen.getByLabelText('Remote access')).toBeTruthy();
+    expect(screen.getByLabelText('Network')).toBeTruthy();
     expect(screen.getByLabelText('Display')).toBeTruthy();
     expect(screen.getByLabelText('Plugins')).toBeTruthy();
   });
@@ -76,8 +74,7 @@ describe('the settings screen', () => {
     const doors: [string, keyof typeof props][] = [
       ['Hub & health', 'onOpenHub'],
       ['History', 'onOpenHistory'],
-      ['Wi-Fi', 'onOpenWifi'],
-      ['Remote access', 'onOpenRemoteAccess'],
+      ['Network', 'onOpenNetwork'],
       ['Firmware updates', 'onOpenFirmware'],
       ['Location', 'onOpenLocation'],
     ];

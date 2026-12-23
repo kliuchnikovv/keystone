@@ -48,6 +48,7 @@ struct HubInfo {
   const char* mac = "";       // "AA:BB:CC:DD:EE:FF"
   const char* name = "";      // "Keystone-EEFF" — same SSID the AP uses
   const char* fp = "";        // SHA-256 of the TLS cert, "AA:BB:...", or empty
+  const char* ssid = "";      // Current Wi-Fi SSID if already connected, or empty
 };
 
 /** One row in a `wifi_scan` NOTIFY. `rssi` in dBm, usually negative. `sec` is one of
@@ -68,8 +69,9 @@ inline std::size_t write_info(const HubInfo& i, char* buf, std::size_t cap) noex
       .kv("fw", i.fw != nullptr ? i.fw : "")
       .kv("mac", i.mac != nullptr ? i.mac : "")
       .kv("name", i.name != nullptr ? i.name : "")
-      .kv("fp", i.fp != nullptr ? i.fp : "")
-      .end_object();
+      .kv("fp", i.fp != nullptr ? i.fp : "");
+  if (i.ssid != nullptr && i.ssid[0] != '\0') w.kv("ssid", i.ssid);
+  w.end_object();
   return w.ok() ? w.size() : 0;
 }
 
@@ -156,23 +158,31 @@ struct ApplyRequest {
   char ssid[kMaxSsidLen + 1] = {};
   char password[kMaxPasswordLen + 1] = {};
   char token[kMaxToken + 1] = {};
+  bool keep_wifi = false;
 };
 
-/** Parse a `{"ssid","password","token"}` frame — the same shape as `setup.apply` on the
- *  WSS path, so the brain can plug this straight into its existing `setup_parse` flow. */
+/** Parse a `{"ssid","password","token"}` frame — or `{"keep_wifi":true,"token"}` when
+ *  re-pairing a phone to a hub that is already on Wi-Fi without changing credentials. */
 template <typename Reader>
 Outcome parse_apply_request(const Reader& r, ApplyRequest& out) noexcept {
+  out = ApplyRequest{};
   const int root = r.root();
   if (root < 0) return Outcome::fail(Err::BadArgs, "not an object");
-  if (!r.get_string(r.find(root, "ssid"), out.ssid, sizeof(out.ssid))) {
-    return Outcome::fail(Err::BadArgs, "ssid");
-  }
-  if (!r.get_string(r.find(root, "password"), out.password, sizeof(out.password))) {
-    return Outcome::fail(Err::BadArgs, "password");
-  }
-  const char* why = nullptr;
-  if (!core::wifi_credentials_valid(out.ssid, out.password, &why)) {
-    return Outcome::fail(Err::BadArgs, why != nullptr ? why : "credentials");
+  bool keep = false;
+  const int kw = r.find(root, "keep_wifi");
+  if (kw >= 0 && r.get_bool(kw, keep) && keep) {
+    out.keep_wifi = true;
+  } else {
+    if (!r.get_string(r.find(root, "ssid"), out.ssid, sizeof(out.ssid))) {
+      return Outcome::fail(Err::BadArgs, "ssid");
+    }
+    if (!r.get_string(r.find(root, "password"), out.password, sizeof(out.password))) {
+      return Outcome::fail(Err::BadArgs, "password");
+    }
+    const char* why = nullptr;
+    if (!core::wifi_credentials_valid(out.ssid, out.password, &why)) {
+      return Outcome::fail(Err::BadArgs, why != nullptr ? why : "credentials");
+    }
   }
   if (!r.get_string(r.find(root, "token"), out.token, sizeof(out.token)) ||
       !token_valid(out.token)) {
@@ -184,14 +194,15 @@ Outcome parse_apply_request(const Reader& r, ApplyRequest& out) noexcept {
 /** Status pushed on the `apply` characteristic as the hub tries the credentials. */
 enum class ApplyStage : std::uint8_t { Joining, Ok, Failed };
 
-/** Build the status frame sent after `apply`. `ip`/`name` only used when `Ok`;
+/** Build the status frame sent after `apply`. `ip`/`name`/`token` only used when `Ok`;
  *  `error` only when `Failed`. Returns bytes written or 0 on overflow. */
 inline std::size_t write_apply_status(char* buf,
                                       std::size_t cap,
                                       ApplyStage stage,
                                       const char* ip_or_null,
                                       const char* name_or_null,
-                                      const char* error_or_null) noexcept {
+                                      const char* error_or_null,
+                                      const char* token_or_null = nullptr) noexcept {
   JsonWriter w(buf, cap);
   w.begin_object();
   switch (stage) {
@@ -202,6 +213,7 @@ inline std::size_t write_apply_status(char* buf,
       w.kv("state", "ok");
       if (ip_or_null != nullptr && ip_or_null[0] != '\0') w.kv("ip", ip_or_null);
       if (name_or_null != nullptr && name_or_null[0] != '\0') w.kv("name", name_or_null);
+      if (token_or_null != nullptr && token_or_null[0] != '\0') w.kv("token", token_or_null);
       break;
     case ApplyStage::Failed:
       w.kv("state", "failed").kv("error", error_or_null != nullptr ? error_or_null : "unknown");

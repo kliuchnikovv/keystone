@@ -5,13 +5,14 @@ import { ActivityIndicator, View } from 'react-native';
 import { useDiscovery, type Discovery } from './src/hooks/useDiscovery';
 import { useHome, useHubClient, type HubConnection } from './src/hooks/useHub';
 import { createThemeStore } from './src/palette';
-import { createSettingsStore, type Settings } from './src/settings';
+import { createSettingsStore, isRelayUrl, isSecure, type Settings } from './src/settings';
 import { defaultStore } from './src/storage';
 import { keystoneNet } from './src/native/module';
 import { BleSetupScreen } from './src/ui/BleSetupScreen';
+import { BootConnect } from './src/ui/ConnectingScreen';
 import { ConnectScreen, type ConnectFailure } from './src/ui/ConnectScreen';
 import { GEIST_FONTS } from './src/ui/fonts';
-import { Home, HomeBody } from './src/ui/Home';
+import { HomeBody } from './src/ui/Home';
 import { SetupScreen } from './src/ui/SetupScreen';
 import { ThemeProvider, type ThemeMode } from './src/ui/theme';
 
@@ -47,7 +48,10 @@ function Trying({
     if (home.status === 'unauthorized') setFailure('token');
     else if (home.status === 'untrusted') setFailure(home.error === 'pin_unsupported' ? 'pin' : 'certificate');
     else if (home.status === 'incompatible') setFailure('version');
-    else if (home.status === 'reconnecting') setFailure('unreachable');
+    else if (home.status === 'reconnecting') {
+      const unpinnedLocalWss = isSecure(settings.url) && !isRelayUrl(settings.url) && !settings.fingerprint;
+      setFailure(unpinnedLocalWss ? 'unpaired' : 'unreachable');
+    }
   }, [home.status, home.error, settings, client, onReady]);
 
   return (
@@ -71,6 +75,8 @@ function Trying({
 function ConnectFlow({
   initial,
   pending,
+  initialFailure,
+  onRetry,
   onSetup,
   onConnected,
   onTry,
@@ -78,6 +84,8 @@ function ConnectFlow({
 }: {
   initial?: Settings | null;
   pending: Settings | null;
+  initialFailure?: ConnectFailure | null;
+  onRetry?(): void;
   onSetup(): void;
   onConnected(settings: Settings, client: HubConnection): void;
   onTry(settings: Settings): void;
@@ -91,6 +99,8 @@ function ConnectFlow({
     <ConnectScreen
       {...(initial ? { initial } : {})}
       discovery={discovery}
+      failure={initialFailure ?? null}
+      onRetry={onRetry}
       onSetup={onSetup}
       onSave={onTry}
       onCancel={onCancel}
@@ -105,6 +115,7 @@ export default function App() {
   const [settings, setSettings] = useState<Settings | null | undefined>(undefined);
   const [session, setSession] = useState<{ settings: Settings; client: HubConnection } | null>(null);
   const [pending, setPending] = useState<Settings | null>(null);
+  const [bootFailure, setBootFailure] = useState<ConnectFailure | null>(null);
   const [editing, setEditing] = useState(false);
   const [settingUp, setSettingUp] = useState(false);
   const [useApSetup, setUseApSetup] = useState(false);
@@ -131,6 +142,7 @@ export default function App() {
     (s: Settings, client: HubConnection) => {
       setPending(null);
       setEditing(false);
+      setBootFailure(null);
       setSettings(s);
       setSession({ settings: s, client });
       void store.save(s);
@@ -142,6 +154,14 @@ export default function App() {
     // Back to the Connect screen, with the values we had.
     setSession(null);
     setPending(null);
+    setBootFailure(null);
+    setEditing(true);
+  }, []);
+
+  const onBootFailed = useCallback((failure: ConnectFailure) => {
+    setSession(null);
+    setPending(null);
+    setBootFailure(failure);
     setEditing(true);
   }, []);
 
@@ -151,6 +171,7 @@ export default function App() {
       const base = session?.settings ?? (settings as Settings);
       const next = { ...base, url };
       setSession(null);
+      setBootFailure(null);
       setSettings(next);
       void store.save(next);
     },
@@ -164,6 +185,7 @@ export default function App() {
       const next = { ...base, token };
       await store.save(next);
       setSession(null);
+      setBootFailure(null);
       setSettings(next);
     },
     [session, settings, store],
@@ -186,6 +208,8 @@ export default function App() {
             setSettingUp(false);
             setUseApSetup(false);
             setEditing(false);
+            setBootFailure(null);
+            setSession(null);
             setPending(null);
             void store.save(s).then(() => setSettings(s));
           }}
@@ -200,6 +224,8 @@ export default function App() {
             setSettingUp(false);
             setUseApSetup(false);
             setEditing(false);
+            setBootFailure(null);
+            setSession(null);
             setPending(null);
             void store.save(s).then(() => setSettings(s));
           }}
@@ -209,22 +235,32 @@ export default function App() {
       <ConnectFlow
         initial={settings}
         pending={pending}
+        initialFailure={bootFailure}
+        onRetry={
+          bootFailure && settings
+            ? () => {
+                setBootFailure(null);
+                setPending(settings);
+              }
+            : undefined
+        }
         onSetup={() => setSettingUp(true)}
         onConnected={onConnected}
-        onTry={(s) => setPending(s)}
-        onCancel={editing ? () => setEditing(false) : undefined}
+        onTry={(s) => {
+          setBootFailure(null);
+          setPending(s);
+        }}
+        onCancel={editing && !bootFailure ? () => setEditing(false) : undefined}
       />
     ) : session ? (
       <HomeBody settings={session.settings} client={session.client} onChangeHub={onChangeHub} onTokenChange={onTokenChange} onUseRelay={onUseRelay} mode={mode} onMode={setMode} />
     ) : (
-      <Home
+      <BootConnect
         key={`${settings.url}|${settings.token}|${settings.fingerprint ?? ''}`}
         settings={settings}
+        onReady={onConnected}
+        onFailed={onBootFailed}
         onChangeHub={onChangeHub}
-        onTokenChange={onTokenChange}
-        onUseRelay={onUseRelay}
-        mode={mode}
-        onMode={setMode}
       />
     );
 

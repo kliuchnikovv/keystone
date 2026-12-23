@@ -124,7 +124,7 @@ export function DevicesScreen({
                   if (sw) commands.send(e.id, sw.id, sw.value !== true);
                 }}
                 onOpen={(e) => setOpenId(e.id)}
-                onUnreachable={() => commands.notify('Device unreachable')}
+                onUnreachable={() => commands.notify(home.status === 'ready' ? 'Device unreachable' : 'Hub is not connected')}
                 updatedOf={(e) => agoText(activity.updatedAt.get(e.id), now)}
                 temperatureUnit={temperatureUnit}
                 onBrightness={(e, percent) => {
@@ -142,10 +142,10 @@ export function DevicesScreen({
           <View style={styles.empty}>
             <EmptyArt />
             <Text style={[styles.emptyTitle, { color: t.text }]}>
-              {home.status === 'ready' ? 'No devices yet' : 'Waiting for the hub…'}
+              {emptyStateCopy(home).title}
             </Text>
             <Text style={[styles.emptyText, { color: t.muted }]}>
-              {home.status === 'ready' ? 'Tap below to add your first one.' : 'The devices show up as soon as the hub answers.'}
+              {emptyStateCopy(home).text}
             </Text>
           </View>
         )}
@@ -347,7 +347,27 @@ function Greeting({ home }: { home: HomeState }) {
   );
 }
 
+function emptyStateCopy(home: HomeState): { title: string; text: string } {
+  if (home.status !== 'ready') {
+    return { title: 'Waiting for the hub…', text: 'The devices show up as soon as the hub answers.' };
+  }
+  if (home.chips.some((c) => c.status === 'silent')) {
+    return {
+      title: 'Radio chips not responding',
+      text: 'The hub lost contact with its radio chips. Check Hub & health in Settings.',
+    };
+  }
+  if (home.chips.length === 0 || home.chips.some((c) => c.status !== 'ready')) {
+    return {
+      title: 'Waiting for radio chips…',
+      text: 'The devices show up as soon as the radio chips finish starting.',
+    };
+  }
+  return { title: 'No devices yet', text: 'Tap below to add your first one.' };
+}
+
 function greeting(home: HomeState): string {
+  if (home.status !== 'ready') return 'Reconnecting…';
   const now = home.hub?.synced === true ? home.hub.time : null;
   if (now === null || typeof now !== 'number' || now <= 0) return 'Connected';
   const h = new Date(now * 1000).getHours();

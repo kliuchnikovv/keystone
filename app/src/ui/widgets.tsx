@@ -99,13 +99,13 @@ export function subtitleOf(entity: Entity): string | null {
 /** The big reading a sensor shows: the number, not the label. */
 export function headlineOf(entity: Entity): string | null {
   const temp = attrOf(entity, 'temperature');
-  if (temp !== undefined) return formatTemperature(Number(temp.value) / 10);
+  if (temp !== undefined) return typeof temp.value === 'number' ? formatTemperature(temp.value / 10) : '—';
   const occupied = attrOf(entity, 'occupied');
-  if (occupied !== undefined) return occupied.value ? 'Someone' : 'Nobody';
+  if (occupied !== undefined) return typeof occupied.value === 'boolean' ? (occupied.value ? 'Someone' : 'Nobody') : '—';
   const contact = attrOf(entity, 'contact');
-  if (contact !== undefined) return contact.value ? 'Closed' : 'Open';
+  if (contact !== undefined) return typeof contact.value === 'boolean' ? (contact.value ? 'Closed' : 'Open') : '—';
   const home = attrOf(entity, 'home');
-  if (home !== undefined) return home.value ? 'Home' : 'Away';
+  if (home !== undefined) return typeof home.value === 'boolean' ? (home.value ? 'Home' : 'Away') : '—';
   const readings = readingAttrs(entity);
   const head = readings.first ?? readings.rest[0];
   return head ? formatValue(head) : null;
@@ -115,11 +115,11 @@ export function headlineOf(entity: Entity): string | null {
  *  Null when the device is not a temperature/humidity sensor. */
 export function climateReading(entity: Entity, unit: TemperatureUnit = 'C'): string | null {
   const temp = attrOf(entity, 'temperature');
-  if (temp === undefined) return null;
+  if (temp === undefined || typeof temp.value !== 'number') return null;
   const humid = attrOf(entity, 'humidity');
-  const t = formatTemperature(Number(temp.value) / 10, unit);
-  if (humid === undefined) return t;
-  return `${t} · ${Math.round(Number(humid.value) / 10)} %`;
+  const t = formatTemperature(temp.value / 10, unit);
+  if (humid === undefined || typeof humid.value !== 'number') return t;
+  return `${t} · ${Math.round(humid.value / 10)} %`;
 }
 
 /** The small glyph + value line under a sensor's reading. */

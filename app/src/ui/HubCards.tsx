@@ -1,8 +1,9 @@
 // The hub's own cards: firmware and updates, who may talk to it, and what can be done
 // to it. These act on the hub itself (reboot, reset, forget the network), so they are
 // kept apart from the devices.
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Pressable, Share, StyleSheet, Text, View } from './kit';
+import { useAccessInfo } from '../hooks/useAccessInfo';
 import type { Commands } from '../hooks/useCommands';
 import type { HubConnection } from '../hooks/useHub';
 import type { HomeState } from '../protocol/store';
@@ -135,7 +136,7 @@ export function FirmwareCard({ home, client, commands }: { home: HomeState; clie
 
 export function AccessCard({ client, commands, onTokenChange, onUseRelay }: { client: HubConnection; commands: Commands; hubUrl?: string; onTokenChange?(token: string): Promise<void>; onUseRelay?(url: string): void }) {
   const t = useTheme();
-  const [info, setInfo] = useState<{ token: string; fingerprint: string; remote: boolean; relay_url: string } | null>(null);
+  const { info, refresh: load } = useAccessInfo(client);
   const [showToken, setShowToken] = useState(false);
   const [open, setOpen] = useState(false);
   const [relayHost, setRelayHost] = useState(DEFAULT_RELAY_HOST);
@@ -147,24 +148,6 @@ export function AccessCard({ client, commands, onTokenChange, onUseRelay }: { cl
   const [error, setError] = useState<string | null>(null);
   // The hub's own address ends in /tunnel/<id>; the app talks to the client side.
   const clientUrl = info?.relay_url ? relayClientUrl(info.relay_url) : '';
-
-  const load = useCallback(async () => {
-    try {
-      const r = await client.req('access.get');
-      setInfo({
-        token: String(r.token ?? ''),
-        fingerprint: String(r.fingerprint ?? ''),
-        remote: r.remote === true,
-        relay_url: String(r.relay_url ?? ''),
-      });
-    } catch {
-      setInfo(null);
-    }
-  }, [client]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
 
   const setRelay = async () => {
     setError(null);
@@ -204,50 +187,56 @@ export function AccessCard({ client, commands, onTokenChange, onUseRelay }: { cl
         <Text style={[styles.h2, { color: t.text }]}>Access</Text>
       </View>
 
-      <View style={styles.kv}>
-        <Text style={{ color: t.muted }}>Token</Text>
-        <View style={styles.inline}>
-          <Text style={{ color: t.text, fontWeight: '600' }}>{info ? (showToken ? info.token : '••••••••••••') : '—'}</Text>
-          <Pressable accessibilityRole="button" accessibilityLabel={showToken ? 'Hide the token' : 'Show the token'} onPress={() => setShowToken((s) => !s)} hitSlop={8}>
-            <Text style={{ color: t.accent, fontSize: 12.5, fontWeight: '600' }}>{showToken ? 'Hide' : 'Show'}</Text>
-          </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="Share the token" onPress={share} hitSlop={8}>
-            <Text style={{ color: t.accent, fontSize: 12.5, fontWeight: '600' }}>Share</Text>
-          </Pressable>
-        </View>
-      </View>
+      {info === null ? (
+        <Text style={{ color: t.muted, paddingVertical: 10 }}>Loading…</Text>
+      ) : (
+        <>
+          <View style={styles.kv}>
+            <Text style={{ color: t.muted }}>Token</Text>
+            <View style={styles.inline}>
+              <Text style={{ color: t.text, fontWeight: '600' }}>{showToken ? info.token : '••••••••••••'}</Text>
+              <Pressable accessibilityRole="button" accessibilityLabel={showToken ? 'Hide the token' : 'Show the token'} onPress={() => setShowToken((s) => !s)} hitSlop={8}>
+                <Text style={{ color: t.accent, fontSize: 12.5, fontWeight: '600' }}>{showToken ? 'Hide' : 'Show'}</Text>
+              </Pressable>
+              <Pressable accessibilityRole="button" accessibilityLabel="Share the token" onPress={share} hitSlop={8}>
+                <Text style={{ color: t.accent, fontSize: 12.5, fontWeight: '600' }}>Share</Text>
+              </Pressable>
+            </View>
+          </View>
 
-      <View style={styles.kv}>
-        <Text style={{ color: t.muted }}>Certificate</Text>
-        <Text style={{ color: t.text, fontWeight: '600', flex: 1, textAlign: 'right' }} numberOfLines={1}>
-          {info?.fingerprint ? `${info.fingerprint.slice(0, 17)}…` : 'no TLS'}
-        </Text>
-      </View>
+          <View style={styles.kv}>
+            <Text style={{ color: t.muted }}>Certificate</Text>
+            <Text style={{ color: t.text, fontWeight: '600', flex: 1, textAlign: 'right' }} numberOfLines={1}>
+              {info.fingerprint ? `${info.fingerprint.slice(0, 17)}…` : 'no TLS'}
+            </Text>
+          </View>
 
-      <View style={styles.kv}>
-        <Text style={{ color: t.muted }}>Remote access</Text>
-        <Text style={{ color: t.text, fontWeight: '600', flex: 1, textAlign: 'right' }} numberOfLines={1}>
-          {info?.relay_url ? info.relay_url : 'not set up'}
-        </Text>
-      </View>
+          <View style={styles.kv}>
+            <Text style={{ color: t.muted }}>Remote access</Text>
+            <Text style={{ color: t.text, fontWeight: '600', flex: 1, textAlign: 'right' }} numberOfLines={1}>
+              {info.relay_url ? info.relay_url : 'not set up'}
+            </Text>
+          </View>
 
-      {clientUrl ? (
-        <View style={styles.kv}>
-          <Text style={{ color: t.muted }}>Through the relay</Text>
-          <Text style={{ color: t.text, fontWeight: '600', flex: 1, textAlign: 'right' }} numberOfLines={1}>
-            {clientUrl}
-          </Text>
-        </View>
-      ) : null}
+          {clientUrl ? (
+            <View style={styles.kv}>
+              <Text style={{ color: t.muted }}>Through the relay</Text>
+              <Text style={{ color: t.text, fontWeight: '600', flex: 1, textAlign: 'right' }} numberOfLines={1}>
+                {clientUrl}
+              </Text>
+            </View>
+          ) : null}
 
-      {clientUrl && onUseRelay ? (
-        <View style={{ marginTop: 8 }}>
-          <Button label="Connect through the relay" a11y="Connect through the relay" onPress={() => onUseRelay(clientUrl)} />
-          <Text style={{ color: t.muted, fontSize: 11.5, marginTop: 6 }}>
-            The app keeps its token and switches to the relay address — nothing to type.
-          </Text>
-        </View>
-      ) : null}
+          {clientUrl && onUseRelay ? (
+            <View style={{ marginTop: 8 }}>
+              <Button label="Connect through the relay" a11y="Connect through the relay" onPress={() => onUseRelay(clientUrl)} />
+              <Text style={{ color: t.muted, fontSize: 11.5, marginTop: 6 }}>
+                The app keeps its token and switches to the relay address — nothing to type.
+              </Text>
+            </View>
+          ) : null}
+        </>
+      )}
 
       <View style={styles.row}>
         <Button

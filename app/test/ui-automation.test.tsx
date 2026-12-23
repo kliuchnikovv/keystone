@@ -491,7 +491,7 @@ describe('Wi-Fi', () => {
   it('scans, picks a network, asks for the password and sends it; the app reconnects by itself', async () => {
     await openApp();
     click('Settings');
-    click('Wi-Fi');
+    click('Network');
     await screen.findByText(/home · -58 dBm · 192.168.0.202/);
     click('Change network');
     click('Scan for networks');
@@ -510,7 +510,7 @@ describe('Wi-Fi', () => {
   it('an open network needs no password, and a too-short password is explained without bothering the hub', async () => {
     await openApp();
     click('Settings');
-    click('Wi-Fi');
+    click('Network');
     click('Change network');
     type('Network name', 'home');
     type('Wi-Fi password', 'short');

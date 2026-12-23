@@ -154,17 +154,19 @@ export function DeviceWidget({
         )}
       </View>
     );
+    const hasTemp = temp !== undefined && typeof temp.value === 'number';
+    const hasHumid = humid !== undefined && typeof humid.value === 'number';
     // A temperature sensor: the degrees big, the unit small beside them, and
     // humidity + freshness on the quiet line underneath.
     const footer =
       temp !== undefined
-        ? [humid !== undefined ? `Humidity ${Math.round(Number(humid.value) / 10)}%` : null, updated]
+        ? [hasHumid ? `Humidity ${Math.round(Number(humid.value) / 10)}%` : null, updated]
             .filter((p): p is string => p !== null)
             .join(' · ')
         : (updated ?? '');
     const headline = temp === undefined ? headlineOf(entity) : null;
-    const degrees = temp !== undefined ? Number(temp.value) / 10 : 0;
-    const bigNumber = temp !== undefined ? (temperatureUnit === 'F' ? cToF(degrees) : degrees).toFixed(1) : null;
+    const degrees = hasTemp ? Number(temp.value) / 10 : null;
+    const bigNumber = degrees !== null ? (temperatureUnit === 'F' ? cToF(degrees) : degrees).toFixed(1) : temp !== undefined ? '—' : null;
     const unit = temperatureUnit === 'F' ? '°F' : '°C';
     return (
       <View style={card}>
@@ -190,7 +192,7 @@ export function DeviceWidget({
               <Text style={[styles.bigReading, { color: t.text }]} numberOfLines={1}>
                 {bigNumber}
               </Text>
-              <Text style={[styles.bigUnit, { color: t.muted }]}>{unit}</Text>
+              {degrees !== null && <Text style={[styles.bigUnit, { color: t.muted }]}>{unit}</Text>}
             </View>
           ) : headline !== null ? (
             <Text style={[styles.bigReading, { color: t.text }]} numberOfLines={1}>
@@ -222,9 +224,15 @@ export function DeviceWidget({
         color={colorOf(entity)}
         spoken={`${title} is ${spoken}`}
         note={note}
-        cardStyle={cardStyle}
-        onChange={(v) => onBrightness?.(v)}
-        onToggle={onToggle}
+        cardStyle={[cardStyle, !reachable && { opacity: 0.4 }]}
+        onChange={(v) => {
+          if (!reachable) {
+            onUnreachable?.();
+            return;
+          }
+          onBrightness?.(v);
+        }}
+        onToggle={toggle}
         onOpen={onOpen}
       />
     );

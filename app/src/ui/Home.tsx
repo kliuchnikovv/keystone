@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { BackHandler, Platform, Pressable, SafeAreaView, StyleSheet, Text, View } from './kit';
+import { prefetchAccessInfo } from '../hooks/useAccessInfo';
 import { useCommands } from '../hooks/useCommands';
 import { useHome, useHubClient, type HubConnection } from '../hooks/useHub';
 import { useStateCache } from '../hooks/useStateCache';
@@ -17,7 +18,7 @@ import { FindDevicesScreen } from './FindDevicesScreen';
 import { Glyph, type GlyphName } from './Glyph';
 import { HistoryScreen } from './HistoryScreen';
 import { HubScreen } from './HubScreen';
-import { AccessSettingsScreen, FirmwareScreen, LocationScreen, RemoteAccessScreen, WifiScreen } from './HubScreens';
+import { AccessSettingsScreen, FirmwareScreen, LocationScreen, NetworkScreen } from './HubScreens';
 import { PluginsScreen } from './PluginsScreen';
 import { SettingsScreen } from './SettingsScreen';
 import { useTheme, type ThemeMode } from './theme';
@@ -37,8 +38,7 @@ export type SubScreen =
   | 'none'
   | 'hub'
   | 'history'
-  | 'wifi'
-  | 'remoteAccess'
+  | 'network'
   | 'access'
   | 'firmware'
   | 'location'
@@ -102,6 +102,10 @@ export function HomeBody({
   const commands = useCommands(client);
   // What the hub said last time, kept on the phone: shown while it is away.
   useStateCache(client, settings.url);
+  // Warm access/relay info once connected so Remote access & Access & family open without jumping.
+  useEffect(() => {
+    if (home.status === 'ready') prefetchAccessInfo(client);
+  }, [home.status, client]);
   const [tab, setTab] = useState<Tab>('home');
   // A sub-screen inside Settings (Hub & health, History, Display): it covers the tab.
   const [sub, setSub] = useState<SubScreen>('none');
@@ -144,11 +148,11 @@ export function HomeBody({
   }, [finding, sub, branch]);
 
   // What the banner offers: a retry when the socket is gone, a way back to Connect when
-  // the token or the certificate is the problem.
+  // the hub is unreachable or the token/certificate is the problem.
   const action: BannerAction | null =
     home.status === 'closed'
       ? { label: 'Retry', onPress: () => { client.close(); client.connect(); } }
-      : home.status === 'unauthorized' || home.status === 'untrusted' || home.status === 'incompatible'
+      : home.status === 'reconnecting' || home.status === 'unauthorized' || home.status === 'untrusted' || home.status === 'incompatible'
         ? { label: 'Go to Connect', onPress: onChangeHub }
         : null;
 
@@ -187,10 +191,9 @@ export function HomeBody({
       hubScreen
     ) : sub === 'history' ? (
       <HistoryScreen home={home} client={client} onBack={() => setSub('none')} />
-    ) : sub === 'wifi' ? (
-      <WifiScreen home={home} commands={commands} onBack={() => setSub('none')} />
-    ) : sub === 'remoteAccess' ? (
-      <RemoteAccessScreen
+    ) : sub === 'network' ? (
+      <NetworkScreen
+        home={home}
         client={client}
         commands={commands}
         hubUrl={settings.url}
@@ -241,8 +244,7 @@ export function HomeBody({
         mode={mode}
         onOpenHub={() => setSub('hub')}
         onOpenHistory={() => setSub('history')}
-        onOpenWifi={() => setSub('wifi')}
-        onOpenRemoteAccess={() => setSub('remoteAccess')}
+        onOpenNetwork={() => setSub('network')}
         onOpenAccess={() => setSub('access')}
         onOpenFirmware={() => setSub('firmware')}
         onOpenLocation={() => setSub('location')}
@@ -251,21 +253,28 @@ export function HomeBody({
       />
     );
 
+  const hasDock = !finding && sub === 'none' && branch === 'none';
+
   return (
     <SafeAreaView style={[styles.screen, { backgroundColor: t.bg }]}>
-      <Banner state={home} url={settings.url} action={action} />
       <View style={styles.body}>{content}</View>
-      {commands.message && (
-        <Pressable
-          accessibilityRole="alert"
-          accessibilityLabel="Dismiss message"
-          onPress={commands.dismiss}
-          style={[styles.toast, { backgroundColor: commands.tone === 'bad' ? t.bad : t.text, bottom: ios ? 88 : 96 }]}
-        >
-          <Text style={{ color: t.bg, fontWeight: '600' }}>{commands.message}</Text>
-        </Pressable>
-      )}
-      {!finding && sub === 'none' && branch === 'none' && (
+      <View
+        pointerEvents="box-none"
+        style={[styles.overlayToasts, { bottom: hasDock ? (ios ? 88 : 96) : 24 }]}
+      >
+        {commands.message && (
+          <Pressable
+            accessibilityRole="alert"
+            accessibilityLabel="Dismiss message"
+            onPress={commands.dismiss}
+            style={[styles.toast, { backgroundColor: commands.tone === 'bad' ? t.bad : t.text }]}
+          >
+            <Text style={{ color: t.bg, fontWeight: '600' }}>{commands.message}</Text>
+          </Pressable>
+        )}
+        <Banner state={home} url={settings.url} action={action} />
+      </View>
+      {hasDock && (
         <Dock tab={tab} onTab={setTab} onAdd={() => setAdding(true)} />
       )}
       <AddMenu
@@ -325,7 +334,8 @@ function TabButton({ label, glyph, active, onPress }: { label: string; glyph: Gl
 const styles = StyleSheet.create({
   screen: { flex: 1 },
   body: { flex: 1 },
-  toast: { position: 'absolute', left: 16, right: 16, padding: 14, borderRadius: 14 },
+  overlayToasts: { position: 'absolute', left: 16, right: 16, gap: 8, zIndex: 20 },
+  toast: { padding: 14, borderRadius: 14 },
   // The dock: the pill takes the room, the ink button stands beside it.
   dock: {
     position: 'absolute',

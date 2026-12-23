@@ -22,8 +22,9 @@ struct Callbacks {
   /** Called from poll() on the main loop to populate Wi-Fi scan results.
    *  Returns the number of networks written into `out` (<= cap). */
   std::size_t (*on_scan)(core::app::ble::Network* out, std::size_t cap) = nullptr;
-  /** Called from poll() on the main loop when a valid `apply` request arrives. */
-  void (*on_apply)(const char* ssid, const char* password, const char* token) = nullptr;
+  /** Called from poll() on the main loop when a valid `apply` request arrives.
+   *  When `keep_wifi` is true, `ssid`/`password` are empty and the hub keeps its current Wi-Fi. */
+  void (*on_apply)(const char* ssid, const char* password, const char* token, bool keep_wifi) = nullptr;
   /** Called from poll() on the main loop when `abort` arrives. */
   void (*on_abort)() = nullptr;
 };
@@ -35,9 +36,10 @@ void set_fingerprint(const char* fp);
 /** Advertising name and GATT device name. Copied internally. */
 void set_hub_name(const char* name);
 
-/** Optional STA MAC ("AA:BB:CC:DD:EE:FF") and firmware version for HubInfo. */
+/** Optional STA MAC ("AA:BB:CC:DD:EE:FF"), firmware version, and current Wi-Fi SSID for HubInfo. */
 void set_mac(const char* mac);
 void set_fw_version(const char* fw);
+void set_wifi_ssid(const char* ssid);
 
 /** Wire callbacks before calling start(). */
 void set_callbacks(const Callbacks& cb);
@@ -46,7 +48,8 @@ void set_callbacks(const Callbacks& cb);
 void notify_apply_status(core::app::ble::ApplyStage stage,
                          const char* ip_or_null,
                          const char* name_or_null,
-                         const char* error_or_null);
+                         const char* error_or_null,
+                         const char* token_or_null = nullptr);
 
 /** Process queued wifi_scan / apply / abort requests from the main loop (never
  *  blocks the NimBLE host task). */
