@@ -9,7 +9,7 @@
 import { useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from './kit';
 import {
-  bindRequest, buttonRequest, functionText, functionsFor, gestureRows, gestureText,
+  bindRequest, buttonRequest, functionText, functionsFor, gestureRows, gestureText, rowText,
   type ButtonFunction, type GestureName,
 } from '../model/buttons';
 import { deviceTitle } from '../model/devices';
@@ -73,8 +73,7 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
   }
 
   function functionOf(g: GestureName): string {
-    const row = button.gestures.find((x) => x.gesture === g);
-    return row ? functionText(row, entities, scenes) : 'Does nothing yet';
+    return rowText(button, g, entities, scenes);
   }
 
   return (

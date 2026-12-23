@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Button, ButtonFunction, GestureName } from '../src/model/buttons';
 import {
   bindRequest, buttonRequest, buttonsFor, functionText, functionsFor,
-  gestureOfEvent, gestureRows, gestureText, soleTarget,
+  gestureOfEvent, gestureRows, gestureText, rowText, soleTarget,
 } from '../src/model/buttons';
 import { deviceShape, gridItems } from '../src/model/grid';
 import type { Entity, Scene } from '../src/protocol/messages';
@@ -141,5 +141,37 @@ describe('the event code', () => {
     expect(gestureOfEvent(0)).toBeNull();
     expect(gestureOfEvent(4)).toBeNull();
     expect(gestureOfEvent(42)).toBeNull();
+  });
+});
+
+// A remote handed straight to a device really does something when you press it — the
+// device switches itself, with the hub out of the loop. Saying "does nothing yet" there
+// is the app contradicting what the person is holding in their hand.
+describe('what a key does, in the setup screen', () => {
+  it('says a bound remote switches its device itself', () => {
+    const b = remote({ seen: ['on', 'off'], bound_to: plug.id });
+    expect(rowText(b, 'on', [plug], [])).toBe('Switches Table itself');
+    expect(rowText(b, 'off', [plug], [])).toBe('Switches Table itself');
+  });
+
+  it('says a held key dims a device that dims, and nothing on one that does not', () => {
+    const toLamp = remote({ seen: ['on', 'up', 'down'], bound_to: lamp.id });
+    expect(rowText(toLamp, 'up', [lamp], [])).toBe('Brightens Lamp itself');
+    expect(rowText(toLamp, 'down', [lamp], [])).toBe('Dims Lamp itself');
+    // A plug has no brightness, so holding a key reaches nothing: only On/Off was bound.
+    const toPlug = remote({ seen: ['on', 'up'], bound_to: plug.id });
+    expect(rowText(toPlug, 'up', [plug], [])).toBe('Does nothing yet');
+  });
+
+  it('prefers a function the person set over the binding', () => {
+    const b = remote({
+      seen: ['on'], bound_to: plug.id,
+      gestures: [{ gesture: 'on', op: 'toggle', target: lamp.id }],
+    });
+    expect(rowText(b, 'on', [plug, lamp], [])).toBe('Switches Lamp');
+  });
+
+  it('still says nothing yet when the remote is not bound and has no function', () => {
+    expect(rowText(remote({ seen: ['on'] }), 'on', [plug], [])).toBe('Does nothing yet');
   });
 });

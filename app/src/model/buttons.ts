@@ -103,6 +103,29 @@ export function functionText(f: ButtonFunction, entities: Entity[], scenes: Scen
   }
 }
 
+/** What a key does, as the setup screen says it.
+ *
+ *  A function the person set wins. Failing that, a remote handed straight to a device is
+ *  not idle: pressing a key switches that device with the hub out of the loop, and the
+ *  screen has to say so — "does nothing yet" next to a key that visibly works is the app
+ *  contradicting the person's own hand. A held key reaches the device's brightness, and
+ *  only when it has one: the bind covers Level only on a device that dims. */
+export function rowText(b: Button, g: GestureName, entities: Entity[], scenes: Scene[]): string {
+  const row = b.gestures.find((x) => x.gesture === g);
+  if (row) return functionText(row, entities, scenes);
+  if (b.bound_to !== null) {
+    const e = entities.find((x) => x.id === b.bound_to);
+    const who = e ? deviceTitle(e) : 'a device that is gone';
+    if (g === 'on' || g === 'off' || g === 'press') return `Switches ${who} itself`;
+    if (e && writable(e, 'brightness')) {
+      if (g === 'up') return `Brightens ${who} itself`;
+      if (g === 'down') return `Dims ${who} itself`;
+      if (g === 'hold') return `Changes the brightness of ${who} itself`;
+    }
+  }
+  return 'Does nothing yet';
+}
+
 /** `button.set` args. `button.clear` is the same without `op`. */
 export function buttonRequest(b: Button, g: GestureName, f: ButtonFunction): ReqArgs {
   const args: ReqArgs = { entity: b.entity, gesture: g, op: f.op };

@@ -90,6 +90,14 @@ describe('the setup screen', () => {
     );
   });
 
+  // The rig showed this one: a RODRET bound to a plug switched it on every press while
+  // every row on the screen read "Does nothing yet".
+  it('tells the person a bound remote already switches its device', () => {
+    show({ button: button({ seen: ['on', 'off'], bound_to: 0x0100 }) });
+    expect(screen.queryByText('Does nothing yet')).toBeNull();
+    expect(screen.getAllByText('Switches Table itself').length).toBe(2);
+  });
+
   it('explains that a direct binding rules out a double press', () => {
     show({ button: button({ seen: ['on', 'off'], bound_to: 0x0100 }) });
     expect(screen.queryByText('the button, twice')).toBeNull();
