@@ -98,6 +98,22 @@ describe('a remote and its device', () => {
     expect(buttonsFor(0x0100, [a, b, c]).map((x) => x.entity)).toEqual([0x0102, 0x0103]);
   });
 
+  it('shows one remote in the menu of every device its keys drive', () => {
+    // A remote whose keys are spread over several devices belongs to all of them: each one
+    // has to be able to say what presses it, or the only way to find that key is to press it.
+    const spread = remote({
+      entity: 0x0104,
+      gestures: [
+        { gesture: 'on', op: 'toggle', target: 0x0100 },
+        { gesture: 'off', op: 'set', target: 0x0101, value: false },
+      ],
+    });
+    const other = remote({ entity: 0x0105, gestures: [{ gesture: 'on', op: 'toggle', target: 0x0102 }] });
+    expect(buttonsFor(0x0100, [spread, other]).map((x) => x.entity)).toEqual([0x0104]);
+    expect(buttonsFor(0x0101, [spread, other]).map((x) => x.entity)).toEqual([0x0104]);
+    expect(buttonsFor(0x0102, [spread, other]).map((x) => x.entity)).toEqual([0x0105]);
+  });
+
   it('reports the one device a remote drives, and nothing when it drives two', () => {
     expect(soleTarget(remote({ bound_to: 0x0100 }))).toBe(0x0100);
     expect(soleTarget(remote({
