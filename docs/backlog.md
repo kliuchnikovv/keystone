@@ -498,3 +498,85 @@ WebSocket itself and sends `presence.report`.
 - **BLE beacon at the door.** The accurate answer, but it is extra hardware.
   Later, if the geofence proves too sloppy.
 
+
+## What a plug is *for* — a role the person picks (icon and words)
+
+**Question:** a plug is not an appliance. In a real home the socket in the
+corner *is* the Christmas lights, the one by the bed *is* a lamp, the one in
+the kitchen *is* the kettle. The hub only ever learns "On/Off + metering ⇒
+`switch`" (`core/zcl_profile.hpp`, see CLAUDE.md § "A plug is a plug, not a
+lamp"), so the app draws the same 🔌 for all of them and calls each one
+"Plug". The person can rename the device, but the picture stays wrong, and
+the picture is what they look for on a grid of nine tiles.
+
+**Shape: a *role* is hub data, like a room — not a phone setting.** Same
+reasoning as [`EntityRooms`](../core/include/core/entity_rooms.hpp): a home is
+read from several phones and from the web, and a reinstalled app must not
+forget what the kitchen socket is. So the role is stored on the hub, travels
+in the snapshot, and is edited in the device sheet next to Rename and
+"Move to another room".
+
+Deliberately **not** a change to `device_type`: the radio decides what a
+device *is* (SPEC §6.1 and the Matter device type both hang off it), the
+person decides what it is *used for*. Two separate fields that must not be
+confused.
+
+### What it costs
+
+- `core/include/core/entity_roles.hpp` — a new fixed-capacity table modelled
+  on `EntityRooms`, but holding **one byte per entity** (an enum from a fixed
+  dictionary), not free text: an unknown string would have no icon to draw.
+  NVS key `ent_roles`, blob v1, bounded all-or-nothing load, host tests.
+- `core/include/core/app_requests.hpp` — `role.set {entity, role}` /
+  `role.clear {entity}`, validated against the dictionary; `not_found` for a
+  chip entity, same as `name.set` and `room.set`.
+- Snapshot + `entity` event carry `role` (null when unset); the app's state
+  cache (`app/src/protocol/cache.ts`) keeps it.
+- App: `deviceIcon()` / `deviceLabel()` in `app/src/model/devices.ts` prefer
+  the role over `device`; a "What is this?" row in `DeviceSheet` with a grid
+  of glyphs; the room summary reads "2 lamps on" instead of "2 of 3 on".
+- Glyphs in `app/src/ui/Glyph.tsx` (stroke-based, one weight, like the rest),
+  re-exported into the spec by `docs/design/icons/build-icons.mjs`, and listed
+  in `docs/design/keystone-spec.html` § icons and `docs/design-brief.md`.
+
+### A starting dictionary (the appliances people actually put on a plug)
+
+Keep it short enough to fit one sheet and recognisable at 36 px. Grouped:
+
+- **Light** — `lamp` (floor/table lamp), `string_lights` (garland, Christmas
+  tree), `night_light`.
+- **Climate** — `fan`, `heater`, `air_conditioner`, `humidifier`,
+  `air_purifier`, `dehumidifier`.
+- **Kitchen** — `kettle`, `coffee`, `fridge`, `microwave`, `dishwasher`,
+  `oven`/`cooker`.
+- **Laundry & cleaning** — `washer`, `dryer`, `iron`, `vacuum` (robot dock).
+- **Media & desk** — `tv`, `speaker`, `console`, `computer`, `monitor`,
+  `printer`, `router`, `charger`.
+- **Other** — `aquarium`, `pump`, `boiler`, `plants` (grow light / watering),
+  `tools`, `socket` (the default, today's 🔌).
+
+A device with no role keeps the icon its `device_type` gives it, so nothing
+changes for a home that never opens the sheet.
+
+### Open points
+
+- **Should the role change the Matter device type?** A plug the person calls
+  a lamp could be bridged as On/Off Light (0x0100) instead of On/Off Plug-in
+  Unit (0x010A), so Siri's "turn on the light" picks it up. Tempting, but
+  Matter cannot change an endpoint's cluster set in place: re-creating the
+  endpoint makes Apple Home see a **new accessory** and lose the room, scenes
+  and automations the person set up there (this already happened once — see
+  CLAUDE.md § "A plug is a plug, not a lamp"). If we do it at all, it must be
+  an explicit, warned-about action, not a side effect of picking an icon.
+- **Fixed dictionary or free text?** A dictionary gives an icon and
+  translatable words; free text gives everyone's edge case. A middle road:
+  dictionary for the icon, the device *name* for everything else.
+- **Not only plugs.** An in-wall relay, a dimmer behind a sconce and a generic
+  switch have the same problem; the field should be on every entity, not on
+  `switch` alone.
+- **Guessing from the name.** "christmas lights" or "kettle" in the device name
+  could pre-select the role when the sheet opens — a suggestion the person
+  confirms, never a silent decision.
+- **Icon drawing cost.** ~30 new glyphs is the bulk of the work, not the
+  protocol. They must read at 36 px in both palettes and stay in one visual
+  family with the existing 21.
