@@ -106,6 +106,29 @@ describe('the setup screen', () => {
     expect(request).toHaveBeenCalledWith('button.learn', { entity: 0x0102 });
   });
 
+  it('arms the counting once, however often the screen re-renders', () => {
+    // The hub logged eight identical button.learn requests inside one millisecond: the effect
+    // depended on the request function, which the parent hands down fresh on every render, so
+    // every render re-armed. A flood like that is what starved the hub into a watchdog reset.
+    // Every render gets its own request function, as the app's does, but all of them report
+    // to one counter — otherwise the re-armed call lands on a fresh spy and goes unseen.
+    const sent = vi.fn().mockResolvedValue({ ok: true });
+    const fresh = () => (op: string, args?: unknown) => sent(op, args);
+    const { rerender, props } = show({ button: button({ seen: ['on'] }), request: fresh() });
+    for (let i = 0; i < 5; i++) {
+      rerender(<ButtonSetupScreen {...props} request={fresh()} />);
+    }
+    const learns = sent.mock.calls.filter((c: unknown[]) => c[0] === 'button.learn');
+    expect(learns.length).toBe(1);
+  });
+
+  it('offers to connect an unbound remote to a device on its own chip', () => {
+    // After an unbind the person has to be able to put it back. The rig left a remote
+    // unbound with no way found to re-bind it, so the affordance is pinned here.
+    show({ button: button({ seen: ['on'], bound_to: null }) });
+    expect(screen.getByText(/connect it straight to a device/i)).toBeTruthy();
+  });
+
   it('explains that a direct binding rules out a double press', () => {
     show({ button: button({ seen: ['on', 'off'], bound_to: 0x0100 }) });
     expect(screen.queryByText('the button, twice')).toBeNull();

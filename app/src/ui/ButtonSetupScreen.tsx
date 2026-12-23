@@ -6,7 +6,7 @@
 // a row for that key appears, and every later press of the same key lights its row
 // up — which is also how you tell the top key from the bottom one on a remote whose
 // markings have worn off.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from './kit';
 import {
   bindRequest, buttonRequest, functionText, functionsFor, gestureRows, gestureText, rowText,
@@ -62,14 +62,22 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
   // could never see that pressing twice reads as two — the very thing this screen asks them
   // to try. Telling the hub we are watching costs a press 400 ms, which is why it is tied to
   // the screen being open and is re-armed rather than left on.
+  //
+  // The arming must not depend on `request` itself: the parent hands down a fresh function on
+  // every render, so an effect that watched it re-armed on every render. On the hub that came
+  // out as eight identical requests inside one millisecond, enough of a flood to starve it
+  // into a watchdog reset. The screen keeps the latest function in a ref and arms on the
+  // remote alone.
   const entityId = entity.id;
+  const send = useRef(request);
+  send.current = request;
   useEffect(() => {
     let alive = true;
-    const arm = () => { if (alive) void request('button.learn', { entity: entityId }).catch(() => {}); };
+    const arm = () => { if (alive) void send.current('button.learn', { entity: entityId }).catch(() => {}); };
     arm();
     const id = setInterval(arm, LEARN_REFRESH_MS);
     return () => { alive = false; clearInterval(id); };
-  }, [entityId, request]);
+  }, [entityId]);
 
   const rows = gestureRows(button);
   const devices = entities.filter(
