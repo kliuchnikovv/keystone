@@ -1783,6 +1783,9 @@ void restore_scenes(Scenes& scenes) {
 }
 
 constexpr std::size_t kButtonBlobMax = Buttons::kHeaderSize + Buttons::kMaxButtons * Buttons::kButtonWire;
+// Whether the hub knows what is stored: set once the stored copy has been read, or once it is
+// known that nothing is stored. Until then an empty table means ignorance, not emptiness.
+bool g_buttons_known = false;
 
 void persist_buttons(const Buttons& buttons) {
   // The table is written by the UART task (it learns a new code the moment a remote sends
@@ -1799,27 +1802,56 @@ void persist_buttons(const Buttons& buttons) {
   if (g_btn_mu != nullptr) xSemaphoreGive(g_btn_mu);
 
   nvs_handle_t h;
-  if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return;
-  if (active > 0 && written > 0) {
-    nvs_set_blob(h, "buttons", buf, written);
-  } else {
-    nvs_erase_key(h, "buttons");
+  esp_err_t err = nvs_open(kNvsNamespace, NVS_READWRITE, &h);
+  if (err != ESP_OK) {
+    ESP_LOGE(kTag, "cannot save what the remotes do: %s", esp_err_to_name(err));
+    return;
   }
-  nvs_commit(h);
+  if (active > 0 && written > 0) {
+    err = nvs_set_blob(h, "buttons", buf, written);
+  } else if (g_buttons_known) {
+    // Empty because the person removed their last remote — the stored copy has to go too.
+    // NOT when the table was never read: a failed read would then delete, on the next save
+    // of anything, the only copy of what every remote in the house does.
+    err = nvs_erase_key(h, "buttons");
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+  } else {
+    ESP_LOGW(kTag, "not saving the remotes: the stored copy was never read, so an empty "
+                   "table here means we lost it, not that it is empty");
+    nvs_close(h);
+    return;
+  }
+  if (err == ESP_OK) err = nvs_commit(h);
   nvs_close(h);
+  // Silence here is how a person loses every remote's setup without being told.
+  if (err != ESP_OK) ESP_LOGE(kTag, "could not save what the remotes do: %s", esp_err_to_name(err));
 }
 
 void restore_buttons(Buttons& buttons) {
   nvs_handle_t h;
-  if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return;
+  const esp_err_t open_err = nvs_open(kNvsNamespace, NVS_READONLY, &h);
+  if (open_err != ESP_OK) {
+    // A blank device has no namespace yet, and that is not a loss: nothing was stored.
+    g_buttons_known = open_err == ESP_ERR_NVS_NOT_FOUND;
+    if (!g_buttons_known) ESP_LOGE(kTag, "cannot read what the remotes do: %s",
+                                   esp_err_to_name(open_err));
+    return;
+  }
   std::uint8_t buf[kButtonBlobMax];
   std::size_t sz = sizeof(buf);
-  if (nvs_get_blob(h, "buttons", buf, &sz) == ESP_OK) {
+  const esp_err_t err = nvs_get_blob(h, "buttons", buf, &sz);
+  if (err == ESP_OK) {
     if (buttons.load(buf, sz)) {
+      g_buttons_known = true;
       ESP_LOGI(kTag, "restored %u remote(s) from NVS", static_cast<unsigned>(buttons.active_count()));
     } else {
       ESP_LOGW(kTag, "stored button functions are corrupt — ignored");
     }
+  } else if (err == ESP_ERR_NVS_NOT_FOUND) {
+    g_buttons_known = true;  // nothing stored, and we know it: an empty table is the truth
+    ESP_LOGI(kTag, "no remotes stored yet");
+  } else {
+    ESP_LOGE(kTag, "cannot read what the remotes do: %s", esp_err_to_name(err));
   }
   nvs_close(h);
 }
