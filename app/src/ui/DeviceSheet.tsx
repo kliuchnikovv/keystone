@@ -263,7 +263,22 @@ export function DeviceSheet({
             glyph={<Glyph name="room" size={18} color={t.muted} />}
             onPress={() => setChangingRoom(true)}
           />
-        )}        {(controllers ?? []).length > 0 ? (
+        )}
+        {entity.device === 'button' && onOpenButton !== undefined ? (
+          // A remote's own way into its setup. Without it the only route was the "Controlled by"
+          // row in the sheet of the device it is bound to — so an unbound remote, which is a
+          // tile of its own, could not be reached at all, and could never be bound again.
+          <SheetRow
+            label="Set up this remote"
+            a11y={`Set up ${title}`}
+            glyph={<Glyph name="button" size={18} color={t.muted} />}
+            onPress={() => {
+              onClose();
+              onOpenButton(entity);
+            }}
+          />
+        ) : null}
+        {(controllers ?? []).length > 0 ? (
           <>
             <Text style={[styles.sectionTitle, { color: t.muted }]}>Controlled by</Text>
             {(controllers ?? []).map((c) => (

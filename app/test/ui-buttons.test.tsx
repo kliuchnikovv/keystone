@@ -195,6 +195,28 @@ describe('seeing a press', () => {
   });
 });
 
+it('opens a remote\'s own setup from its own sheet', () => {
+  // The rig left an unbound remote as a tile of its own with no way into its setup: the only
+  // route was the "Controlled by" row in the sheet of the device it was bound to, which an
+  // unbound remote does not have. So the remote's own sheet has to carry the way in.
+  const onOpenButton = vi.fn();
+  render(
+    <DeviceSheet
+      entity={remoteEntity}
+      status="online"
+      reachable
+      visible
+      isPending={() => false}
+      onSet={vi.fn()}
+      onClose={vi.fn()}
+      onRename={vi.fn().mockResolvedValue(true)}
+      onOpenButton={onOpenButton}
+    />,
+  );
+  fireEvent.click(screen.getByText(/set up this remote/i));
+  expect(onOpenButton).toHaveBeenCalledWith(remoteEntity);
+});
+
 describe('binding a remote straight to a device', () => {
   it('never binds without being told which device, and warns before, not after', () => {
     // The warning matters: a bound remote loses double and triple for good, and the hub's
