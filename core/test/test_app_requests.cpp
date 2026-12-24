@@ -426,13 +426,13 @@ TEST_CASE("schedule.add: days as a word, a list, or omitted; toggle is the U8 2 
   REQUIRE(o.ok);
   CHECK(o.index == 0);
   const auto* s = h.sched.get(0);
-  CHECK((s->entity_id == 256 && s->attr_id == 1 && s->minute_of_day == 22 * 60));
+  CHECK((s->actions.first().entity == 256 && s->actions.first().attr == 1 && s->minute_of_day == 22 * 60));
   CHECK(s->weekdays == kWeekdays);
-  CHECK(s->value == Value::make_bool(false));
+  CHECK(s->actions.first().value == Value::make_bool(false));
 
   REQUIRE(h.sched_add(R"({"time":"06:30","days":["mon","fri"],"entity":257,"action":"toggle"})").ok);
   CHECK(h.sched.get(1)->weekdays == ((1u << 1) | (1u << 5)));
-  CHECK(h.sched.get(1)->value == Value::make_u8(2));
+  CHECK(h.sched.get(1)->actions.first().value == Value::make_u8(2));
 
   REQUIRE(h.sched_add(R"({"time":"07:00","entity":257,"action":"on"})").ok);  // days omitted
   CHECK(h.sched.get(2)->weekdays == kEveryDay);
@@ -796,8 +796,8 @@ TEST_CASE("a schedule or timer can apply a scene instead of switching one device
   REQUIRE(o.ok);
   const auto* s = h.sched.get(static_cast<std::size_t>(o.index));
   REQUIRE(s != nullptr);
-  CHECK(s->entity_id == core::kSceneTarget);
-  CHECK(s->attr_id == id);
+  CHECK(s->actions.first().entity == core::kSceneTarget);
+  CHECK(s->actions.first().attr == id);
   CHECK(s->minute_of_day == 22 * 60);
 
   o = h.timer_add(R"({"delay_s":60,"scene":"evening"})");

@@ -22,8 +22,8 @@ void on_fire(void* ctx, std::size_t slot, const core::ScheduleTable<4>::Schedule
   auto* f = static_cast<Fired*>(ctx);
   ++f->count;
   f->slot = slot;
-  f->entity = s.entity_id;
-  f->on = s.value.as_bool();
+  f->entity = s.actions.first().entity;
+  f->on = s.actions.first().value.as_bool();
 }
 
 // 2026-10-12 is a Monday.
@@ -125,11 +125,11 @@ TEST_CASE("ScheduleTable save/load round-trips, including last fired day") {
   REQUIRE(b.active_count() == 2);
   const auto* s0 = b.get(0);
   REQUIRE(s0 != nullptr);
-  CHECK(s0->entity_id == 0x0100);
+  CHECK(s0->actions.first().entity == 0x0100);
   CHECK(s0->minute_of_day == 22 * 60);
   CHECK(s0->weekdays == core::kWeekdays);
-  CHECK(s0->value == hubproto::Value::make_bool(false));
-  CHECK(b.get(1)->value == hubproto::Value::make_u8(2));
+  CHECK(s0->actions.first().value == hubproto::Value::make_bool(false));
+  CHECK(b.get(1)->actions.first().value == hubproto::Value::make_u8(2));
 
   // After a reboot inside the window the schedule must not fire a second time.
   CHECK(b.poll(mon(22, 3), &on_fire, &f) == 0);
@@ -169,10 +169,10 @@ TEST_CASE("ScheduleTable save needs room; load is all-or-nothing") {
 
   // None of the failures touched the existing table.
   REQUIRE(b.active_count() == 1);
-  CHECK(b.get(0)->entity_id == 0x0999);
+  CHECK(b.get(0)->actions.first().entity == 0x0999);
 
   CHECK(b.load(buf, n));
-  CHECK(b.get(0)->entity_id == 0x0100);
+  CHECK(b.get(0)->actions.first().entity == 0x0100);
 }
 
 // ---- sun-relative schedules ---------------------------------------------------------------
@@ -249,7 +249,7 @@ TEST_CASE("sun-relative schedules are stored as they are, and a bad stored point
   REQUIRE(t.add_point(0x100, 1, Value::make_bool(true), pt("sunset+30")) >= 0);
   REQUIRE(t.add_point(0x101, 1, Value::make_bool(false), pt("sunrise-180"), core::kWeekdays) >= 0);
   REQUIRE(t.add(0x102, 1, Value::make_bool(true), 22, 0) >= 0);
-  std::uint8_t buf[128];
+  std::uint8_t buf[512];
   const std::size_t n = t.save(buf, sizeof(buf));
   REQUIRE(n > 0);
   core::ScheduleTable<4> u;
@@ -261,9 +261,9 @@ TEST_CASE("sun-relative schedules are stored as they are, and a bad stored point
   // Corrupt the first schedule's time point: offset +181 / reserved bits / 1440 / 0xFFFF.
   for (std::uint16_t bad : {static_cast<std::uint16_t>(core::solar_point(true, 0) + 181), static_cast<std::uint16_t>(core::solar_point(true, 0) | 0x1000),
                             static_cast<std::uint16_t>(1440), static_cast<std::uint16_t>(0xFFFF)}) {
-    std::uint8_t copy[128];
+    std::uint8_t copy[512];
     std::memcpy(copy, buf, n);
-    core::detail::put_u16_le(copy + 6 + 9, bad);  // header(6) + entity(2) attr(1) value(6)
+    core::detail::put_u16_le(copy + 6, bad);  // header(6), then the entry's time point
     core::ScheduleTable<4> v;
     CAPTURE(bad);
     CHECK_FALSE(v.load(copy, n));
@@ -343,7 +343,7 @@ TEST_CASE("one-offs survive save/load, and v1 buffers (no date) still load") {
   REQUIRE(t.add_point(0x0101, 1, hubproto::Value::make_bool(true), 18 * 60, core::kEveryDay, day) >= 0);
   std::uint8_t buf[256];
   const std::size_t n = t.save(buf, sizeof(buf));
-  REQUIRE(n == 6 + 2 * 20);
+  REQUIRE(n == t.serialized_size());
   core::ScheduleTable<4> u;
   REQUIRE(u.load(buf, n));
   CHECK(u.get(0)->once_day == 0);
@@ -363,8 +363,143 @@ TEST_CASE("one-offs survive save/load, and v1 buffers (no date) still load") {
   CHECK(old.get(0)->once_day == 0);
 
   // A negative date is corruption; a v2 buffer cut short is too.
-  buf[6 + 20 + 16 + 3] = 0x80;
+  const std::size_t entry1 = core::ScheduleTable<4>::kHeaderSize +
+                             core::ScheduleTable<4>::kEntryFixedV3 + core::kActionWireSize;
+  buf[entry1 + 7 + 3] = 0x80;  // the second entry's once_day, top byte
   core::ScheduleTable<4> bad;
   CHECK_FALSE(bad.load(buf, n));
   CHECK_FALSE(bad.load(buf, n - 1));
+}
+
+// ---- action lists, names, ids and the switch (v3) --------------------------
+
+namespace {
+
+using Table = core::ScheduleTable<4>;
+
+struct SeenList {
+  int calls = 0;
+  core::ActionList list{};
+  std::uint8_t id = 0;
+};
+
+void on_list(void* ctx, std::size_t, const Table::Schedule& s) {
+  auto* f = static_cast<SeenList*>(ctx);
+  ++f->calls;
+  f->list = s.actions;
+  f->id = s.id;
+}
+
+core::ActionList three_actions() {
+  core::ActionList l{};
+  core::Action a{};
+  a.attr = 0x01;
+  a.value = hubproto::Value::make_bool(false);
+  a.entity = 0x0100;
+  l.add(a);
+  a.entity = 0x0101;
+  l.add(a);
+  a.entity = 0x0102;
+  a.delay_s = 900;
+  l.add(a);
+  return l;
+}
+
+}  // namespace
+
+TEST_CASE("a schedule fires its whole list of actions") {
+  Table t;
+  const int slot = t.add_point(three_actions(), 22 * 60);
+  REQUIRE(slot == 0);
+  SeenList seen;
+  CHECK(t.poll(mon(22, 0), &on_list, &seen) == 1);
+  CHECK(seen.calls == 1);
+  REQUIRE(seen.list.count == 3);
+  CHECK(seen.list.items[0].entity == 0x0100);
+  CHECK(seen.list.items[2].entity == 0x0102);
+  CHECK(seen.list.items[2].delay_s == 900);
+}
+
+TEST_CASE("a disabled schedule does not fire") {
+  Table t;
+  REQUIRE(t.add_point(three_actions(), 22 * 60) == 0);
+  REQUIRE(t.enable(t.get(0)->id, false));
+  SeenList seen;
+  CHECK(t.poll(mon(22, 0), &on_list, &seen) == 0);
+  CHECK(seen.calls == 0);
+  REQUIRE(t.enable(t.get(0)->id, true));
+  CHECK(t.poll(mon(22, 5), &on_list, &seen) == 1);
+}
+
+TEST_CASE("a v2 blob loads: one action, enabled, a fresh id, last_fired_day kept") {
+  std::uint8_t blob[6 + 20] = {};
+  core::detail::put_u16_le(blob, Table::kMagic);
+  blob[2] = 2;
+  core::detail::put_u16_le(blob + 4, 1);
+  std::uint8_t* e = blob + 6;
+  core::detail::put_u16_le(e, 0x0100);
+  e[2] = 0x01;
+  const auto v = hubproto::Value::make_bool(false);
+  e[3] = static_cast<std::uint8_t>(v.type);
+  e[4] = v.len;
+  std::memcpy(e + 5, v.raw, 4);
+  core::detail::put_u16_le(e + 9, 22 * 60);
+  e[11] = core::kEveryDay;
+  const std::int32_t fired_day = core::civil_day_number(2026, 10, 12);
+  core::detail::put_u32_le(e + 12, static_cast<std::uint32_t>(fired_day));
+  core::detail::put_u32_le(e + 16, 0);
+
+  Table t;
+  REQUIRE(t.load(blob, sizeof(blob)));
+  const Table::Schedule* s = t.get(0);
+  REQUIRE(s != nullptr);
+  REQUIRE(s->actions.count == 1);
+  CHECK(s->actions.items[0].entity == 0x0100);
+  CHECK(s->actions.items[0].delay_s == 0);
+  CHECK(s->enabled);
+  CHECK(s->id != 0);
+  CHECK(s->name[0] == '\0');
+  CHECK(s->last_fired_day == fired_day);
+}
+
+TEST_CASE("a v3 blob survives a round trip with a name and two actions") {
+  Table a;
+  REQUIRE(a.add_point(three_actions(), 22 * 60) == 0);
+  REQUIRE(a.rename(a.get(0)->id, "Evening"));
+  const std::uint8_t id = a.get(0)->id;
+
+  std::uint8_t buf[512];
+  const std::size_t n = a.save(buf, sizeof(buf));
+  REQUIRE(n == a.serialized_size());
+
+  Table b;
+  REQUIRE(b.load(buf, n));
+  const Table::Schedule* s = b.get(0);
+  REQUIRE(s != nullptr);
+  CHECK(s->id == id);
+  CHECK(std::strcmp(s->name, "Evening") == 0);
+  REQUIRE(s->actions.count == 3);
+  CHECK(s->actions.items[2].delay_s == 900);
+}
+
+TEST_CASE("replace_by_id keeps last_fired_day, so an edit at 22:05 does not fire 22:00 again") {
+  Table t;
+  REQUIRE(t.add_point(three_actions(), 22 * 60) == 0);
+  const std::uint8_t id = t.get(0)->id;
+  SeenList seen;
+  CHECK(t.poll(mon(22, 0), &on_list, &seen) == 1);
+
+  Table::Schedule edited = *t.get(0);
+  edited.actions = core::ActionList{};
+  core::Action a{};
+  a.entity = 0x0200;
+  a.attr = 0x01;
+  a.value = hubproto::Value::make_bool(true);
+  edited.actions.add(a);
+  REQUIRE(t.replace_by_id(id, edited));
+  REQUIRE(t.find_by_id(id) != nullptr);
+  CHECK(t.find_by_id(id)->actions.items[0].entity == 0x0200);
+
+  CHECK(t.poll(mon(22, 5), &on_list, &seen) == 0);  // already ran today
+  CHECK(seen.calls == 1);
 }

@@ -958,12 +958,13 @@ void write_schedule(JsonWriter& w, std::size_t index, const S& s, const char* sc
     for (int d = 0; d < 7; ++d) if (s.weekdays & (1u << d)) w.str(kDay[d]);
     w.end_array();
   }
-  if (s.entity_id == kSceneTarget) {
+  if (s.actions.first().entity == kSceneTarget) {
     w.kv("scene", scene != nullptr ? scene : "?").end_object();
     return;
   }
-  w.kv("entity", static_cast<std::int64_t>(s.entity_id)).kv("attr", static_cast<std::int64_t>(s.attr_id))
-      .kv("action", action_name(s.value)).end_object();
+  w.kv("entity", static_cast<std::int64_t>(s.actions.first().entity))
+      .kv("attr", static_cast<std::int64_t>(s.actions.first().attr))
+      .kv("action", action_name(s.actions.first().value)).end_object();
 }
 
 // `S` is SceneTable<..>::Scene: {"name":"evening","actions":[{"entity":256,"attr":1,"value":true},…]}
