@@ -654,6 +654,7 @@ inline const char* event_what(const Event& e) noexcept {
         case ChipEv::Resumed: return "resumed";
         case ChipEv::Rebooted: return "rebooted";
         case ChipEv::Flapping: return "flapping";
+        case ChipEv::Reset: return "reset";
       }
       return "unknown";
     case EventKind::Reconcile:

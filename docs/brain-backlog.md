@@ -141,9 +141,11 @@ We started this with `chips`. To finish:
   device_type=chip (0x0A), entity_id = chip_id, attrs 0x70–0x75 (uptime, heap, boot_id, rx/tx frames, CRC errors); `chips` prints
   the telemetry. Still open: Matter diagnostic clusters, radio quality
   (RSSI/LQI). (Detail: [../backlog.md](backlog.md#chip-health-timeouts-and-recovery)).
-- **Hardware EN-reset lines** — plan the extra two wires (S3 GPIO → each C6
-  EN via a MOSFET) before the soldered rev freezes, so the brain can
-  hard-reset a wedged co-processor.
+- ~~**Hardware EN-reset lines**~~ ✅ done (`core::ChipResetPolicy` +
+  `firmware/brain-s3/main/chip_reset.hpp`): `GPIO10` → Zigbee C6 `RST`,
+  `GPIO11` → Thread C6 `RST` (direct wire, open-drain Hi-Z idle, 100 ms LOW
+  pulse, exponential backoff + OTA guard + console `chip_reset`; see
+  [hardware-wiring.md](hardware-wiring.md)).
 
 ## 7. Event history (and the recorder, Phase 7)
 

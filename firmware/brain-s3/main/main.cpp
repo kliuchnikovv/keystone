@@ -64,6 +64,8 @@
 #include "core/radio_coordinator.hpp"
 #include "core/state_machine.hpp"
 #include "core/chip_monitor.hpp"
+#include "core/chip_reset_policy.hpp"
+#include "chip_reset.hpp"
 #include "core/command_dispatcher.hpp"
 #include "core/reconciler.hpp"
 #include "core/ota_verifier.hpp"
@@ -409,6 +411,9 @@ constexpr int kZbRxGpio = 6;
 // UART2 = Thread border router / Matter (chip 0x02).
 constexpr int kThTxGpio = 8;
 constexpr int kThRxGpio = 9;
+// Hardware EN/RST lines (direct wire, open-drain, idle high-Z; docs/hardware-wiring.md).
+constexpr gpio_num_t kZbResetGpio = GPIO_NUM_10;
+constexpr gpio_num_t kThResetGpio = GPIO_NUM_11;
 
 // The chip ids of the hub. They come from the shared protocol layer: the
 // co-processor sends its Matter reports under the same ids, and a mismatch
@@ -766,6 +771,7 @@ struct ChipStats {
 ChipStats g_chip_stats[16] = {};
 
 core::ChipMonitor* g_monitor = nullptr;  // set in app_main
+core::ChipResetPolicy* g_reset_policy = nullptr;  // set in app_main
 // The hub's bus, so a console command can talk to a chip without going through
 // the main loop (the Matter commissioner needs to ask the co-processor for its
 // Thread dataset and wait for the answer).
@@ -812,6 +818,33 @@ void on_chip_event(void* /*ctx*/, std::uint8_t chip, core::ChipMonitor::Event ev
       ESP_LOGE(kTag, "chip 0x%02x (%s) is FLAPPING: %lu reboots in 5 min "
                "(crash loop, or the bootloader keeps reverting a bad OTA image)",
                chip, chip_label(chip), static_cast<unsigned long>(value));
+      break;
+  }
+}
+
+void on_chip_reset_event(void* /*ctx*/, std::uint8_t chip, core::ChipResetPolicy::Event ev,
+                         std::uint32_t value) {
+  switch (ev) {
+    case core::ChipResetPolicy::Event::AutoReset: {
+      const hubproto::Value arg = hubproto::Value::make_u32(value);
+      ev_attr(core::EventKind::Chip, 0, 0, &arg,
+              static_cast<std::uint8_t>(core::ChipEv::Reset), chip);
+      ESP_LOGW(kTag, "chip 0x%02x (%s): auto hardware reset triggered (attempt #%lu)",
+               chip, chip_label(chip), static_cast<unsigned long>(value));
+      break;
+    }
+    case core::ChipResetPolicy::Event::ManualReset: {
+      const hubproto::Value arg = hubproto::Value::make_u32(value);
+      ev_attr(core::EventKind::Chip, 0, 0, &arg,
+              static_cast<std::uint8_t>(core::ChipEv::Reset), chip);
+      ESP_LOGI(kTag, "chip 0x%02x (%s): manual hardware reset triggered (total #%lu)",
+               chip, chip_label(chip), static_cast<unsigned long>(value));
+      break;
+    }
+    case core::ChipResetPolicy::Event::GaveUp:
+      ESP_LOGE(kTag, "chip 0x%02x (%s): still silent after %lu hardware resets — "
+               "pausing auto-reset (use `chip_reset %s` to retry manually)",
+               chip, chip_label(chip), static_cast<unsigned long>(value), chip_label(chip));
       break;
   }
 }
@@ -1141,7 +1174,7 @@ void on_bus_forward(void* ctx, const hubproto::Header& h,
 // ---- Console <-> main-loop request channel --------------------------------
 enum ReqKind { REQ_HOME, REQ_GET, REQ_SETONOFF, REQ_TIMER, REQ_TIMERS, REQ_CANCEL,
                REQ_AT, REQ_SCHEDULES, REQ_UNSCHEDULE,
-               REQ_CHIPS, REQ_LOG,
+               REQ_CHIPS, REQ_CHIP_RESET, REQ_LOG,
                REQ_PAIR, REQ_UNPAIR, REQ_IDENTIFY,
                REQ_WIFI_JOIN, REQ_WIFI_STATUS, REQ_WIFI_SCAN,
                REQ_TIME, REQ_TZ,
@@ -3376,9 +3409,35 @@ int cmd_sun(int /*argc*/, char** /*argv*/) {
 }
 
 int cmd_chips(int /*argc*/, char** /*argv*/) {
-  char buf[384];
+  char buf[512];
   Req r{};
   r.kind = REQ_CHIPS;
+  r.out = buf;
+  r.out_cap = sizeof(buf);
+  printf(submit(r) ? "%s" : "timeout\n", buf);
+  return 0;
+}
+
+int cmd_chip_reset(int argc, char** argv) {
+  if (argc != 2) {
+    printf("usage: chip_reset <zigbee|thread|1|2>\n");
+    return 1;
+  }
+  std::uint8_t chip = 0;
+  if (std::strcmp(argv[1], "zigbee") == 0 || std::strcmp(argv[1], "1") == 0 ||
+      std::strcmp(argv[1], "0x01") == 0) {
+    chip = kZigbeeChipId;
+  } else if (std::strcmp(argv[1], "thread") == 0 || std::strcmp(argv[1], "2") == 0 ||
+             std::strcmp(argv[1], "0x02") == 0) {
+    chip = kThreadChipId;
+  } else {
+    printf("unknown chip '%s' (expected zigbee, thread, 1, or 2)\n", argv[1]);
+    return 1;
+  }
+  char buf[128];
+  Req r{};
+  r.kind = REQ_CHIP_RESET;
+  r.id = chip;
   r.out = buf;
   r.out_cap = sizeof(buf);
   printf(submit(r) ? "%s" : "timeout\n", buf);
@@ -3910,6 +3969,7 @@ void start_console() {
   reg_cmd("webplain", "webplain [on|off] - allow plain ws:// next to TLS (development only)", &cmd_webplain);
   reg_cmd("unschedule", "unschedule <n> - delete a schedule", &cmd_unschedule);
   reg_cmd("chips", "list known co-processor chips + traffic", &cmd_chips);
+  reg_cmd("chip_reset", "chip_reset <zigbee|thread|1|2> - pulse hardware EN/RST line of a C6", &cmd_chip_reset);
   reg_cmd("log", "log on|off - enable/disable verbose event log", &cmd_log);
   reg_cmd("pair", "pair [sec] - open Zigbee network for joining (default 180s)", &cmd_pair);
   reg_cmd("unpair", "unpair <id> - drop a device from the network", &cmd_unpair);
@@ -6166,6 +6226,22 @@ extern "C" void app_main(void) {
   g_monitor = &monitor;
   monitor.on_event(&on_chip_event, nullptr);
   disp.set_alive_filter(&core::ChipMonitor::alive_thunk, &monitor);
+
+  static fw::ChipResetLines reset_lines;
+  ESP_ERROR_CHECK(reset_lines.add(kZigbeeChipId, kZbResetGpio, /*active_high=*/false));
+  ESP_ERROR_CHECK(reset_lines.add(kThreadChipId, kThResetGpio, /*active_high=*/false));
+  static core::ChipResetPolicy reset_policy(core::ChipResetPolicy::Config{});
+  g_reset_policy = &reset_policy;
+  reset_policy.register_chip(kZigbeeChipId);
+  reset_policy.register_chip(kThreadChipId);
+  reset_policy.set_reset(&fw::ChipResetLines::pulse_thunk, &reset_lines);
+  reset_policy.set_guard(
+      [](void* /*ctx*/, std::uint8_t /*chip_id*/) noexcept -> bool {
+        return (g_ota == nullptr || !g_ota->running()) &&
+               (g_dev_ota == nullptr || !g_dev_ota->running());
+      },
+      nullptr);
+  reset_policy.on_event(&on_chip_reset_event, nullptr);
   static EXT_RAM_BSS_ATTR Rules rules(disp, &now_ms, nullptr);
 
   static EXT_RAM_BSS_ATTR fw::OtaJob ota_job(bus);
@@ -6362,6 +6438,7 @@ extern "C" void app_main(void) {
     }
     disp.poll(t);
     monitor.poll(t);
+    reset_policy.poll(monitor, t);
     if (g_verify_req.pending) {
       g_verify_req.pending = false;
       const auto* ci = monitor.info(g_verify_req.chip);
@@ -7156,6 +7233,13 @@ extern "C" void app_main(void) {
                 static_cast<unsigned>(ci != nullptr ? ci->boot_id : 0),
                 static_cast<unsigned long>(ci != nullptr ? ci->reboots : 0),
                 g_monitor->recent_reboots(id, now)));
+            if (const auto* rs = g_reset_policy != nullptr ? g_reset_policy->stats(id) : nullptr;
+                rs != nullptr && (rs->total_resets > 0 || rs->gave_up)) {
+              off += static_cast<std::size_t>(std::snprintf(
+                  r->out + off, r->out_cap - off, "  hw_resets: %lu%s\n",
+                  static_cast<unsigned long>(rs->total_resets),
+                  rs->gave_up ? " (auto-reset paused)" : ""));
+            }
             hubproto::Value v{};
             if (reg.get_value(id, hubproto::chip_attr::kHeapFree, v)) {
               off += static_cast<std::size_t>(std::snprintf(
@@ -7187,6 +7271,19 @@ extern "C" void app_main(void) {
             }
           }
           if (off == 0) std::snprintf(r->out, r->out_cap, "no chips seen yet\n");
+          break;
+        }
+        case REQ_CHIP_RESET: {
+          const auto chip = static_cast<std::uint8_t>(r->id);
+          if (g_reset_policy != nullptr && g_reset_policy->trigger_manual(chip, now_ms(nullptr))) {
+            std::snprintf(r->out, r->out_cap, "pulsed RST on chip 0x%02x (%s) for %lu ms\n",
+                          static_cast<unsigned>(chip), chip_label(chip),
+                          static_cast<unsigned long>(fw::ChipResetLines::kDefaultPulseMs));
+          } else {
+            std::snprintf(r->out, r->out_cap,
+                          "cannot reset chip 0x%02x (%s): busy, unregistered, or OTA in progress\n",
+                          static_cast<unsigned>(chip), chip_label(chip));
+          }
           break;
         }
         case REQ_LOG: {

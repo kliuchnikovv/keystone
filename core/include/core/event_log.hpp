@@ -44,7 +44,7 @@ enum class CmdSource : std::uint8_t {
 inline constexpr std::uint8_t kCmdSourceMax = 9;
 
 enum class SceneVia : std::uint8_t { Console = 0, App = 1, Rule = 2, Schedule = 3, Timer = 4 };
-enum class ChipEv : std::uint8_t { Lost = 0, Resumed = 1, Rebooted = 2, Flapping = 3 };
+enum class ChipEv : std::uint8_t { Lost = 0, Resumed = 1, Rebooted = 2, Flapping = 3, Reset = 4 };
 enum class ReconcileEv : std::uint8_t { Corrected = 0, Adopted = 1 };
 enum class PairingEv : std::uint8_t { Opened = 0, Unpair = 1, Identify = 2 };
 

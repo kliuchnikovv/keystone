@@ -8,6 +8,7 @@ add_executable(core_tests
   test_state_machine.cpp
   test_command_dispatcher.cpp
   test_chip_monitor.cpp
+  test_chip_reset_policy.cpp
   test_reconciler.cpp
   test_ota_verifier.cpp
   test_rule_engine.cpp
