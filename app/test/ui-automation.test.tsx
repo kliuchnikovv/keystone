@@ -10,7 +10,9 @@ import { Home } from '../src/ui/Home';
 import type { Entity } from '../src/protocol/messages';
 import { AutomationBuilder, type AutomationBuilderProps } from '../src/ui/AutomationBuilder';
 import { NewAutomation, type NewAutomationProps } from '../src/ui/NewAutomation';
-import { emptyAutomationDraft, PRESET_AUTOMATIONS, type AutomationDraft } from '../src/model/automation';
+import { attrOptions, emptyAutomationDraft, PRESET_AUTOMATIONS, type ActionDraft, type AutomationDraft } from '../src/model/automation';
+import { AutomationTimeline } from '../src/ui/AutomationTimeline';
+import { useState } from 'react';
 import { MockHub, defaultEntities } from '../tools/mock-hub/hub';
 
 const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLike;
@@ -132,277 +134,6 @@ describe('Rooms', () => {
 // The current AutomationsScreen has a unified list and a single "Create automation" entry
 // point (NewAutomation → AutomationBuilder). Those flows are covered by "The automation
 // builder" and "The examples screen" describe blocks below.
-
-describe('Schedules (via AutomationBuilder)', () => {
-  it.skip('creates a schedule and deletes it after a second tap', async () => {
-    await openApp();
-    await gotoAutomations();
-    expect(screen.getByText(/No schedules/)).toBeTruthy();
-
-    click('Add schedule');
-    click('Save schedule'); // nothing filled in
-    expect(await screen.findByText(/Time must look like 07:30/)).toBeTruthy();
-    type('Time', '22:00');
-    click('Save schedule');
-    expect(await screen.findByText('Pick a device')).toBeTruthy();
-    click('Device');
-    click('Choose lamp');
-    click('Weekdays');
-    click('Action Off');
-    click('Save schedule');
-
-    const item = await screen.findByLabelText('schedule 22:00 · Off lamp');
-    expect(within(item).getByText('Weekdays')).toBeTruthy();
-    expect(hub.schedules).toHaveLength(1);
-    // The section header carries the count.
-    expect(screen.getByText('SCHEDULES').parentElement?.textContent ?? '').toContain('1');
-
-    click('Delete schedule 22:00 · Off lamp');
-    expect(hub.schedules).toHaveLength(1); // the first tap only arms it
-    fireEvent.click(screen.getByText('Confirm'));
-    await waitFor(() => expect(hub.schedules).toHaveLength(0));
-    await screen.findByText(/No schedules/);
-  });
-
-  it.skip('a one-off on a date: the form asks for the date, refuses a past or invalid one, the card says "Once"', async () => {
-    await openApp();
-    await gotoAutomations();
-    click('Add schedule');
-    type('Time', '19:00');
-    click('Device');
-    click('Choose lamp');
-    click('Once, on a date');
-    type('Date', '2001-01-01');
-    click('Save schedule');
-    expect(await screen.findByText('That date has already passed')).toBeTruthy();
-    type('Date', '2099-02-30');
-    click('Save schedule');
-    expect(await screen.findByText(/Date must look like/)).toBeTruthy();
-    type('Date', '2099-10-20');
-    click('Save schedule');
-    const item = await screen.findByLabelText('schedule 19:00 · Off lamp');
-    expect(within(item).getByText('Once, 20 Oct 2099')).toBeTruthy();
-    expect(hub.schedules[0]).toMatchObject({ days: 'once', date: '2099-10-20' });
-  });
-
-  it.skip('picking individual days works, and none selected is refused', async () => {
-    await openApp();
-    await gotoAutomations();
-    click('Add schedule');
-    type('Time', '06:30');
-    click('Device');
-    click('Choose plug1');
-    click('Pick days');
-    click('Save schedule');
-    expect(await screen.findByText('Pick at least one day')).toBeTruthy();
-    click('Day Mon');
-    click('Day Fri');
-    click('Save schedule');
-    await screen.findByLabelText('schedule 06:30 · Off plug1');
-    expect(hub.schedules[0]!.days).toEqual(['mon', 'fri']);
-    expect(screen.getByText('Mon, Fri')).toBeTruthy();
-  });
-});
-
-describe('Timers', () => {
-  it.skip('starts a timer from a preset, shows the countdown and cancels it', async () => {
-    await openApp();
-    await gotoAutomations();
-    openSection('Timers');
-    click('Add timer');
-    click('Device');
-    click('Choose lamp');
-    click('Action On');
-    // The wheel: scroll the minutes to 15.
-    scrollWheel('minutes', 102); // 15 min
-    click('Start timer');
-    const item = await screen.findByLabelText('timer On lamp');
-    expect(within(item).getByText('in 15 min')).toBeTruthy();
-    click('Delete timer On lamp');
-    fireEvent.click(screen.getByText('Confirm'));
-    await screen.findByText('No timers running.');
-  });
-
-  it.skip('a timer with no time is refused', async () => {
-    await openApp();
-    await gotoAutomations();
-    openSection('Timers');
-    click('Add timer');
-    click('Device');
-    click('Choose lamp');
-    // The wheel says zero minutes: there is nothing to wait for.
-    scrollWheel('minutes', 0);
-    click('Start timer');
-    expect(await screen.findByText('Enter how many minutes')).toBeTruthy();
-    expect(hub.timersCount()).toBe(0);
-  });
-
-  it.skip('a timer that fires disappears from the list and switches the device', async () => {
-    await openApp();
-    await gotoAutomations();
-    openSection('Timers');
-    await act(async () => {
-      // 1 s is below the form's smallest preset, so ask the hub directly, as another client would.
-      const ws = new NodeWebSocket(hub.url);
-      await new Promise<void>((r) => ws.on('open', () => r()));
-      ws.send(JSON.stringify({ type: 'hello', v: 1, token: hub.token }));
-      await new Promise((r) => setTimeout(r, 100));
-      ws.send(JSON.stringify({ type: 'req', id: 1, op: 'timer.add', args: { entity: 257, action: 'on', delay_s: 1 } }));
-      await new Promise((r) => setTimeout(r, 100));
-      ws.close();
-    });
-    await screen.findByLabelText('timer On lamp');
-    await waitFor(() => expect(screen.queryByLabelText('timer On lamp')).toBeNull(), { timeout: 3000 });
-    click('Home');
-    await waitFor(() => expect(screen.getByLabelText('lamp is on')).toBeTruthy());
-  });
-});
-
-describe('Rules', () => {
-  it.skip('a rule can watch the phone: "when I am home, the hall light on"', async () => {
-    // The phone reports first, so it becomes a device the rule can point at.
-    hub.entities.push({
-      id: 0x0f80,
-      name: 'My phone',
-      room: null,
-      chip: 0xfe,
-      device: 'phone',
-      attrs: [{ id: 0x52, name: 'home', vt: 'bool', flags: ['r', 'rep'], value: true }],
-    });
-    await openApp();
-    await gotoAutomations();
-    openSection('Rules');
-    click('Add rule');
-
-    click('When: what to look at');
-    click('Choose My phone · Home');
-    click('When: comparison');
-    click('When is');
-    click('When: At home');
-
-    click('Then: what to set');
-    click('Choose lamp · Power');
-    click('Then: On');
-    click('Save rule');
-
-    await screen.findByLabelText('rule 1');
-    expect(hub.rules[0]).toMatchObject({
-      when: { entity: 0x0f80, attr: 0x52, op: '==', value: true },
-      then: { entity: 0x0101, attr: 1, value: true },
-    });
-    // The rule reads in words, like every other rule.
-    expect(screen.getByText(/When My phone At home/)).toBeTruthy();
-  });
-
-  it.skip('builds a rule with every option and reads it back as a sentence', async () => {
-    await openApp();
-    await gotoAutomations();
-    openSection('Rules');
-    expect(screen.getByText(/No rules/)).toBeTruthy();
-    click('Add rule');
-
-    // The rule is built from blocks: WHEN, then AND, then THEN.
-    click('When: what to look at');
-    click('Choose Motion sensor 0x0102 · Presence');
-    click('When: comparison');
-    click('When is');
-    click('When: Someone is there');
-
-    click('Then: what to set');
-    click('Choose lamp · Power');
-    click('Then: On');
-    click('More options');
-    click('Between times');
-    type('From', '18:00');
-    type('To', '23:00');
-    click('Add a condition');
-    click('Only while 1: what to look at');
-    click('Choose plug1 · Power draw');
-    click('Only while 1: comparison');
-    click('Only while 1 is above');
-    type('Only while 1 value', '5');
-    type('Cooldown (seconds)', '300');
-    click('Save rule');
-
-    const item = await screen.findByLabelText('rule 1');
-    expect(within(item).getByText(/When Motion sensor 0x0102 Someone is there, turn lamp on/)).toBeTruthy();
-    expect(within(item).getByText(/between 18:00 and 23:00 · only while plug1 power draw is above 5 W · at most once per 5 min/)).toBeTruthy();
-    expect(hub.rules[0]).toMatchObject({
-      when: { entity: 258, attr: 0x50, op: '==', value: true },
-      then: { entity: 257, attr: 1, value: true },
-      between: { from: '18:00', to: '23:00' },
-      and: { entity: 256, attr: 0x13, op: '>', value: 5 },
-      cooldown_s: 300,
-    });
-
-    click('Delete rule 1');
-    fireEvent.click(screen.getByText('Confirm'));
-    await screen.findByText(/No rules/);
-    expect(hub.rules).toHaveLength(0);
-  });
-
-  it.skip('shows the rule as a sentence while it is being built', async () => {
-    await openApp();
-    await gotoAutomations();
-    openSection('Rules');
-    click('Add rule');
-    // A half-built rule says what is missing rather than pretending to be complete.
-    expect(screen.getByText('When … → then …')).toBeTruthy();
-    click('When: what to look at');
-    click('Choose Motion sensor 0x0102 · Presence');
-    click('When: comparison');
-    click('When is');
-    click('When: Someone is there');
-    expect(screen.getByText(/When Motion sensor 0x0102 Someone is there/)).toBeTruthy();
-  });
-
-  it.skip('says what is missing, in the order the form reads', async () => {
-    await openApp();
-    await gotoAutomations();
-    openSection('Rules');
-    click('Add rule');
-    click('Save rule');
-    expect(await screen.findByText('When: pick what starts the rule')).toBeTruthy();
-    click('When: what to look at');
-    click('Choose plug1 · Power draw');
-    click('When: comparison');
-    click('When is above');
-    type('When value', 'lots');
-    click('Save rule');
-    expect(await screen.findByText('When: Enter a number')).toBeTruthy();
-    type('When value', '1500');
-    click('Save rule');
-    expect(await screen.findByText('Then: pick what to set')).toBeTruthy();
-    expect(hub.rules).toHaveLength(0);
-  });
-
-  it.skip('brightness is entered in percent', async () => {
-    await openApp();
-    await gotoAutomations();
-    openSection('Rules');
-    click('Add rule');
-    click('When: what to look at');
-    click('Choose Motion sensor 0x0102 · Presence');
-    click('Then: what to set');
-    click('Choose lamp · Brightness');
-    type('Then value', '50');
-    click('Save rule');
-    await screen.findByLabelText('rule 1');
-    expect(hub.rules[0]!.then).toMatchObject({ attr: 0x02, value: 127 });
-    expect(screen.getByText(/set lamp brightness to 50 %/)).toBeTruthy();
-  });
-
-  it.skip('only writable attributes are offered for the action', async () => {
-    await openApp();
-    await gotoAutomations();
-    openSection('Rules');
-    click('Add rule');
-    click('Then: what to set');
-    expect(screen.getByLabelText('Choose lamp · Brightness')).toBeTruthy();
-    expect(screen.queryByLabelText('Choose plug1 · Power draw')).toBeNull();
-    expect(screen.queryByLabelText('Choose Motion sensor 0x0102 · Presence')).toBeNull();
-  });
-});
 
 describe('Editing a scene', () => {
   const evening = () => ({ name: 'evening', actions: [
@@ -575,81 +306,12 @@ describe('The sun', () => {
     expect(hub.location).toBeNull();
   });
 
-  it.skip('a schedule can be set at sunset; without a location the card says it waits, with one it does not', async () => {
-    await openApp();
-    await gotoAutomations();
-    click('Add schedule');
-    click('Time: sunset');
-    expect((screen.getByLabelText('Time') as HTMLInputElement).value).toBe('sunset');
-    expect(screen.getByText(/needs its location first/)).toBeTruthy();
-    type('Time', 'sunset+30');
-    expect(screen.getByText(/30 min after sunset/)).toBeTruthy();
-    click('Device');
-    fireEvent.click(await screen.findByText('plug1'));
-    click('Save schedule');
-    await screen.findByLabelText('schedule 30 min after sunset · Off plug1');
-    expect(hub.schedules[0]).toMatchObject({ time: 'sunset+30', entity: 0x0100 });
-    expect(screen.getByText(/waiting for the hub's location/)).toBeTruthy();
-
-    click('Settings');
-    click('Location');
-    click('Set location');
-    type('Latitude', '50');
-    type('Longitude', '14');
-    click('Save location');
-    await screen.findByText(/sunrise 06:00/);
-    // Back out of the Hub screen into the dock.
-    click('Back to Settings');
-    click('Automations');
-    openSection('Schedules');
-    await screen.findByLabelText('schedule 30 min after sunset · Off plug1');
-    expect(screen.queryByText(/waiting for the hub's location/)).toBeNull();
-  });
 });
 
 describe('Automations that apply a scene', () => {
   const night = { name: 'night', actions: [{ entity: 0x0101, attr: 1, value: true }] };
 
-  it.skip('without scenes the forms offer only devices', async () => {
-    await openApp();
-    await gotoAutomations();
-    click('Add schedule');
-    expect(screen.queryByLabelText('Target a scene')).toBeNull();
-  });
 
-  it.skip('a schedule, a timer and a rule can each target a scene', async () => {
-    hub.scenes.push(night);
-    await openApp();
-    await gotoAutomations();
-
-    click('Add schedule');
-    click('Target a scene');
-    click('Scene night');
-    type('Time', '22:00');
-    click('Save schedule');
-    await screen.findByLabelText('schedule 22:00 · Scene night');
-    expect(hub.schedules[0]).toMatchObject({ time: '22:00', scene: 'night' });
-
-    openSection('Timers');
-    click('Add timer');
-    click('Target a scene');
-    click('Scene night');
-    scrollWheel('minutes', 34); // 5 min
-    click('Start timer');
-    await screen.findByLabelText('timer Scene night');
-    expect(hub.timersCount()).toBe(1);
-
-    openSection('Rules');
-    click('Add rule');
-    click('Apply a scene');
-    click('Scene night');
-    fireEvent.click(screen.getByLabelText('When: what to look at')); // pick the trigger
-    fireEvent.click(await screen.findByText('Motion sensor 0x0102 · Presence'));
-    click('Save rule');
-    await screen.findByLabelText('rule 1');
-    expect(hub.rules[0]!.then).toEqual({ scene: 'night' });
-    expect(screen.getByLabelText('rule 1').textContent).toContain('apply scene night');
-  });
 
   it('a scene that something uses cannot be deleted, and the hub says why', async () => {
     hub.scenes.push(night);
@@ -793,39 +455,71 @@ describe('The automation builder', () => {
   it('saves a time of day as a schedule', async () => {
     const { onSubmit } = renderBuilder(emptyAutomationDraft('timeOfDay'));
     type('Time', '22:00');
-    click('Then: what to set');
+    click('Step 1: what to change');
     click('Choose lamp · Power');
-    click('Then: Off');
+    click('Step 1: Off');
     click('Save automation');
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('schedule.add', { time: '22:00', days: 'daily', entity: 257, action: 'off' }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('automation.add', { time: '22:00', days: 'daily', then: [{ entity: 257, attr: 1, value: false }] }));
   });
 
   it('saves a delay as a timer, and a date as a one-off schedule', async () => {
     const { onSubmit } = renderBuilder(emptyAutomationDraft('delay'));
-    type('Minutes', '10');
-    click('Then: what to set');
+    click('Step 1: what to change');
     click('Choose lamp · Power');
-    click('Then: On');
+    click('Step 1: On');
+    click('Preset 15 minutes');
     click('Save automation');
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('timer.add', { entity: 257, action: 'on', delay_s: 600 }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('automation.add', { then: [{ entity: 257, attr: 1, value: true, after: 900 }] }));
 
     cleanup();
     const second = renderBuilder(emptyAutomationDraft('date'));
     type('Date', '2099-12-31');
     type('Time', '19:00');
-    click('Then: what to set');
+    click('Step 1: what to change');
     click('Choose lamp · Power');
-    click('Then: Off');
+    click('Step 1: Off');
     click('Save automation');
-    await waitFor(() => expect(second.onSubmit).toHaveBeenCalledWith('schedule.add', { time: '19:00', date: '2099-12-31', entity: 257, action: 'off' }));
+    await waitFor(() => expect(second.onSubmit).toHaveBeenCalledWith('automation.add', { time: '19:00', date: '2099-12-31', then: [{ entity: 257, attr: 1, value: false }] }));
   });
 
-  it('a scene is offered as the action only when there are scenes', () => {
+  it('a scene is offered as a step only when there are scenes', () => {
     renderBuilder(emptyAutomationDraft('device'));
-    expect(screen.queryByLabelText('Apply a scene')).toBeNull();
+    expect(screen.queryByLabelText('Add a scene step')).toBeNull();
     cleanup();
     renderBuilder(emptyAutomationDraft('device'), { scenes });
-    expect(screen.getByLabelText('Apply a scene')).toBeTruthy();
+    expect(screen.getByLabelText('Add a scene step')).toBeTruthy();
+  });
+
+  it('several devices and a later step are one automation', async () => {
+    const { onSubmit } = renderBuilder({
+      ...emptyAutomationDraft('device'),
+      trigger: { option: null, op: '==', value: 'on' },
+    });
+    click('When: what to look at');
+    click('Choose Motion sensor 0x0102 · Presence');
+    click('When: Someone is there');
+    click('Step 1: what to change');
+    click('Choose lamp · Power');
+    click('Step 1: On');
+    click('Add a device to step 1');
+    click('Choose plug1 · Power');
+    click('Add a step later');
+    scrollWheel('minutes', 6 * 34);  // 30 minutes
+    click('Add the step');
+    click('Step 2: what to change');
+    click('Choose lamp · Power');
+    click('Step 2: Off');
+    click('Save automation');
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith('automation.add', {
+        when: { entity: 258, attr: 0x50, op: '==', value: true },
+        then: [
+          { entity: 257, attr: 1, value: true },
+          { entity: 256, attr: 1, value: true },
+          { entity: 257, attr: 1, value: false, after: 1800 },
+        ],
+      }),
+    );
   });
 
   it('an example that still needs a device says so instead of sending anything', async () => {
@@ -844,11 +538,11 @@ describe('The automation builder', () => {
     click('When: what starts it');
     click('Choose A time of day');
     type('Time', '07:30');
-    click('Then: what to set');
+    click('Step 1: what to change');
     click('Choose lamp · Power');
-    click('Then: On');
+    click('Step 1: On');
     click('Save automation');
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('schedule.add', { time: '07:30', days: 'daily', entity: 257, action: 'on' }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('automation.add', { time: '07:30', days: 'daily', then: [{ entity: 257, attr: 1, value: true }] }));
   });
 });
 
@@ -1009,17 +703,18 @@ describe('The corners', () => {
     const onSubmit = vi.fn(async () => true);
     render(<AutomationBuilder entities={defaultEntities()} scenes={[]} hasLocation={false} initial={emptyAutomationDraft('device')}
       busy={false} onSubmit={onSubmit} onCancel={() => {}} />);
-    click('Then: what to set');
+    click('Step 1: what to change');
     click('Choose lamp · Brightness');
-    type('Then value', '50');
-    // a schedule can only switch a device on or off: the old number does not fit
+    type('Step 1 value', '50');
+    // a brightness is not an on/off: the old number must not follow the new device
+    click('Remove lamp · Brightness from step 1');
     click('When: what starts it');
     click('Choose A time of day');
     type('Time', '22:00');
-    click('Then: what to set');
+    click('Step 1: what to change');
     click('Choose plug1 · Power');
     click('Save automation');
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('schedule.add', { time: '22:00', days: 'daily', entity: 256, action: 'off' }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('automation.add', { time: '22:00', days: 'daily', then: [{ entity: 256, attr: 1, value: false }] }));
   });
 
   it('a schedule offers only the on/off switch, not another kind of yes/no', () => {
@@ -1033,5 +728,76 @@ describe('The corners', () => {
     click('Then: what to set');
     expect(screen.getByLabelText('Choose plug1 · Power')).toBeTruthy();
     expect(screen.queryByLabelText('Choose box · Door open')).toBeNull();
+  });
+});
+
+// ---- the timeline of steps -------------------------------------------------------------
+
+describe('The timeline of steps', () => {
+  const entities = defaultEntities();
+
+  const renderTimeline = (actions: ActionDraft[] = []) => {
+    const onChange = vi.fn();
+    const Harness = () => {
+      const [a, setA] = useState<ActionDraft[]>(actions);
+      return (
+        <AutomationTimeline
+          actions={a}
+          onChange={(next) => { setA(next); onChange(next); }}
+          entities={entities}
+          scenes={[]}
+          groups={[]}
+        />
+      );
+    };
+    render(<Harness />);
+    return { onChange };
+  };
+
+  const dev = (label: string, value: string, after = 0): ActionDraft => ({
+    option: attrOptions(entities, { writable: true }).find((o) => o.label === label)!,
+    value,
+    scene: null,
+    after,
+  });
+
+  it('groups actions by their delay and heads each group with the delay', () => {
+    renderTimeline([dev('lamp · Power', 'on'), dev('plug1 · Power', 'off', 1800)]);
+    expect(screen.getByText('NOW')).toBeTruthy();
+    expect(screen.getByText('30 MIN LATER')).toBeTruthy();
+  });
+
+  it('turning off three plugs is one row with three devices, and sends three actions', () => {
+    const { onChange } = renderTimeline([dev('lamp · Power', 'off')]);
+    click('Add a device to step 1');
+    click('Choose plug1 · Power');
+    expect(onChange).toHaveBeenCalled();
+    const sent = onChange.mock.calls.at(-1)![0] as ActionDraft[];
+    expect(sent).toHaveLength(2);
+    expect(sent.every((a) => a.value === 'off' && a.after === 0)).toBe(true);
+    // Both devices are in the same row, under one value.
+    expect(screen.getAllByLabelText(/^Remove .* from step 1$/)).toHaveLength(2);
+  });
+
+  it('adding a later step asks for the delay and puts the action in its own group', () => {
+    const { onChange } = renderTimeline([dev('lamp · Power', 'on')]);
+    click('Add a step later');
+    scrollWheel('minutes', 6 * 34); // 30 minutes
+    click('Add the step');
+    const sent = onChange.mock.calls.at(-1)![0] as ActionDraft[];
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.after).toBe(1800);
+    expect(screen.getByText('30 MIN LATER')).toBeTruthy();
+  });
+
+  it('never says "scene" or "group" on the way to several devices', () => {
+    renderTimeline([dev('lamp · Power', 'off')]);
+    expect(screen.queryByText(/scene/i)).toBeNull();
+    expect(screen.getByLabelText('Add a device to step 1')).toBeTruthy();
+  });
+
+  it('a step that is still empty says so instead of looking finished', () => {
+    renderTimeline([{ option: null, value: '', scene: null, after: 0 }]);
+    expect(screen.getByText('Pick a device')).toBeTruthy();
   });
 });

@@ -29,8 +29,10 @@ import {
   type ConditionDraft,
   type TriggerKind,
 } from '../model/automation';
-import type { Days, Entity, Scene, Weekday } from '../protocol/messages';
-import { Button, Chip, ChipRow, Choice, ErrorText, Input } from './controls';
+import type { Days, Entity, Group, Scene, Weekday } from '../protocol/messages';
+import { Button, Chip, ChipRow, Choice, ConfirmDelete, ErrorText, Input } from './controls';
+import { AutomationTimeline } from './AutomationTimeline';
+import { formatCountdown, suggestName } from '../model/automation';
 import { useTheme } from './theme';
 
 /** The kinds of "when", named the way a person names them — never "rule/schedule/timer". */
@@ -46,11 +48,14 @@ const DAY_LABEL: Record<Weekday, string> = { mon: 'Mon', tue: 'Tue', wed: 'Wed',
 export interface AutomationBuilderProps {
   entities: Entity[];
   scenes: Scene[];
+  groups?: Group[];
   hasLocation: boolean;
   initial: AutomationDraft;
   busy: boolean;
   onSubmit(op: string, args: Record<string, unknown>): Promise<boolean>;
   onCancel(): void;
+  /** Shown as a last row in the editor of an automation that already exists. */
+  onDelete?(): void;
 }
 
 // ---- blocks ---------------------------------------------------------------------------------
@@ -190,7 +195,7 @@ function TimeInput({ label, value, onChange, hasLocation }: {
 
 // ---- the builder ------------------------------------------------------------------------------
 
-export function AutomationBuilder({ entities, scenes, hasLocation, initial, busy, onSubmit, onCancel }: AutomationBuilderProps) {
+export function AutomationBuilder({ entities, scenes, groups = [], hasLocation, initial, busy, onSubmit, onCancel, onDelete }: AutomationBuilderProps) {
   const t = useTheme();
   const [draft, setDraft] = useState<AutomationDraft>(initial);
   const [error, setError] = useState<string | null>(null);
@@ -201,26 +206,29 @@ export function AutomationBuilder({ entities, scenes, hasLocation, initial, busy
   useEffect(() => { setError(null); }, [draft]);
 
   const all = attrOptions(entities);
-  const writable = attrOptions(entities, { writable: true });
-  // A schedule or a timer can only switch a device on or off; a rule can set anything.
-  // It is the hub's own on/off attribute, not just any yes/no.
-  const actionOptions = draft.kind === 'device' ? writable : writable.filter((o) => o.name === 'on_off');
 
-  // With no scenes in the hub, a scene cannot be what happens: the draft's scene is
-  // dropped, so the block offers a device instead of nothing.
-  const sceneMode = scenes.length > 0 && draft.action?.scene !== undefined && draft.action?.scene !== null;
+  // A timer is nothing but a wait, so its first moment IS that wait.
+  const firstAfter = draft.kind === 'delay' ? Math.min(...draft.actions.map((a) => a.after), 600) : 0;
+  const setWait = (seconds: number) =>
+    setDraft((d) => ({
+      ...d,
+      actions: d.actions.map((a) => (a.after === firstAfter ? { ...a, after: Math.max(60, seconds) } : a)),
+    }));
 
   const setKind = (kind: TriggerKind) =>
     setDraft((d) => {
-      const next = { ...d, kind };
-      // What the old kind allowed, the new kind may not: a brightness cannot be switched on.
-      if (kind !== 'device' && next.action?.option && next.action.option.name !== 'on_off') {
-        next.action = { ...next.action, option: null, value: '' };
-      }
-      return next;
+      if (kind === d.kind) return d;
+      // A timer's steps all wait; the other kinds start at once.
+      const actions =
+        kind === 'delay'
+          ? d.actions.map((a) => (a.after === 0 ? { ...a, after: 600 } : a))
+          : d.kind === 'delay'
+            ? d.actions.map((a) => (a.after === firstAfter ? { ...a, after: 0 } : a))
+            : d.actions;
+      return { ...d, kind, actions };
     });
   const setTrigger = (c: ConditionDraft) => setDraft((d) => ({ ...d, trigger: c }));
-  const setAction = (a: ActionDraft) => setDraft((d) => ({ ...d, action: a }));
+  const setActions = (actions: ActionDraft[]) => setDraft((d) => ({ ...d, actions }));
   const setCondition = (i: number, c: ConditionDraft) =>
     setDraft((d) => ({ ...d, conditions: d.conditions.map((x, k) => (k === i ? c : x)) }));
 
@@ -230,12 +238,9 @@ export function AutomationBuilder({ entities, scenes, hasLocation, initial, busy
     setDraft((d) => ({ ...d, days: cur.includes(day) ? cur.filter((x) => x !== day) : [...cur, day] }));
   };
 
-  /** The draft as it will be sent: with no scenes, a scene cannot be the action. */
-  const effective = (): AutomationDraft => {
-    const a = draft.action;
-    if (scenes.length > 0 || !a || a.scene === undefined || a.scene === null) return draft;
-    return { ...draft, action: { ...a, scene: null } };
-  };
+  /** The draft as it will be sent: a scene step with no scene left in the hub is dropped. */
+  const effective = (): AutomationDraft =>
+    scenes.length > 0 ? draft : { ...draft, actions: draft.actions.filter((a) => a.scene == null) };
 
   const save = async () => {
     // The model turns the draft into the hub's request, so the same checks run here and
@@ -313,13 +318,22 @@ export function AutomationBuilder({ entities, scenes, hasLocation, initial, busy
           {draft.kind === 'delay' && (
             <View>
               <ChipRow>
-                {['5', '15', '30', '60'].map((m) => (
-                  <Chip key={m} label={`${m} min`} a11y={`Preset ${m} minutes`} selected={draft.minutes === m} onPress={() => setDraft((d) => ({ ...d, minutes: m }))} />
+                {[5, 15, 30, 60].map((m) => (
+                  <Chip key={m} label={`${m} min`} a11y={`Preset ${m} minutes`} selected={firstAfter === m * 60} onPress={() => setWait(m * 60)} />
                 ))}
               </ChipRow>
               <View style={{ marginTop: 8 }}>
-                <Input label="Minutes" value={draft.minutes} onChangeText={(v) => setDraft((d) => ({ ...d, minutes: v }))} placeholder="or type minutes" keyboardType="decimal-pad" />
+                <Input
+                  label="Minutes"
+                  value={String(Math.round(firstAfter / 60))}
+                  onChangeText={(v) => setWait(Math.round(Number(v) * 60))}
+                  placeholder="or type minutes"
+                  keyboardType="decimal-pad"
+                />
               </View>
+              <Text style={{ color: t.muted, fontSize: 11.5, marginTop: 6 }}>
+                Runs once, {formatCountdown(firstAfter)} from now, then forgets itself.
+              </Text>
             </View>
           )}
         </View>
@@ -327,65 +341,15 @@ export function AutomationBuilder({ entities, scenes, hasLocation, initial, busy
 
       <Connector />
 
-      <Block title="DO" note={draft.action?.option || draft.action?.scene ? undefined : 'What happens'}>
-        {scenes.length > 0 && (
-          <ChipRow>
-            <Chip
-              label="A device"
-              a11y="Set a device"
-              selected={!sceneMode}
-              onPress={() => setDraft((d) => ({ ...d, action: { option: d.action?.option ?? null, value: d.action?.value ?? '', scene: null } }))}
-            />
-            <Chip
-              label="A scene"
-              a11y="Apply a scene"
-              selected={sceneMode}
-              onPress={() => setDraft((d) => ({ ...d, action: { option: null, value: '', scene: d.action?.scene || scenes[0]?.name || '' } }))}
-            />
-          </ChipRow>
-        )}
-        {sceneMode ? (
-          <View style={{ marginTop: 8 }}>
-            <ChipRow>
-              {scenes.map((s) => (
-                <Chip
-                  key={s.name}
-                  label={s.name}
-                  a11y={`Scene ${s.name}`}
-                  selected={draft.action?.scene === s.name}
-                  onPress={() => setDraft((d) => ({ ...d, action: { option: null, value: '', scene: s.name } }))}
-                />
-              ))}
-            </ChipRow>
-          </View>
-        ) : (
-          <View style={{ marginTop: 8 }}>
-            <ChipRow>
-              <Choice
-                label="Then: what to set"
-                placeholder="Choose what to change"
-                options={actionOptions}
-                selected={draft.action?.option ?? null}
-                onSelect={(o) => {
-                  // The value belongs to the attribute it was typed for: it follows only
-                  // into an attribute that takes the same kind of value.
-                  const prev = draft.action?.option ?? null;
-                  const typed = draft.action?.value ?? '';
-                  const keep = prev ? prev.vt === o.vt : o.vt === 'bool' && (typed === 'on' || typed === 'off');
-                  const value = keep ? typed : o.vt === 'bool' ? 'off' : '';
-                  setAction({ option: o, value, scene: null });
-                }}
-                keyOf={(o) => `${o.entity}:${o.attr}`}
-                textOf={(o) => o.label}
-              />
-            </ChipRow>
-            {draft.action?.option && (
-              <View style={{ marginTop: 8 }}>
-                <ValueInput scope="Then" option={draft.action.option} value={draft.action.value} onChange={(v) => setAction({ ...draft.action!, value: v })} />
-              </View>
-            )}
-          </View>
-        )}
+      <Block title="DO" note={draft.actions.length === 0 ? 'What happens' : undefined}>
+        <AutomationTimeline
+          actions={draft.actions}
+          onChange={setActions}
+          entities={entities}
+          scenes={scenes}
+          groups={groups}
+          waitFirst={draft.kind === 'delay'}
+        />
       </Block>
 
       {/* the sentence: what the person is building, in words */}
@@ -485,11 +449,35 @@ export function AutomationBuilder({ entities, scenes, hasLocation, initial, busy
         </>
       )}
 
+      <View style={[styles.block, { backgroundColor: t.card, borderColor: t.border, marginTop: 12 }]}>
+        <Text style={[styles.blockTitle, { color: t.muted }]}>NAME</Text>
+        <Input
+          label="Name"
+          value={draft.name}
+          onChangeText={(v) => setDraft((d) => ({ ...d, name: v }))}
+          placeholder={suggestName(draft, groups) || 'what you call it'}
+          maxLength={15}
+        />
+        <ChipRow>
+          <Chip
+            label={draft.enabled ? 'On' : 'Off'}
+            a11y={draft.enabled ? 'Switch this automation off' : 'Switch this automation on'}
+            selected={draft.enabled}
+            onPress={() => setDraft((d) => ({ ...d, enabled: !d.enabled }))}
+          />
+        </ChipRow>
+      </View>
+
       <ErrorText text={error} />
       <View style={styles.buttons}>
         <Button kind="secondary" label="Cancel" onPress={onCancel} />
         <Button label="Save automation" onPress={save} disabled={busy} />
       </View>
+      {onDelete && (
+        <View style={[styles.rowEnd, { marginTop: 12 }]}>
+          <ConfirmDelete label="Delete this automation" a11y="Delete this automation" onConfirm={onDelete} size="compact" />
+        </View>
+      )}
     </View>
   );
 }
