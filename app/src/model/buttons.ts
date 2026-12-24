@@ -8,7 +8,7 @@
 // what people call things, so it belongs in the app, where it can change without a
 // firmware flash.
 import type {
-  Button, ButtonFunction, ButtonGesture, ButtonOp, Entity, GestureName, Scene,
+  Button, ButtonFunction, ButtonGesture, ButtonOp, Entity, GestureName, Group, Scene,
 } from '../protocol/messages';
 import { deviceTitle } from './devices';
 
@@ -85,11 +85,19 @@ export function functionsFor(target: Entity | null, g: GestureName, scenes: Scen
 }
 
 /** The function in words, for the row in the setup screen. */
-export function functionText(f: ButtonFunction, entities: Entity[], scenes: Scene[]): string {
+export function functionText(f: ButtonFunction, entities: Entity[], scenes: Scene[],
+                             groups: Group[] = []): string {
   if (f.op === 'none') return 'Does nothing';
   if (f.op === 'scene') {
     const known = scenes.length === 0 || scenes.some((s) => s.name === f.scene);
     return known ? `Applies the scene ${f.scene}` : `Applies a scene that is gone`;
+  }
+  if (f.group !== undefined) {
+    // A group that belongs to this key has no name to show, so it is described by its size:
+    // "2 devices" is what the person chose, and it is what they will recognise.
+    const g = groups.find((x) => x.id === f.group);
+    if (g === undefined) return 'Switches a group that is gone';
+    return g.name !== '' ? `Switches ${g.name}` : `Switches ${g.members.length} devices`;
   }
   const e = entities.find((x) => x.id === f.target);
   // Entity ids are recycled, so a function whose device has left the hub must read as
@@ -110,9 +118,10 @@ export function functionText(f: ButtonFunction, entities: Entity[], scenes: Scen
  *  screen has to say so — "does nothing yet" next to a key that visibly works is the app
  *  contradicting the person's own hand. A held key reaches the device's brightness, and
  *  only when it has one: the bind covers Level only on a device that dims. */
-export function rowText(b: Button, g: GestureName, entities: Entity[], scenes: Scene[]): string {
+export function rowText(b: Button, g: GestureName, entities: Entity[], scenes: Scene[],
+                        groups: Group[] = []): string {
   const row = b.gestures.find((x) => x.gesture === g);
-  if (row) return functionText(row, entities, scenes);
+  if (row) return functionText(row, entities, scenes, groups);
   if (b.bound_to !== null) {
     const e = entities.find((x) => x.id === b.bound_to);
     const who = e ? deviceTitle(e) : 'a device that is gone';

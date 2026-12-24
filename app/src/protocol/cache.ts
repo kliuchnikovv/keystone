@@ -2,7 +2,7 @@
 // show while the hub is out of reach. Portable: the format only, no storage here
 // (the file on a phone and localStorage in a browser live in ../statecache*.ts).
 import type {
-  Attr, Button, ButtonGesture, ButtonOp, Chip, Entity, GestureName, HubInfo, Rule, Scene,
+  Attr, Button, ButtonGesture, ButtonOp, Chip, Entity, Group, GestureName, HubInfo, Rule, Scene,
   SceneAction, Schedule, Timer, Value,
 } from './messages';
 import { initialState, type HomeState } from './store';
@@ -27,6 +27,7 @@ export interface CachedHome {
   timers: Timer[];
   scenes: Scene[];
   buttons: Button[];
+  groups: Group[];
 }
 
 /** Put the cached state back into the app's shape: it is the last known one, not live. */
@@ -43,6 +44,7 @@ export function cachedState(c: CachedHome): HomeState {
     timers: c.timers,
     scenes: c.scenes,
     buttons: c.buttons,
+    groups: c.groups,
   };
 }
 
@@ -64,6 +66,7 @@ export function encodeCache(s: HomeState, url: string, now: number): string {
     timers: s.timers,
     scenes: s.scenes,
     buttons: s.buttons,
+    groups: s.groups,
   };
   return JSON.stringify(cached);
 }
@@ -98,6 +101,7 @@ export function decodeCache(raw: string | null | undefined): CachedHome | null {
     timers: list(c.timers).map(timerOf).filter((x): x is Timer => x !== null),
     scenes: list(c.scenes).map(sceneOf).filter((x): x is Scene => x !== null),
     buttons: list(c.buttons).map(buttonOf).filter((x): x is Button => x !== null),
+    groups: list(c.groups).map(groupOf).filter((x): x is Group => x !== null),
   };
 }
 
@@ -232,6 +236,24 @@ function buttonOf(v: unknown): Button | null {
     bound_to: num(b.bound_to),
     bind_pending: b.bind_pending === true,
     gestures,
+  };
+}
+
+function groupOf(v: unknown): Group | null {
+  if (typeof v !== 'object' || v === null) return null;
+  const g = v as Partial<Group>;
+  const id = num(g.id);
+  if (id === null || typeof g.name !== 'string') return null;
+  const members: number[] = [];
+  for (const m of list(g.members)) {
+    const id2 = num(m);
+    if (id2 !== null) members.push(id2);
+  }
+  return {
+    id, name: g.name,
+    room: typeof g.room === 'string' && g.room !== '' ? g.room : null,
+    visible: g.visible !== false,
+    members,
   };
 }
 

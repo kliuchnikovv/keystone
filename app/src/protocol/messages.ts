@@ -218,6 +218,7 @@ export interface Snapshot {
   timers?: Timer[];
   scenes?: Scene[];
   buttons?: Button[];
+  groups?: Group[];
 }
 export interface StateEvent {
   type: 'state';

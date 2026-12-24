@@ -21,6 +21,7 @@ import {
   type MatterState,
   type WifiNetwork,
   type Rule,
+  type Group,
   type Scene,
   type Schedule,
   type ServerMessage,
@@ -172,6 +173,8 @@ export class MockHub {
   rules: Rule[] = [];
   schedules: Schedule[] = [];
   scenes: Scene[] = [];
+  groups: Group[] = [];
+  private nextGroupId = 1;
   buttons: Button[] = [];
   /** The phones that reported their presence, by name. */
   phones: { name: string; entity: number; home: boolean }[] = [];
@@ -484,7 +487,7 @@ export class MockHub {
         last: lastEntities,
         entities: this.entities.slice(i, i + n),
         ...(lastEntities
-          ? { chips: this.chips, rules: this.rules, schedules: this.schedules, timers: this.timerList(), scenes: this.scenes, buttons: this.buttons.map((b) => ({ ...b, bound_to: b.bound_to ?? 0 })) }
+          ? { chips: this.chips, rules: this.rules, schedules: this.schedules, timers: this.timerList(), scenes: this.scenes, buttons: this.buttons.map((b) => ({ ...b, bound_to: b.bound_to ?? 0 })), groups: this.groups }
           : {}),
       });
       if (lastEntities) break;
@@ -746,6 +749,69 @@ export class MockHub {
         b.bind_pending = true;
         this.resync();
         return ok();
+      }
+      case 'group.put': {
+        const visible = args.visible !== false;
+        const name = args.name;
+        if (visible && (typeof name !== 'string' || name.trim() === '' || name.length > 15)) {
+          return no('bad_args', 'name');
+        }
+        const list = args.members;
+        if (!Array.isArray(list) || list.length < 1 || list.length > 8) return no('bad_args', 'members: 1..8 devices');
+        const members: number[] = [];
+        for (const raw of list) {
+          const e = this.entities.find((x) => x.id === raw);
+          if (!e) return no('not_found', 'no such entity');
+          const a = e.attrs.find((x) => x.name === 'on_off');
+          if (!a || !a.flags.includes('w')) return no('bad_args', 'not a device that switches on and off');
+          if (members.includes(e.id)) return no('bad_args', 'the same device twice');
+          members.push(e.id);
+        }
+        const room = typeof args.room === 'string' && args.room !== '' ? args.room : null;
+        const wanted = typeof args.id === 'number' ? args.id : 0;
+        const at = wanted !== 0 ? this.groups.findIndex((g) => g.id === wanted) : -1;
+        if (wanted !== 0 && at < 0) return no('not_found', 'no such group');
+        if (at < 0 && this.groups.length >= 16) return no('table_full', 'group table is full');
+        const id = at >= 0 ? wanted : this.nextGroupId++;
+        const g: Group = { id, name: visible ? String(name) : '', room, visible, members };
+        if (at >= 0) this.groups[at] = g;
+        else this.groups.push(g);
+        this.resync();
+        return ok({ id });
+      }
+      case 'group.del': {
+        const i = this.groups.findIndex((g) => g.id === args.id);
+        if (i < 0) return no('not_found', 'no such group');
+        const used = this.buttons.some((b) => b.gestures.some((x) => x.group === args.id));
+        if (used) return no('bad_args', 'a remote switches this group; clear that key first');
+        this.groups.splice(i, 1);
+        this.resync();
+        return ok();
+      }
+      case 'group.apply': {
+        const g = this.groups.find((x) => x.id === args.id);
+        if (!g) return no('not_found', 'no such group');
+        const op = args.op;
+        if (op !== 'on' && op !== 'off' && op !== 'toggle') return no('bad_args', 'op: on, off or toggle');
+        // The same rule the hub applies: an unknown value counts as on, so a toggle with
+        // anything possibly lit turns the group off.
+        const stateOf = (id: number) => {
+          const e = this.entities.find((x) => x.id === id);
+          const a = e?.attrs.find((x) => x.name === 'on_off');
+          return a === undefined || a.value === null || a.value === undefined ? true : a.value === true;
+        };
+        const target = op === 'toggle' ? !g.members.some(stateOf) : op === 'on';
+        let sent = 0;
+        for (const id of g.members) {
+          if (stateOf(id) === target) continue;
+          const e = this.entities.find((x) => x.id === id);
+          const a = e?.attrs.find((x) => x.name === 'on_off');
+          if (!e || !a) continue;
+          a.value = target;
+          this.broadcast({ type: 'state', entity: e.id, attr: a.id, value: target });
+          sent += 1;
+        }
+        return ok({ sent, skipped: g.members.length - sent });
       }
       case 'scene.put': {
         const name = args.name;
@@ -1051,6 +1117,7 @@ export class MockHub {
         this.rules = [];
         this.schedules = [];
         this.scenes = [];
+        this.groups = [];
         this.resync();
         return ok();
       }

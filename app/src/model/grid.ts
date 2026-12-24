@@ -44,12 +44,15 @@ export interface GridItem {
  *  device's own menu instead — it is part of how that device is used, not a thing of its
  *  own. A remote whose device has left the hub comes back into the room, so the person can
  *  see it is there and point it at something again; a remote nobody has set up is a tile
- *  from the start, since tapping it is the only way to set it up. */
-export function gridItems(entities: Entity[], buttons: Button[]): GridItem[] {
+ *  from the start, since tapping it is the only way to set it up. `hidden` is the devices a
+ *  visible group already stands for (see model/groups.ts). */
+export function gridItems(entities: Entity[], buttons: Button[], hidden?: Set<number>): GridItem[] {
   const byEntity = new Map(buttons.map((b) => [b.entity, b]));
   const present = new Set(entities.map((e) => e.id));
   const out: GridItem[] = [];
   for (const e of entities) {
+    // A device a visible group stands for is drawn once, inside that group's tile.
+    if (hidden !== undefined && hidden.has(e.id)) continue;
     const b = byEntity.get(e.id);
     if (b !== undefined) {
       const sole = soleTarget(b);

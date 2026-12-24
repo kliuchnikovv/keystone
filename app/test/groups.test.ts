@@ -113,3 +113,23 @@ describe('the request that saves a group', () => {
     expect(args.name).toBeUndefined();
   });
 });
+
+describe('the cache', () => {
+  it('keeps the groups, so a room still reads right before the hub answers', async () => {
+    const { decodeCache, encodeCache } = await import('../src/protocol/cache');
+    const { initialState } = await import('../src/protocol/store');
+    const raw = encodeCache({ ...initialState, groups: [group()] }, 'wss://hub/ws', 1000);
+    const back = decodeCache(raw);
+    expect(back?.groups).toEqual([group()]);
+  });
+
+  it('drops a group that makes no sense instead of losing the rest', async () => {
+    const { decodeCache } = await import('../src/protocol/cache');
+    const raw = JSON.stringify({
+      v: 1, savedAt: 1000, url: 'wss://hub/ws',
+      groups: [{ id: 'three' }, { id: 3, name: 'Lamps', room: null, visible: true, members: [1] }],
+    });
+    const back = decodeCache(raw);
+    expect(back?.groups.map((g) => g.id)).toEqual([3]);
+  });
+});
