@@ -1,7 +1,7 @@
 // The device grid: a shape per device and a layout that gives every button its place.
 import { describe, expect, it } from 'vitest';
 import { GRID_COLUMNS, GRID_GAP, GRID_ROW_HEIGHT, deviceShape, gridColumn, gridItems, gridLayout } from '../src/model/grid';
-import type { Button, Entity } from '../src/protocol/messages';
+import type { Button, Entity, GestureName } from '../src/protocol/messages';
 
 function device(id: number, kind: 'switch' | 'sensor' | 'climate', name: string | null = null): Entity {
   if (kind === 'switch') {
@@ -135,5 +135,54 @@ describe('a remote in the grid', () => {
     // Hiding it would leave no way to reach its setup at all.
     const items = gridItems([remoteEntity], [remote({ bound_to: 0x0100 })]);
     expect(items.map((i) => i.id)).toEqual([0x0102]);
+  });
+});
+
+describe('a remote whose keys are only partly in use', () => {
+  const remoteEntity: Entity = {
+    id: 0x0102, chip: 1, device: 'button', name: 'Remote', room: null,
+    attrs: [{ id: 0x60, name: 'event', vt: 'u8', flags: ['r'], value: 0 }],
+  };
+  const remote = (gestures: Button['gestures']): Button => ({
+    entity: 0x0102, seen: ['on', 'off'], bound_to: null, bind_pending: false, gestures,
+  });
+  const at = (gesture: GestureName, target: number) =>
+    ({ gesture, op: 'toggle' as const, target });
+
+  it('goes into one device sheet when the keys in use all point at that device', () => {
+    // A key with nothing on it is not in the snapshot at all, so four keys on one
+    // device and two left alone is still "this device's remote".
+    const items = gridItems(
+      [device(0x0100, 'switch'), remoteEntity],
+      [remote([at('on', 0x0100), at('off', 0x0100), at('up', 0x0100), at('down', 0x0100)])],
+    );
+    expect(items.map((i) => i.id)).toEqual([0x0100]);
+  });
+
+  it('keeps its own tile when its keys point at two different devices', () => {
+    // It is nobody's remote in particular; hiding it in one of the two sheets would
+    // make the other half of the remote unreachable.
+    const items = gridItems(
+      [device(0x0100, 'switch'), device(0x0101, 'switch'), remoteEntity],
+      [remote([at('on', 0x0100), at('off', 0x0100), at('up', 0x0101), at('down', 0x0101)])],
+    );
+    expect(items.map((i) => i.id)).toEqual([0x0100, 0x0101, 0x0102]);
+  });
+
+  it('keeps its own tile when one of its keys applies a scene', () => {
+    const items = gridItems(
+      [device(0x0100, 'switch'), remoteEntity],
+      [remote([at('on', 0x0100), { gesture: 'off', op: 'scene', scene: 'Night' }])],
+    );
+    expect(items.map((i) => i.id)).toEqual([0x0100, 0x0102]);
+  });
+
+  it('keeps its own tile when one of its keys switches a group', () => {
+    // A group is not a device, so there is no sheet to put the remote in.
+    const items = gridItems(
+      [device(0x0100, 'switch'), remoteEntity],
+      [remote([at('on', 0x0100), { gesture: 'off', op: 'toggle', group: 3 }])],
+    );
+    expect(items.map((i) => i.id)).toEqual([0x0100, 0x0102]);
   });
 });
