@@ -364,7 +364,8 @@ TEST_CASE("rules, schedules and timers are encoded like the console lists them")
 namespace {
 
 struct FakeSource {
-  std::size_t entities = 0, chips = 0, rules = 0, schedules = 0, timers = 0, scenes = 0, buttons = 0;
+  std::size_t entities = 0, chips = 0, rules = 0, schedules = 0, timers = 0, scenes = 0, buttons = 0,
+              groups = 0;
   std::size_t count(Section s) const {
     switch (s) {
       case Section::Entities: return entities;
@@ -374,6 +375,7 @@ struct FakeSource {
       case Section::Timers: return timers;
       case Section::Scenes: return scenes;
       case Section::Buttons: return buttons;
+      case Section::Groups: return groups;
     }
     return 0;
   }
@@ -726,4 +728,33 @@ TEST_CASE("the snapshot splits parts with buttons in them") {
   CHECK(out.ok);
   CHECK(out.items[static_cast<int>(Section::Buttons)] == 12);
   CHECK(out.frames > 1);
+}
+
+TEST_CASE("the snapshot carries the groups") {
+  FakeSource src{};
+  src.groups = 2;
+  char buf[kMaxFrame];
+  JsonWriter w(buf, sizeof(buf));
+  SnapshotCursor c;
+  REQUIRE(encode_snapshot_part(c, src, w, 3000));
+  CHECK(c.done());
+  BigReader r;
+  REQUIRE(r.parse(w.c_str(), w.size()));
+  const int arr = r.find(r.root(), "groups");
+  REQUIRE(arr >= 0);
+  CHECK(r.count(arr) == 2);
+}
+
+TEST_CASE("the snapshot splits a long list of groups") {
+  // 16 groups of 8 devices do not fit one 4 KB frame. Every group must arrive whole: half a
+  // group in one part and half in the next would leave the app with a group it cannot read.
+  FakeSource src{};
+  src.groups = 16;
+  const auto out = run(src, 600);
+  CHECK(out.ok);
+  CHECK(out.frames > 1);
+  CHECK(out.items[static_cast<int>(Section::Groups)] == 16);
+  CHECK(out.max_frame <= kMaxFrame);
+  CHECK(out.parts_in_order);
+  CHECK(out.last_only_at_end);
 }

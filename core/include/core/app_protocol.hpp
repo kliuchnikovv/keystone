@@ -1054,8 +1054,8 @@ inline void write_timer(JsonWriter& w, const TimerView& t) noexcept {
 // part with "last":true completes it. A Source provides, per section, a count and
 // a writer for item i (the brain adapts its registry, rules, … to this):
 //   size_t count(Section) ; void write(Section, size_t i, JsonWriter&)
-enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes, Buttons };
-inline constexpr int kSections = 7;
+enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes, Buttons, Groups };
+inline constexpr int kSections = 8;
 
 inline const char* section_key(Section s) noexcept {
   switch (s) {
@@ -1066,6 +1066,7 @@ inline const char* section_key(Section s) noexcept {
     case Section::Timers: return "timers";
     case Section::Scenes: return "scenes";
     case Section::Buttons: return "buttons";
+    case Section::Groups: return "groups";
   }
   return "";
 }
