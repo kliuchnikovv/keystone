@@ -444,6 +444,7 @@ using Rules = core::RuleEngine<Dispatcher>;
 // The pending-action table. Sixteen rows, not eight: a single automation can leave
 // up to eight steps waiting, so eight rows was one automation's worth for the whole home.
 using Timers = core::TimerTable<16>;
+using Schedules = core::ScheduleTable<8>;
 using Reconciler = core::Reconciler<Dispatcher>;
 
 // Multi-UART glue: presents itself to the core as a single core::Bus, routes
@@ -1419,6 +1420,12 @@ void restore_icons(core::EntityRegistry<>::Icons& icons) {
 // counter is picked up from each blob at load, so a number is never handed out twice
 // even after a reboot.
 core::IdSpace g_auto_ids;
+
+// The three automation tables, for the few predicates that must ask all of them at
+// once (is this group still pointed at?). Set once, in app_main.
+Timers* g_timers = nullptr;
+const Rules* g_rules = nullptr;
+const Schedules* g_sched = nullptr;
 // True when at least one of the three tables came back from a blob written before
 // automations had numbers. The history gets one milestone for it: events older than
 // that line point at table slots, which have since moved.
@@ -1472,7 +1479,7 @@ bool group_used_by_automation(const R& rules, const S& sched, const T& timers, s
 
 EXT_RAM_BSS_ATTR std::uint8_t g_blob[Rules::kMaxSerializedSize];
 static_assert(sizeof(g_blob) >= Timers::kMaxSerializedSize, "the timer blob must fit too");
-static_assert(sizeof(g_blob) >= core::ScheduleTable<8>::kMaxSerializedSize, "and the schedules");
+static_assert(sizeof(g_blob) >= Schedules::kMaxSerializedSize, "and the schedules");
 
 void persist_timers(const Timers& timers, std::uint32_t now_monotonic_ms) {
   nvs_handle_t h;
@@ -1506,8 +1513,6 @@ void restore_timers(Timers& timers, std::uint32_t now_ms, std::uint64_t now_epoc
   }
   nvs_close(h);
 }
-
-using Schedules = core::ScheduleTable<8>;
 
 void persist_schedules(const Schedules& sched) {
   nvs_handle_t h;
@@ -2874,12 +2879,24 @@ bool forget_device_in_groups(std::uint16_t entity) {
 // Nobody can see it, so nobody can delete it — the hub does. `keep` is the group a request has
 // just made, which no key can point at yet. True when something changed. (The rule itself is
 // core::sweep_orphan_groups; here it only gets the button table under its mutex.)
+// Does anything still point at this group — a remote's key, or a step of an automation?
+// Both matter: group numbers are handed out again, so a group dropped while something
+// still names it leaves that key or that step switching whatever is made next.
+bool group_is_referenced(std::uint8_t id) {
+  if (g_buttons != nullptr && g_btn_mu != nullptr) {
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+    const bool by_key = g_buttons->uses_group(id);
+    xSemaphoreGive(g_btn_mu);
+    if (by_key) return true;
+  }
+  if (g_rules == nullptr || g_sched == nullptr || g_timers == nullptr) return false;
+  return group_used_by_automation(*g_rules, *g_sched, *g_timers, id);
+}
+
 bool sweep_orphan_groups(std::uint8_t keep = 0) {
   if (g_groups == nullptr || g_buttons == nullptr || g_btn_mu == nullptr) return false;
-  xSemaphoreTake(g_btn_mu, portMAX_DELAY);
   const bool changed = core::sweep_orphan_groups(
-      *g_groups, [](std::uint8_t id) { return g_buttons->uses_group(id); }, keep);
-  xSemaphoreGive(g_btn_mu);
+      *g_groups, [](std::uint8_t id) { return group_is_referenced(id); }, keep);
   return changed;
 }
 
@@ -2905,7 +2922,6 @@ void queue_group(std::uint8_t group_id, core::GroupOp op) {
 // main loop — rules fire on the UART task and only queue their number (see
 // rule_actions_hook), because that task must not touch the registry, the dispatcher or
 // the flash.
-Timers* g_timers = nullptr;
 Dispatcher* g_disp = nullptr;
 Registry* g_runner_reg = nullptr;
 core::ActionRunner<Timers>* g_runner = nullptr;
@@ -5391,13 +5407,9 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
       for (std::size_t i = 0; i < n; ++i) send_bind_group(bus, rebind[i], gid, true);
     }
   } else if (!std::strcmp(op, "group.del")) {
-    o = core::app::group_del(*g_groups, reader, m.args, [&](std::uint8_t id) {
-      if (g_buttons == nullptr || g_btn_mu == nullptr) return false;
-      xSemaphoreTake(g_btn_mu, portMAX_DELAY);
-      const bool used = g_buttons->uses_group(id);
-      xSemaphoreGive(g_btn_mu);
-      return used;  // group ids are reused: that key would switch the next group made
-    });
+    // group ids are reused: a key or an automation step would switch the next group made
+    o = core::app::group_del(*g_groups, reader, m.args,
+                             [&](std::uint8_t id) { return group_is_referenced(id); });
     if (o.ok) persist_groups(*g_groups);
   } else if (!std::strcmp(op, "group.apply")) {
     o = core::app::group_apply(
@@ -6801,9 +6813,13 @@ extern "C" void app_main(void) {
   // The two blobs can part company: groups lost or corrupt while the keys pointing at them
   // survive. Without a floor the next group takes id 1 and that key starts switching a group
   // its owner never chose, so no id a key still references is handed out again.
+  g_rules = &rules;
+  g_sched = &schedule_table;
   for (unsigned id = 255; id >= 1; --id) {
-    if (button_map.uses_group(static_cast<std::uint8_t>(id))) {
-      group_store.bump_last_id(static_cast<std::uint8_t>(id));
+    const auto gid = static_cast<std::uint8_t>(id);
+    if (button_map.uses_group(gid) ||
+        group_used_by_automation(rules, schedule_table, timer_table, gid)) {
+      group_store.bump_last_id(gid);
       break;
     }
   }
@@ -8315,14 +8331,9 @@ extern "C" void app_main(void) {
           } else if (std::strcmp(argv[1], "del") == 0) {
             if (argc != 3) { say("usage: group del <name>\n"); break; }
             const auto* g = by_name(argv[2]);
-            bool used = false;
-            if (g != nullptr && g_buttons != nullptr && g_btn_mu != nullptr) {
-              xSemaphoreTake(g_btn_mu, portMAX_DELAY);
-              used = g_buttons->uses_group(g->id);
-              xSemaphoreGive(g_btn_mu);
-            }
+            const bool used = g != nullptr && group_is_referenced(g->id);
             if (g == nullptr) say("%s: no such group\n", argv[2]);
-            else if (used) say("%s is switched by a remote; clear that key first\n", argv[2]);
+            else if (used) say("%s is switched by a remote or an automation; clear that first\n", argv[2]);
             else {
               g_groups->remove(g->id);
               persist_groups(*g_groups);
