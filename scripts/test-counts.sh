@@ -75,9 +75,14 @@ run_host() {
     done < <(printf '%s\n' "$out" | tail -8)
     return 1
   }
-  # ctest prints "100% tests passed, 0 tests failed out of 500" — take the
-  # number after "out of".
-  HOST_COUNT="$(printf '%s\n' "$out" | sed -n 's/.*tests failed out of \([0-9][0-9]*\).*/\1/p' | tail -1)"
+  # ctest's summary comes in two wordings: "100% tests passed, 0 tests failed out
+  # of 500" when something failed at least once, and plain "100% tests passed out
+  # of 500" when nothing did. Matching only the first one read 0 out of a green
+  # run — which then looked like "the suite was not built" and failed this check
+  # on every branch, this repository's main included. Take the number after the
+  # last "out of", whichever wording it came in.
+  # One expression for both, and no \? — BSD sed (macOS) does not take it.
+  HOST_COUNT="$(printf '%s\n' "$out" | sed -n 's/.*tests passed.*out of \([0-9][0-9]*\).*/\1/p' | tail -1)"
   HOST_COUNT="${HOST_COUNT:-0}"
   # ctest EXITS 0 when it finds no tests at all ("No tests were found!!!") —
   # and then there is no "out of N" line, so the count is 0. That is not a
@@ -140,6 +145,11 @@ run_relay() {
   # `go test` without -v prints only "ok <pkg> 0.01s" — no count. The count
   # lives in the verbose output: one "--- PASS" line per test case, including
   # the subtests of the table-driven ones.
+  #
+  # How many of those lines there are depends on the toolchain, not only on the
+  # suite: CI pins Go 1.24 and counts 32 where Go 1.27 counts 30 over the same
+  # 17 functions and 13 subtests. The table holds what CI prints, so a run on a
+  # newer Go reports this row as stale. Do not chase it in the tests.
   out="$(cd "$ROOT/relay" && go test -count=1 ./... -v 2>&1)" || {
     printf '%s\n' "$out" | tail -40
     return 1
