@@ -102,6 +102,29 @@ TEST_CASE("GroupTable hands out the id of a deleted group last") {
   CHECK(t.find_by_id(first) == nullptr);
 }
 
+TEST_CASE("GroupTable does not hand out the id of the group deleted last") {
+  // Deleting the *highest* id is the case that bites: a ceiling derived from the active groups
+  // drops back, and the next group is created under the dead id — whereupon a key still holding
+  // that id switches a group its owner never pointed it at.
+  Table t;
+  add(t, "one", {0x0100});
+  const std::uint8_t top = t.id_at(add(t, "two", {0x0101}));
+  REQUIRE(t.remove(top));
+  CHECK(t.id_at(add(t, "three", {0x0102})) != top);
+
+  // The same across a reload: the hub reboots between the delete and the next group.
+  Table u;
+  const std::uint8_t only = u.id_at(add(u, "only", {0x0100}));
+  REQUIRE(u.remove(only));
+  add(u, "filler", {0x0101});
+  std::uint8_t buf[Table::kHeaderSize + 16 * Table::kEntryWire];
+  const std::size_t len = u.save(buf, sizeof(buf));
+  REQUIRE(len > 0);
+  Table back;
+  REQUIRE(back.load(buf, len));
+  CHECK(back.id_at(add(back, "after reboot", {0x0102})) != only);
+}
+
 TEST_CASE("GroupTable drops a device from every group") {
   Table t;
   const std::uint8_t a = t.id_at(add(t, "one", {0x0100, 0x0101}));
@@ -211,4 +234,110 @@ TEST_CASE("GroupTable load rejects a bad blob and leaves the table empty") {
   bad[2] = 99;
   CHECK_FALSE(t.load(bad, len));
   CHECK(t.active_count() == 1);
+}
+
+// ---- which way a group goes, and who hears about it ------------------------------------------
+
+namespace {
+
+// What the hub knows about the members, as the registry would answer: a device missing from the
+// map has no value yet (the chip has not reported since the hub came up).
+struct Knowledge {
+  std::vector<std::pair<std::uint16_t, bool>> on;
+  bool operator()(std::uint16_t entity, bool& out) const {
+    for (const auto& kv : on) {
+      if (kv.first == entity) {
+        out = kv.second;
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+const Table::Group& one(Table& t, std::initializer_list<std::uint16_t> members) {
+  const int slot = add(t, "g", members);
+  return *t.get(static_cast<std::size_t>(slot));
+}
+
+}  // namespace
+
+TEST_CASE("a group with one lamp on goes off") {
+  Table t;
+  const auto& g = one(t, {0x0100, 0x0101});
+  const Knowledge k{{{0x0100, true}, {0x0101, false}}};
+  CHECK_FALSE(core::group_target(g, core::GroupOp::Toggle, k));
+}
+
+TEST_CASE("a group with every lamp off goes on") {
+  Table t;
+  const auto& g = one(t, {0x0100, 0x0101});
+  const Knowledge k{{{0x0100, false}, {0x0101, false}}};
+  CHECK(core::group_target(g, core::GroupOp::Toggle, k));
+}
+
+TEST_CASE("a group whose state is unknown goes off") {
+  // After the hub reboots nothing is known. Going on would light the whole house at night;
+  // going off is the safer way to be wrong.
+  Table t;
+  const auto& g = one(t, {0x0100, 0x0101});
+  const Knowledge nothing{};
+  CHECK_FALSE(core::group_target(g, core::GroupOp::Toggle, nothing));
+
+  // One known-off member does not make the unknown one count as off.
+  const Knowledge half{{{0x0100, false}}};
+  CHECK_FALSE(core::group_target(g, core::GroupOp::Toggle, half));
+}
+
+TEST_CASE("On and Off ignore the current state") {
+  Table t;
+  const auto& g = one(t, {0x0100});
+  const Knowledge on{{{0x0100, true}}};
+  const Knowledge off{{{0x0100, false}}};
+  CHECK(core::group_target(g, core::GroupOp::On, on));
+  CHECK(core::group_target(g, core::GroupOp::On, off));
+  CHECK_FALSE(core::group_target(g, core::GroupOp::Off, on));
+  CHECK_FALSE(core::group_target(g, core::GroupOp::Off, off));
+}
+
+TEST_CASE("apply_group skips a device that is already there") {
+  Table t;
+  const auto& g = one(t, {0x0100, 0x0101});
+  const Knowledge k{{{0x0100, true}, {0x0101, false}}};
+  std::vector<std::uint16_t> sent;
+  const std::size_t n = core::apply_group(g, false, k, [&](std::uint16_t e) {
+    sent.push_back(e);
+    return true;
+  });
+  CHECK(n == 1);
+  REQUIRE(sent.size() == 1);
+  CHECK(sent[0] == 0x0100);  // the one that is on; the other is already off
+}
+
+TEST_CASE("apply_group commands a device whose state is unknown") {
+  Table t;
+  const auto& g = one(t, {0x0100});
+  const Knowledge nothing{};
+  std::vector<std::uint16_t> sent;
+  const std::size_t n = core::apply_group(g, true, nothing, [&](std::uint16_t e) {
+    sent.push_back(e);
+    return true;
+  });
+  CHECK(n == 1);
+  CHECK(sent.size() == 1);
+}
+
+TEST_CASE("apply_group skips a member the hub no longer knows") {
+  // A device can go between the group being saved and the key being pressed. The rest must
+  // still switch, and the count must say what really went out.
+  Table t;
+  const auto& g = one(t, {0x0100, 0x0101, 0x0102});
+  const Knowledge nothing{};
+  std::vector<std::uint16_t> tried;
+  const std::size_t n = core::apply_group(g, true, nothing, [&](std::uint16_t e) {
+    tried.push_back(e);
+    return e != 0x0101;  // 0x0101 has gone
+  });
+  CHECK(n == 2);
+  CHECK(tried.size() == 3);
 }

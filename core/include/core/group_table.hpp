@@ -31,7 +31,7 @@ class GroupTable {
  public:
   static constexpr std::uint16_t kMagic = 0x4752;  // 'GR'
   static constexpr std::uint8_t kVersion = 1;
-  static constexpr std::size_t kHeaderSize = 6;  // magic u16, version u8, pad u8, count u16
+  static constexpr std::size_t kHeaderSize = 6;  // magic u16, version u8, last id u8, count u16
   static constexpr std::size_t kNameCap = 24;    // NUL-padded on the wire
   static constexpr std::size_t kRoomCap = 24;
   static constexpr std::size_t kMaxGroups = MaxGroups;
@@ -84,7 +84,7 @@ class GroupTable {
     }
 
     Group& g = items_[static_cast<std::size_t>(slot)];
-    const std::uint8_t keep = id != 0 ? id : free_id();
+    const std::uint8_t keep = id != 0 ? id : next_id();
     g = Group{};
     g.active = true;
     g.id = keep;
@@ -168,7 +168,7 @@ class GroupTable {
     auto* p = static_cast<std::uint8_t*>(out);
     detail::put_u16_le(p, kMagic);
     p[2] = kVersion;
-    p[3] = 0;
+    p[3] = last_id_;  // so a reload does not start handing out ids from the beginning again
     detail::put_u16_le(p + 4, static_cast<std::uint16_t>(active_count()));
     std::size_t off = kHeaderSize;
     for (const auto& g : items_) {
@@ -229,6 +229,10 @@ class GroupTable {
 
     clear();
     for (std::size_t i = 0; i < n; ++i) items_[i] = loaded[i];
+    last_id_ = p[3];
+    for (const auto& g : items_) {  // a blob written before this field, or a damaged one
+      if (g.active && g.id > last_id_) last_id_ = g.id;
+    }
     return true;
   }
 
@@ -241,23 +245,55 @@ class GroupTable {
     return -1;
   }
 
-  /** One past the highest id in use, so the id of a group just deleted is handed out last: a
-   *  remote's key stores the id, and reusing it at once would point that key at a new group.
-   *  Derived from the table itself, so it survives a reload. Only after 255 groups have been
-   *  made does it wrap and fill the gaps. */
-  std::uint8_t free_id() const noexcept {
-    std::uint8_t top = 0;
-    for (const auto& g : items_) {
-      if (g.active && g.id > top) top = g.id;
-    }
-    if (top < 255) return static_cast<std::uint8_t>(top + 1);
-    for (std::uint16_t id = 1; id <= 255; ++id) {
-      if (slot_of(static_cast<std::uint8_t>(id)) < 0) return static_cast<std::uint8_t>(id);
+  /** The next id, counted on from the last one handed out — never from the groups that happen
+   *  to exist now. A remote's key stores the id, not the group, so an id freed by a delete must
+   *  not come back at once: deleting the newest group and making another would otherwise point
+   *  that key at a group its owner never chose. The counter is saved with the table, so a reboot
+   *  does not restart it. Only after 255 groups in the hub's life does it wrap and fill gaps. */
+  std::uint8_t next_id() noexcept {
+    for (std::uint16_t step = 1; step <= 255; ++step) {
+      const auto candidate = static_cast<std::uint8_t>(((last_id_ + step - 1) % 255) + 1);
+      if (slot_of(candidate) < 0) {
+        last_id_ = candidate;
+        return candidate;
+      }
     }
     return 0;
   }
 
   Group items_[MaxGroups];
+  std::uint8_t last_id_ = 0;
 };
+
+/** Which way a group should go. `known(entity, bool& on) -> bool` answers false when the hub has
+ *  no value for that device yet.
+ *
+ *  Toggle: a member that is on — **or whose state is unknown** — counts as on, so the group goes
+ *  off if any of them might be lit. After a reboot nothing is known, and the first press turns
+ *  everything off: guaranteeing nothing either way, this is the safer way to be wrong. */
+template <typename Group, typename Known>
+bool group_target(const Group& g, GroupOp op, Known&& known) {
+  if (op != GroupOp::Toggle) return op == GroupOp::On;
+  for (std::size_t i = 0; i < g.count; ++i) {
+    bool on = false;
+    if (!known(g.members[i], on) || on) return false;
+  }
+  return true;
+}
+
+/** Put the group in `target` through `send(entity) -> bool` (true = the command was accepted).
+ *  A member already in that state is left alone — switching off what is off is radio traffic and
+ *  a line in the journal for nothing; a member whose state is unknown is commanded. Returns how
+ *  many commands were accepted, so a member that has since disappeared is not counted. */
+template <typename Group, typename Known, typename Send>
+std::size_t apply_group(const Group& g, bool target, Known&& known, Send&& send) {
+  std::size_t sent = 0;
+  for (std::size_t i = 0; i < g.count; ++i) {
+    bool on = false;
+    if (known(g.members[i], on) && on == target) continue;
+    if (send(g.members[i])) ++sent;
+  }
+  return sent;
+}
 
 }  // namespace core
