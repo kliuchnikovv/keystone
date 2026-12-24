@@ -5343,9 +5343,9 @@ constexpr const char* kFactoryResetKeys[] = {
     "rules", "ent_names", "schedules", "timers", "scenes", "desired",
     kWebTokenKey, kWebPlainKey, "relay_url", "relay_sec", "location",
     // Everything else a person put into this hub. A factory reset that leaves the remotes'
-    // functions, the rooms, the groups and the phones behind hands the next owner the last
-    // one's home.
-    "groups", "buttons", "ent_rooms", "presence",
+    // functions, the rooms, the icons, the groups and the phones behind hands the next owner the
+    // last one's home.
+    "groups", "buttons", "ent_rooms", "ent_icons", "presence",
 };
 
 void factory_reset() {
