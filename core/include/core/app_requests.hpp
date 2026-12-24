@@ -1094,6 +1094,18 @@ Outcome place(Engine& rules, Sched& sched, Timers& timers, const AutomationDraft
   return Outcome::at(id);
 }
 
+// Is there room for this draft in the table it is headed for? Asked before an edit
+// takes the old automation away: otherwise a replacement that does not fit deletes
+// what it was meant to replace.
+template <typename Engine, typename Sched, typename Timers>
+bool has_room(const Engine& rules, const Sched& sched, const Timers& timers,
+              const AutomationDraft& d, std::uint8_t id, bool keeps_its_row) {
+  if (d.kind == AutoKind::Rule) return keeps_its_row || rules.rule_count() < Engine::capacity();
+  if (d.kind == AutoKind::Schedule) return keeps_its_row || sched.active_count() < Sched::capacity();
+  const std::size_t free = Timers::capacity() - timers.active_count() + timers.count_owner(id);
+  return d.actions.count <= free;
+}
+
 template <typename Engine, typename Sched, typename Timers>
 void drop(Engine& rules, Sched& sched, Timers& timers, std::uint8_t id) {
   rules.remove_by_id(id);
@@ -1112,6 +1124,9 @@ Outcome automation_add(Reg& reg, const Scenes& scenes, const Groups& groups, Eng
   detail::AutomationDraft d;
   if (!detail::parse_automation(reg, scenes, groups, r, args, today, d, fail)) return fail;
 
+  if (!detail::has_room(rules, sched, timers, d, 0, false)) {
+    return Outcome::fail(Err::TableFull, "that kind of automation has no room left");
+  }
   detail::IdProbe<Engine, Sched, Timers> probe{&rules, &sched, &timers};
   const std::uint8_t id = ids.alloc(&detail::id_taken<Engine, Sched, Timers>, &probe);
   if (id == 0) return Outcome::fail(Err::TableFull, "no automation numbers left");
@@ -1141,6 +1156,10 @@ Outcome automation_set(Reg& reg, const Scenes& scenes, const Groups& groups, Eng
   detail::AutomationDraft d;
   if (!detail::parse_automation(reg, scenes, groups, r, args, today, d, fail)) return fail;
 
+  const bool in_place = d.kind == was && was != AutoKind::Timer;
+  if (!detail::has_room(rules, sched, timers, d, id, in_place)) {
+    return Outcome::fail(Err::TableFull, "no room for the new wording");
+  }
   timers.cancel_owner(id);  // whatever it was waiting on belonged to the old wording
   if (d.kind == was && was == AutoKind::Rule) {
     Rule ru = d.rule;
@@ -1206,6 +1225,9 @@ Outcome automation_enable(Engine& rules, Sched& sched, Timers& timers, const Rea
   } else {
     sched.enable(id, on);
   }
+  // Turning it off stops the steps it was already waiting on: a person who flips the
+  // switch means "not this automation", not "not its next firing".
+  if (!on) timers.cancel_owner(id);
   return Outcome::done();
 }
 

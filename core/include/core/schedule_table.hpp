@@ -195,6 +195,8 @@ class ScheduleTable {
   std::uint8_t id_counter() const noexcept { return id_counter_; }
   void set_id_counter(std::uint8_t v) noexcept { id_counter_ = v; }
 
+  static constexpr std::size_t capacity() noexcept { return MaxSchedules; }
+
   std::size_t active_count() const noexcept {
     std::size_t n = 0;
     for (const auto& s : items_) if (s.active) ++n;

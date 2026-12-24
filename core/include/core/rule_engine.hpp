@@ -185,6 +185,7 @@ class RuleEngine {
   }
 
   std::size_t rule_count() const noexcept { return static_cast<std::size_t>(count_); }
+  static constexpr std::size_t capacity() noexcept { return MaxRules; }
 
   // Rule at index i, or nullptr.
   const Rule* rule_at(std::size_t i) const noexcept {

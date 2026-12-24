@@ -153,6 +153,19 @@ class TimerTable {
   }
 
   // Number of active timers.
+  static constexpr std::size_t capacity() noexcept { return MaxTimers; }
+
+  // How many rows this automation still holds. An edit needs to know before it
+  // takes anything away: a replacement that cannot fit must leave the old one alone.
+  std::size_t count_owner(std::uint8_t owner) const noexcept {
+    if (owner == 0) return 0;
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < MaxTimers; ++i) {
+      if (timers_[i].active && timers_[i].owner == owner) ++n;
+    }
+    return n;
+  }
+
   std::size_t active_count() const noexcept {
     std::size_t count = 0;
     for (const auto& tm : timers_) {

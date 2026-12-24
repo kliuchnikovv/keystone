@@ -314,73 +314,17 @@ TEST_CASE("chips: telemetry members appear only when known") {
   CHECK(std::string(w2.c_str()) == R"({"id":2,"label":"thread","status":"silent","boot_id":3,"reboots":1,"telemetry":{}})");
 }
 
-TEST_CASE("rules, schedules and timers are encoded like the console lists them") {
-  char buf[640];
-  {
-    Rule r{};
-    r.trigger_entity = 1; r.trigger_attr = 0x70; r.match = nullptr; r.op = CmpOp::Always;
-    r.actions.first().entity = 256; r.actions.first().attr = 1; r.actions.first().value = Value::make_bool(true);
-    r.window_start = 22 * 60; r.window_end = 6 * 60; r.cooldown_s = 300;
-    r.has_cond = true; r.cond_entity = 257; r.cond_attr = 0x13; r.cond_op = CmpOp::Gt; r.cond_operand = Value::make_u16(1000);
-    JsonWriter w(buf, sizeof(buf));
-    write_rule(w, 0, r);
-    CHECK(std::string(w.c_str()) ==
-          R"({"index":0,"when":{"entity":1,"attr":112,"op":"any"},"then":{"entity":256,"attr":1,"value":true},)"
-          R"("between":{"from":"22:00","to":"06:00"},"and":{"entity":257,"attr":19,"op":">","value":1000},"cooldown_s":300})");
-  }
-  {
-    Rule r{};
-    r.trigger_entity = 256; r.trigger_attr = 0x13; r.match = nullptr; r.op = CmpOp::Gt; r.operand = Value::make_u16(1500);
-    r.actions.first().entity = 256; r.actions.first().attr = 1; r.actions.first().value = Value::make_bool(false);
-    JsonWriter w(buf, sizeof(buf));
-    write_rule(w, 3, r);
-    CHECK(std::string(w.c_str()) ==
-          R"({"index":3,"when":{"entity":256,"attr":19,"op":">","value":1500},"then":{"entity":256,"attr":1,"value":false}})");
-  }
-  using Sched = ScheduleTable<4>;
-  Sched t;
-  t.add(0x0100, 1, Value::make_bool(false), 22, 0);
-  t.add(0x0101, 1, Value::make_u8(2), 6, 30, kWeekdays);
-  t.add(0x0102, 1, Value::make_bool(true), 7, 5, kWeekend);
-  t.add(0x0103, 1, Value::make_bool(true), 8, 15, 0x0A);  // mon, wed
-  CHECK(t.add_point(0x0104, 1, Value::make_bool(false), 19 * 60, kEveryDay, civil_day_number(2026, 10, 20)) == -1);  // table full
-  Sched once;
-  once.add_point(0x0104, 1, Value::make_bool(false), 19 * 60, kEveryDay, civil_day_number(2026, 10, 20));
-  {
-    JsonWriter w(buf, sizeof(buf));
-    write_schedule(w, 2, *once.get(0));
-    CHECK(std::string(w.c_str()) == R"({"index":2,"time":"19:00","days":"once","date":"2026-10-20","entity":260,"attr":1,"action":"off"})");
-  }
-  const char* expect[] = {
-      R"({"index":0,"time":"22:00","days":"daily","entity":256,"attr":1,"action":"off"})",
-      R"({"index":1,"time":"06:30","days":"weekdays","entity":257,"attr":1,"action":"toggle"})",
-      R"({"index":2,"time":"07:05","days":"weekends","entity":258,"attr":1,"action":"on"})",
-      R"({"index":3,"time":"08:15","days":["mon","wed"],"entity":259,"attr":1,"action":"on"})",
-  };
-  for (std::size_t i = 0; i < 4; ++i) {
-    JsonWriter w(buf, sizeof(buf));
-    write_schedule(w, i, *t.get(i));
-    CHECK(std::string(w.c_str()) == expect[i]);
-  }
-  JsonWriter w(buf, sizeof(buf));
-  write_timer(w, TimerView{0, 256, 1, Value::make_u8(2), 42});
-  CHECK(std::string(w.c_str()) == R"({"index":0,"entity":256,"attr":1,"action":"toggle","left_s":42})");
-}
-
 // ---- chunked snapshot ----------------------------------------------------------------
 
 namespace {
 
 struct FakeSource {
-  std::size_t entities = 0, chips = 0, rules = 0, schedules = 0, timers = 0, scenes = 0, buttons = 0,
-              groups = 0;
+  std::size_t entities = 0, chips = 0, automations = 0, scenes = 0, buttons = 0, groups = 0;
   std::size_t count(Section s) const {
     switch (s) {
       case Section::Entities: return entities;
       case Section::Chips: return chips;
-      case Section::Rules: return rules;
-      case Section::Schedules: return schedules;
-      case Section::Timers: return timers;
+      case Section::Automations: return automations;
       case Section::Scenes: return scenes;
       case Section::Buttons: return buttons;
       case Section::Groups: return groups;
@@ -453,7 +397,7 @@ TEST_CASE("a small snapshot is one frame with part 0 and last=true") {
 }
 
 TEST_CASE("a big snapshot is split into parts that each fit a frame and cover every item once") {
-  FakeSource src{120, 4, 16, 8, 8};
+  FakeSource src{120, 4, 16, 8, 8, 2};
   const auto got = run(src, 3000);
   CHECK(got.ok);
   CHECK(got.frames > 3);
@@ -462,18 +406,16 @@ TEST_CASE("a big snapshot is split into parts that each fit a frame and cover ev
   CHECK(got.last_only_at_end);
   CHECK(got.items[static_cast<int>(Section::Entities)] == 120);
   CHECK(got.items[static_cast<int>(Section::Chips)] == 4);
-  CHECK(got.items[static_cast<int>(Section::Rules)] == 16);
-  CHECK(got.items[static_cast<int>(Section::Schedules)] == 8);
-  CHECK(got.items[static_cast<int>(Section::Timers)] == 8);
+  CHECK(got.items[static_cast<int>(Section::Automations)] == 16);
 }
 
 TEST_CASE("snapshot parts terminate and stay complete even with a tiny soft limit") {
-  FakeSource src{10, 2, 2, 2, 2};
+  FakeSource src{10, 2, 2, 2, 2, 2};
   const auto got = run(src, 1);  // every part carries about one item
   CHECK(got.ok);
   CHECK(got.frames >= 18);
   CHECK(got.items[static_cast<int>(Section::Entities)] == 10);
-  CHECK(got.items[static_cast<int>(Section::Timers)] == 2);
+  CHECK(got.items[static_cast<int>(Section::Automations)] == 2);
   CHECK(got.parts_in_order);
 }
 
@@ -816,4 +758,188 @@ TEST_CASE("the snapshot splits a long list of groups") {
   CHECK(out.max_frame <= kMaxFrame);
   CHECK(out.parts_in_order);
   CHECK(out.last_only_at_end);
+}
+
+// ---- one automations section ----------------------------------------------
+
+namespace {
+core::app::AutomationView base_automation(const core::app::ActionView* acts, std::size_t n) {
+  core::app::AutomationView v;
+  v.id = 3;
+  v.kind = "rule";
+  v.name = "Heater";
+  v.actions = acts;
+  v.action_count = n;
+  v.has_when = true;
+  v.when_entity = 256;
+  v.when_attr = 1;
+  v.when_op = "==";
+  v.when_has_value = true;
+  v.when_value = Value::make_bool(true);
+  return v;
+}
+}  // namespace
+
+TEST_CASE("an automation is written with its id, kind, name, switch and action list") {
+  core::app::ActionView acts[2]{};
+  acts[0].entity = 257;
+  acts[0].attr = 1;
+  acts[0].value = Value::make_bool(true);
+  acts[1].entity = 256;
+  acts[1].attr = 1;
+  acts[1].value = Value::make_bool(false);
+  acts[1].after = 1800;
+
+  char buf[512];
+  JsonWriter w(buf, sizeof(buf));
+  core::app::write_automation(w, base_automation(acts, 2));
+  CHECK(std::string(w.c_str()) ==
+        R"({"id":3,"kind":"rule","name":"Heater","enabled":true,)"
+        R"("when":{"entity":256,"attr":1,"op":"==","value":true},)"
+        R"("then":[{"entity":257,"attr":1,"value":true},)"
+        R"({"entity":256,"attr":1,"value":false,"after":1800}]})");
+}
+
+TEST_CASE("an action carries after only when it is not zero") {
+  core::app::ActionView acts[1]{};
+  acts[0].entity = 257;
+  acts[0].attr = 1;
+  acts[0].value = Value::make_bool(true);
+  char buf[512];
+  JsonWriter w(buf, sizeof(buf));
+  core::app::write_automation(w, base_automation(acts, 1));
+  CHECK(std::string(w.c_str()).find("after") == std::string::npos);
+}
+
+TEST_CASE("a scene action is written by name, a group action by id") {
+  core::app::ActionView acts[3]{};
+  acts[0].entity = core::kSceneTarget;
+  acts[0].attr = 4;
+  acts[0].value = Value::make_bool(true);
+  acts[0].scene = "evening";
+  acts[1].entity = core::kSceneTarget;  // a scene the hub no longer has
+  acts[1].attr = 9;
+  acts[1].value = Value::make_bool(true);
+  acts[2].entity = core::kGroupTarget;
+  acts[2].attr = 7;
+  acts[2].value = Value::make_u8(2);
+
+  char buf[512];
+  JsonWriter w(buf, sizeof(buf));
+  core::app::write_automation(w, base_automation(acts, 3));
+  const std::string s = w.c_str();
+  CHECK(s.find(R"("then":[{"scene":"evening"},{"scene":"?"},{"group":7,"action":"toggle"}])") !=
+        std::string::npos);
+}
+
+TEST_CASE("a timer carries left_s and no enabled") {
+  core::app::ActionView acts[1]{};
+  acts[0].entity = 257;
+  acts[0].attr = 1;
+  acts[0].value = Value::make_bool(false);
+  acts[0].after = 600;
+
+  core::app::AutomationView v;
+  v.id = 5;
+  v.kind = "timer";
+  v.actions = acts;
+  v.action_count = 1;
+  v.has_left = true;
+  v.left_s = 42;
+
+  char buf[256];
+  JsonWriter w(buf, sizeof(buf));
+  core::app::write_automation(w, v);
+  CHECK(std::string(w.c_str()) ==
+        R"({"id":5,"kind":"timer","name":null,)"
+        R"("then":[{"entity":257,"attr":1,"value":false,"after":600}],"left_s":42})");
+}
+
+TEST_CASE("a schedule is written with its time, its days and its date") {
+  core::app::ActionView acts[1]{};
+  acts[0].entity = 257;
+  acts[0].attr = 1;
+  acts[0].value = Value::make_bool(true);
+
+  core::app::AutomationView v;
+  v.id = 2;
+  v.kind = "schedule";
+  v.name = "Lights";
+  v.actions = acts;
+  v.action_count = 1;
+  v.has_time = true;
+  v.minute_of_day = 22 * 60;
+  v.weekdays = core::kWeekdays;
+
+  char buf[512];
+  JsonWriter w(buf, sizeof(buf));
+  core::app::write_automation(w, v);
+  CHECK(std::string(w.c_str()).find(R"("time":"22:00","days":"weekdays")") != std::string::npos);
+
+  v.weekdays = core::kEveryDay;
+  v.once_day = core::civil_day_number(2026, 10, 20);
+  JsonWriter once(buf, sizeof(buf));
+  core::app::write_automation(once, v);
+  CHECK(std::string(once.c_str()).find(R"("days":"once","date":"2026-10-20")") != std::string::npos);
+}
+
+TEST_CASE("a rule's window, extra condition and cool-down are written when they are set") {
+  core::app::ActionView acts[1]{};
+  acts[0].entity = 257;
+  acts[0].attr = 1;
+  acts[0].value = Value::make_bool(true);
+  core::app::AutomationView v = base_automation(acts, 1);
+  v.enabled = false;
+  v.window_start = 18 * 60;
+  v.window_end = 23 * 60;
+  v.has_cond = true;
+  v.cond_entity = 256;
+  v.cond_attr = 0x13;
+  v.cond_op = ">";
+  v.cond_value = Value::make_u16(1);
+  v.cooldown_s = 300;
+
+  char buf[512];
+  JsonWriter w(buf, sizeof(buf));
+  core::app::write_automation(w, v);
+  const std::string s = w.c_str();
+  CHECK(s.find(R"("enabled":false)") != std::string::npos);
+  CHECK(s.find(R"("between":{"from":"18:00","to":"23:00"})") != std::string::npos);
+  CHECK(s.find(R"("and":{"entity":256,"attr":19,"op":">","value":1})") != std::string::npos);
+  CHECK(s.find(R"("cooldown_s":300)") != std::string::npos);
+}
+
+TEST_CASE("a weekday list, a weekend and a trigger with no value are written as the console says them") {
+  core::app::ActionView acts[1]{};
+  acts[0].entity = 257;
+  acts[0].attr = 1;
+  acts[0].value = Value::make_bool(true);
+
+  core::app::AutomationView v;
+  v.kind = "schedule";
+  v.actions = acts;
+  v.action_count = 1;
+  v.has_time = true;
+  v.minute_of_day = 8 * 60 + 15;
+  v.weekdays = 0x0A;  // mon, wed
+  char buf[512];
+  JsonWriter w(buf, sizeof(buf));
+  core::app::write_automation(w, v);
+  CHECK(std::string(w.c_str()).find(R"("days":["mon","wed"])") != std::string::npos);
+
+  v.weekdays = core::kWeekend;
+  JsonWriter we(buf, sizeof(buf));
+  core::app::write_automation(we, v);
+  CHECK(std::string(we.c_str()).find(R"("days":"weekends")") != std::string::npos);
+
+  core::app::AutomationView any;
+  any.actions = acts;
+  any.action_count = 1;
+  any.has_when = true;
+  any.when_entity = 1;
+  any.when_attr = 0x70;
+  any.when_op = "any";
+  JsonWriter a(buf, sizeof(buf));
+  core::app::write_automation(a, any);
+  CHECK(std::string(a.c_str()).find(R"("when":{"entity":1,"attr":112,"op":"any"})") != std::string::npos);
 }

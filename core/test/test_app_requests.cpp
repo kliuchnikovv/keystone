@@ -883,24 +883,31 @@ TEST_CASE("a scene that something uses cannot be deleted") {
   CHECK(h.scene_del(R"({"name":"evening"})").ok);
 }
 
-TEST_CASE("schedules, timers and rules that apply a scene are written with the scene's name") {
+TEST_CASE("an automation that applies a scene is written with the scene's name") {
   Home h;
   REQUIRE(h.scene_put(kEvening).ok);
-  REQUIRE(h.auto_add(R"({"time":"22:00","then":[{"scene":"evening"}]})").ok);
-  REQUIRE(h.auto_add(R"({"when":{"entity":258,"attr":80,"op":"any"},"then":[{"scene":"evening"}]})").ok);
+  const std::uint8_t sid = h.scenes.find("evening")->id;
   char buf[512];
+  core::app::ActionView act{};
+  act.entity = core::kSceneTarget;
+  act.attr = sid;
+  act.value = Value::make_bool(true);
+  act.scene = "evening";
+  core::app::AutomationView v;
+  v.id = 1;
+  v.kind = "schedule";
+  v.actions = &act;
+  v.action_count = 1;
+  v.has_time = true;
+  v.minute_of_day = 22 * 60;
   JsonWriter w(buf, sizeof(buf));
-  core::app::write_schedule(w, 0, *h.sched.get(0), "evening");
-  CHECK(std::string(w.c_str()) == R"({"index":0,"time":"22:00","days":"daily","scene":"evening"})");
-  JsonWriter t(buf, sizeof(buf));
-  core::app::write_timer(t, core::app::TimerView{1, core::kSceneTarget, 4, Value::make_bool(true), 30, "evening"});
-  CHECK(std::string(t.c_str()) == R"({"index":1,"scene":"evening","left_s":30})");
-  JsonWriter ru(buf, sizeof(buf));
-  core::app::write_rule(ru, 0, *h.rules.rule_at(0), "evening");
-  CHECK(std::string(ru.c_str()).find(R"("then":{"scene":"evening"})") != std::string::npos);
+  core::app::write_automation(w, v);
+  CHECK(std::string(w.c_str()).find(R"("then":[{"scene":"evening"}])") != std::string::npos);
+
+  act.scene = nullptr;  // the scene is gone: the step is still visible
   JsonWriter gone(buf, sizeof(buf));
-  core::app::write_rule(gone, 0, *h.rules.rule_at(0), nullptr);
-  CHECK(std::string(gone.c_str()).find(R"("then":{"scene":"?"})") != std::string::npos);
+  core::app::write_automation(gone, v);
+  CHECK(std::string(gone.c_str()).find(R"("then":[{"scene":"?"}])") != std::string::npos);
 }
 
 // ---- sun-relative times ---------------------------------------------------------------------
@@ -913,7 +920,11 @@ TEST_CASE("a schedule accepts sunrise/sunset times with an offset, and writes th
     REQUIRE(o.ok);
     char buf[160];
     JsonWriter w(buf, sizeof(buf));
-    core::app::write_schedule(w, 0, *h.sched.find_by_id(static_cast<std::uint8_t>(o.index)));
+    core::app::AutomationView v;
+    v.kind = "schedule";
+    v.has_time = true;
+    v.minute_of_day = h.sched.find_by_id(static_cast<std::uint8_t>(o.index))->minute_of_day;
+    core::app::write_automation(w, v);
     CHECK(std::string(w.c_str()).find(std::string(R"("time":")") + t + "\"") != std::string::npos);
     CHECK(h.auto_del(std::string(R"({"id":)") + std::to_string(o.index) + "}").ok);
   }
@@ -936,7 +947,10 @@ TEST_CASE("a rule window can start or end at the sun") {
   CHECK(r->window_end == 23 * 60);
   char buf[512];
   JsonWriter w(buf, sizeof(buf));
-  core::app::write_rule(w, 0, *r);
+  core::app::AutomationView v;
+  v.window_start = r->window_start;
+  v.window_end = r->window_end;
+  core::app::write_automation(w, v);
   CHECK(std::string(w.c_str()).find(R"("between":{"from":"sunset","to":"23:00"})") != std::string::npos);
 
   CHECK(h.auto_add(base + R"({"from":"sunset+30","to":"sunrise-15"}})").ok);
@@ -1993,4 +2007,56 @@ TEST_CASE("deleting a timer takes away every step it was still waiting on") {
   CHECK(h.timers.active_count() == 2);
   CHECK(h.auto_del("{\"id\":" + std::to_string(o.index) + "}").ok);
   CHECK(h.timers.active_count() == 0);
+}
+
+TEST_CASE("turning an automation off takes away the steps it was still waiting on") {
+  Home h;
+  const auto o = h.auto_add(R"({"when":{"entity":258,"attr":80,"op":"any"},
+                                "then":[{"entity":257,"attr":1,"value":true}]})");
+  REQUIRE(o.ok);
+  const std::uint8_t id = static_cast<std::uint8_t>(o.index);
+  // the rule has already fired once and a later step is waiting
+  core::Action later{};
+  later.entity = 256;
+  later.attr = 1;
+  later.value = Value::make_bool(false);
+  later.delay_s = 1800;
+  REQUIRE(h.timers.arm(id, false, "Heater", later, 5000, 1000000) >= 0);
+  CHECK(h.timers.active_count() == 1);
+
+  CHECK(h.auto_enable("{\"id\":" + std::to_string(o.index) + ",\"enabled\":false}").ok);
+  CHECK(h.timers.active_count() == 0);  // the switch stops what was in flight too
+}
+
+TEST_CASE("an edit that does not fit leaves the automation as it was") {
+  Home h;
+  const char* sched = R"({"time":"22:00","then":[{"entity":256,"action":"off"}]})";
+  const auto keep = h.auto_add(sched);
+  REQUIRE(keep.ok);
+  // fill the rule table, so turning this schedule into a rule cannot fit
+  for (int i = 0; i < 4; ++i) REQUIRE(h.auto_add(kRule).ok);
+
+  const auto o = h.auto_set("{\"id\":" + std::to_string(keep.index) +
+                            R"(,"when":{"entity":258,"attr":80,"op":"any"},)"
+                            R"("then":[{"entity":257,"attr":1,"value":true}]})");
+  CHECK(o.err == Err::TableFull);
+  const auto* s = h.sched.find_by_id(static_cast<std::uint8_t>(keep.index));
+  REQUIRE(s != nullptr);  // the schedule is still there
+  CHECK(s->minute_of_day == 22 * 60);
+}
+
+TEST_CASE("an automation can be edited in place even when its table is full") {
+  Home h;
+  std::vector<std::int64_t> made;
+  for (int i = 0; i < 4; ++i) {
+    const auto o = h.auto_add(kRule);
+    REQUIRE(o.ok);
+    made.push_back(o.index);
+  }
+  CHECK(h.auto_add(kRule).err == Err::TableFull);  // the table really is full
+  const auto o = h.auto_set("{\"id\":" + std::to_string(made[0]) +
+                            R"(,"when":{"entity":258,"attr":80,"op":"any"},)"
+                            R"("then":[{"entity":257,"attr":2,"value":5}]})");
+  REQUIRE_MESSAGE(o.ok, o.msg);
+  CHECK(h.rules.find_by_id(static_cast<std::uint8_t>(made[0]))->actions.first().attr == 2);
 }

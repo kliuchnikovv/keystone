@@ -899,72 +899,138 @@ inline const char* action_name(const hubproto::Value& v) noexcept {
   return v.as_bool() ? "on" : "off";
 }
 
-// `scene` is the name of the scene an action targets (kSceneTarget); the caller resolves the id. A
-// scene action is written as {"scene": "name"} instead of entity/attr/value ("?" if it cannot be resolved).
-inline void write_rule(JsonWriter& w, std::size_t index, const Rule& r, const char* scene = nullptr) noexcept {
-  w.begin_object().kv("index", static_cast<std::int64_t>(index));
-  w.key("when").begin_object().kv("entity", static_cast<std::int64_t>(r.trigger_entity))
-      .kv("attr", static_cast<std::int64_t>(r.trigger_attr)).kv("op", r.match != nullptr ? "any" : cmp_name(r.op));
-  if (r.match == nullptr && r.op != CmpOp::Always) {
-    w.key("value");
-    write_value(w, r.operand);
-  }
-  w.end_object();
-  w.key("then").begin_object();
-  if (r.actions.first().entity == kSceneTarget) {
-    w.kv("scene", scene != nullptr ? scene : "?");
+// One step of an automation, ready to be written. `scene` is the name of the scene an
+// action targets (kSceneTarget); the caller resolves the id, and "?" goes out when it
+// cannot — a step whose scene is gone must still be visible, or the person sees an
+// automation with a hole in it.
+struct ActionView {
+  std::uint16_t entity = 0;
+  std::uint8_t attr = 0;
+  hubproto::Value value{};
+  std::uint32_t after = 0;  // seconds after the automation starts; 0 = at once
+  const char* scene = nullptr;
+};
+
+// One automation, whichever table holds it. `kind` says which: "rule", "schedule" or
+// "timer". A timer has no switch (it runs once) and carries `left_s` instead.
+struct AutomationView {
+  std::uint8_t id = 0;
+  const char* kind = "rule";
+  const char* name = nullptr;  // null or empty: nobody has named it
+  bool enabled = true;
+
+  const ActionView* actions = nullptr;
+  std::size_t action_count = 0;
+
+  // A rule's trigger and constraints.
+  bool has_when = false;
+  std::uint16_t when_entity = 0;
+  std::uint8_t when_attr = 0;
+  const char* when_op = "any";
+  bool when_has_value = false;
+  hubproto::Value when_value{};
+  std::uint16_t window_start = kNoWindow;
+  std::uint16_t window_end = kNoWindow;
+  bool has_cond = false;
+  std::uint16_t cond_entity = 0;
+  std::uint8_t cond_attr = 0;
+  const char* cond_op = "==";
+  hubproto::Value cond_value{};
+  std::uint16_t cooldown_s = 0;
+
+  // A schedule's time of day.
+  bool has_time = false;
+  std::uint16_t minute_of_day = 0;
+  std::uint8_t weekdays = kEveryDay;
+  std::int32_t once_day = 0;  // non-zero: a one-off on that civil day
+
+  // A timer's countdown.
+  bool has_left = false;
+  std::int64_t left_s = 0;
+};
+
+inline void write_action(JsonWriter& w, const ActionView& a) noexcept {
+  w.begin_object();
+  if (a.entity == kSceneTarget) {
+    w.kv("scene", a.scene != nullptr ? a.scene : "?");
+  } else if (a.entity == kGroupTarget) {
+    w.kv("group", static_cast<std::int64_t>(a.attr)).kv("action", action_name(a.value));
   } else {
-    w.kv("entity", static_cast<std::int64_t>(r.actions.first().entity)).kv("attr", static_cast<std::int64_t>(r.actions.first().attr)).key("value");
-    write_value(w, r.actions.first().value);
+    w.kv("entity", static_cast<std::int64_t>(a.entity))
+        .kv("attr", static_cast<std::int64_t>(a.attr))
+        .key("value");
+    write_value(w, a.value);
   }
-  w.end_object();
-  if (r.window_start != kNoWindow) {
-    w.key("between").begin_object().key("from");
-    write_hhmm(w, r.window_start);
-    w.key("to");
-    write_hhmm(w, r.window_end);
-    w.end_object();
-  }
-  if (r.has_cond) {
-    w.key("and").begin_object().kv("entity", static_cast<std::int64_t>(r.cond_entity))
-        .kv("attr", static_cast<std::int64_t>(r.cond_attr)).kv("op", cmp_name(r.cond_op)).key("value");
-    write_value(w, r.cond_operand);
-    w.end_object();
-  }
-  if (r.cooldown_s != 0) w.kv("cooldown_s", static_cast<std::int64_t>(r.cooldown_s));
+  if (a.after != 0) w.kv("after", static_cast<std::int64_t>(a.after));
   w.end_object();
 }
 
-// `S` is ScheduleTable<N>::Schedule (N is irrelevant to the encoding).
-template <typename S>
-void write_schedule(JsonWriter& w, std::size_t index, const S& s, const char* scene = nullptr) noexcept {
-  w.begin_object().kv("index", static_cast<std::int64_t>(index)).key("time");
-  write_hhmm(w, s.minute_of_day);
-  w.key("days");
-  if (s.once_day != 0) {
-    char date[16];
-    format_date(s.once_day, date, sizeof(date));
-    w.str("once");
-    w.kv("date", date);
-  } else if (s.weekdays == kEveryDay) {
-    w.str("daily");
-  } else if (s.weekdays == kWeekdays) {
-    w.str("weekdays");
-  } else if (s.weekdays == kWeekend) {
-    w.str("weekends");
-  } else {
-    static const char* const kDay[7] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"};
-    w.begin_array();
-    for (int d = 0; d < 7; ++d) if (s.weekdays & (1u << d)) w.str(kDay[d]);
-    w.end_array();
+inline void write_automation(JsonWriter& w, const AutomationView& v) noexcept {
+  w.begin_object().kv("id", static_cast<std::int64_t>(v.id)).kv("kind", v.kind).key("name");
+  if (v.name != nullptr && v.name[0] != '\0') w.str(v.name);
+  else w.null();
+  if (!v.has_left) w.kv("enabled", v.enabled);  // a timer runs once: no switch
+
+  if (v.has_when) {
+    w.key("when").begin_object()
+        .kv("entity", static_cast<std::int64_t>(v.when_entity))
+        .kv("attr", static_cast<std::int64_t>(v.when_attr))
+        .kv("op", v.when_op);
+    if (v.when_has_value) {
+      w.key("value");
+      write_value(w, v.when_value);
+    }
+    w.end_object();
   }
-  if (s.actions.first().entity == kSceneTarget) {
-    w.kv("scene", scene != nullptr ? scene : "?").end_object();
-    return;
+
+  if (v.has_time) {
+    w.key("time");
+    write_hhmm(w, v.minute_of_day);
+    w.key("days");
+    if (v.once_day != 0) {
+      char date[16];
+      format_date(v.once_day, date, sizeof(date));
+      w.str("once");
+      w.kv("date", date);
+    } else if (v.weekdays == kEveryDay) {
+      w.str("daily");
+    } else if (v.weekdays == kWeekdays) {
+      w.str("weekdays");
+    } else if (v.weekdays == kWeekend) {
+      w.str("weekends");
+    } else {
+      static const char* const kDay[7] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"};
+      w.begin_array();
+      for (int d = 0; d < 7; ++d) {
+        if (v.weekdays & (1u << d)) w.str(kDay[d]);
+      }
+      w.end_array();
+    }
   }
-  w.kv("entity", static_cast<std::int64_t>(s.actions.first().entity))
-      .kv("attr", static_cast<std::int64_t>(s.actions.first().attr))
-      .kv("action", action_name(s.actions.first().value)).end_object();
+
+  w.key("then").begin_array();
+  for (std::size_t i = 0; i < v.action_count; ++i) write_action(w, v.actions[i]);
+  w.end_array();
+
+  if (v.window_start != kNoWindow) {
+    w.key("between").begin_object().key("from");
+    write_hhmm(w, v.window_start);
+    w.key("to");
+    write_hhmm(w, v.window_end);
+    w.end_object();
+  }
+  if (v.has_cond) {
+    w.key("and").begin_object()
+        .kv("entity", static_cast<std::int64_t>(v.cond_entity))
+        .kv("attr", static_cast<std::int64_t>(v.cond_attr))
+        .kv("op", v.cond_op)
+        .key("value");
+    write_value(w, v.cond_value);
+    w.end_object();
+  }
+  if (v.cooldown_s != 0) w.kv("cooldown_s", static_cast<std::int64_t>(v.cooldown_s));
+  if (v.has_left) w.kv("left_s", v.left_s);
+  w.end_object();
 }
 
 // `S` is SceneTable<..>::Scene: {"name":"evening","actions":[{"entity":256,"attr":1,"value":true},…]}
@@ -1071,26 +1137,6 @@ void write_button(JsonWriter& w, const Button& b, bool bind_pending,
   w.end_array().end_object();
 }
 
-struct TimerView {
-  std::size_t index;
-  std::uint16_t entity;
-  std::uint8_t attr;
-  hubproto::Value action;
-  std::uint32_t left_s;
-  const char* scene = nullptr;  // name, when `entity` is kSceneTarget
-};
-
-inline void write_timer(JsonWriter& w, const TimerView& t) noexcept {
-  w.begin_object().kv("index", static_cast<std::int64_t>(t.index));
-  if (t.entity == kSceneTarget) {
-    w.kv("scene", t.scene != nullptr ? t.scene : "?");
-  } else {
-    w.kv("entity", static_cast<std::int64_t>(t.entity)).kv("attr", static_cast<std::int64_t>(t.attr))
-        .kv("action", action_name(t.action));
-  }
-  w.kv("left_s", t.left_s).end_object();
-}
-
 // ---- snapshot, chunked to fit a frame --------------------------------------------
 
 // The snapshot can exceed one frame with many entities, so it is sent as parts:
@@ -1099,16 +1145,14 @@ inline void write_timer(JsonWriter& w, const TimerView& t) noexcept {
 // part with "last":true completes it. A Source provides, per section, a count and
 // a writer for item i (the brain adapts its registry, rules, … to this):
 //   size_t count(Section) ; void write(Section, size_t i, JsonWriter&)
-enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes, Buttons, Groups };
-inline constexpr int kSections = 8;
+enum class Section : std::uint8_t { Entities, Chips, Automations, Scenes, Buttons, Groups };
+inline constexpr int kSections = 6;
 
 inline const char* section_key(Section s) noexcept {
   switch (s) {
     case Section::Entities: return "entities";
     case Section::Chips: return "chips";
-    case Section::Rules: return "rules";
-    case Section::Schedules: return "schedules";
-    case Section::Timers: return "timers";
+    case Section::Automations: return "automations";
     case Section::Scenes: return "scenes";
     case Section::Buttons: return "buttons";
     case Section::Groups: return "groups";
