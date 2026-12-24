@@ -29,6 +29,7 @@
 
 #include "core/endian.hpp"
 #include "core/scene_table.hpp"  // kSceneTarget
+#include "core/group_table.hpp"
 #include "hubproto/attrs.hpp"
 #include "hubproto/payload.hpp"
 
@@ -226,6 +227,21 @@ class ButtonMap {
       if (!e.active) continue;
       for (const Binding& b : e.gestures) {
         if (b.op == Op::Scene && b.attr == scene_id) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Does any key switch this group? A group a key points at must not be deleted: the key
+   *  stores the id, and the next group made would inherit it. */
+  bool uses_group(std::uint8_t group_id) const noexcept {
+    for (const Button& e : items_) {
+      if (!e.active) continue;
+      for (const Binding& b : e.gestures) {
+        if ((b.op == Op::Toggle || b.op == Op::Set) && b.entity == kGroupTarget &&
+            b.attr == group_id) {
+          return true;
+        }
       }
     }
     return false;

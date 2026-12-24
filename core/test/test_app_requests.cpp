@@ -9,6 +9,7 @@
 #include "core/app_requests.hpp"
 #include "core/button_map.hpp"
 #include "core/entity_registry.hpp"
+#include "core/group_table.hpp"
 #include "core/rule_engine.hpp"
 #include "core/schedule_table.hpp"
 #include "core/timer_table.hpp"
@@ -47,6 +48,7 @@ struct Home {
   Timers timers;
   core::SceneTable<3, 4> scenes;
   core::ButtonMap<4> buttons;
+  core::GroupTable<4, 4> groups;
   std::set<std::uint8_t> busy_ids;  // scene ids a schedule/timer/rule uses (what the brain computes)
   std::vector<std::string> sent;  // what scene.apply dispatched, as "entity:attr"
 
@@ -90,7 +92,35 @@ struct Home {
     });
   }
   Outcome timer_cancel(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::timer_cancel(timers, r, g); }); }
-  Outcome button_set(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_set(reg, buttons, scenes, r, g); }); }
+  Outcome button_set(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_set(reg, buttons, scenes, groups, r, g); }); }
+  std::uint8_t put_id = 0;
+  Outcome group_put(const std::string& a) {
+    return call(a, [&](Reader& r, int g) { return core::app::group_put(reg, groups, r, g, put_id); });
+  }
+  Outcome group_del(const std::string& a) {
+    return call(a, [&](Reader& r, int g) {
+      return core::app::group_del(groups, r, g, [&](std::uint8_t id) { return buttons.uses_group(id); });
+    });
+  }
+  // Which members the hub believes are on; absent = the hub has no value yet.
+  std::vector<std::pair<std::uint16_t, bool>> known;
+  bool accept_group = true;
+  Outcome group_apply(const std::string& a) {
+    return call(a, [&](Reader& r, int g) {
+      return core::app::group_apply(
+          reg, groups, r, g,
+          [&](std::uint16_t e, bool& on) {
+            for (const auto& kv : known) {
+              if (kv.first == e) { on = kv.second; return true; }
+            }
+            return false;
+          },
+          [&](std::uint16_t e, std::uint8_t at, const Value&) {
+            sent.push_back(std::to_string(e) + ":" + std::to_string(at));
+            return accept_group;
+          });
+    });
+  }
   Outcome button_clear(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_clear(reg, buttons, r, g); }); }
   Outcome button_bind(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_bind(reg, buttons, r, g); }); }
   Outcome button_unbind(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_unbind(reg, buttons, r, g); }); }
@@ -1354,7 +1384,7 @@ TEST_CASE("a function whose target vanished is reported, not stored") {
       R"({"type":"req","id":1,"op":"x","args":{"entity":260,"gesture":"on","op":"toggle","target":257}})";
   const ClientMsg m = decode_client(r, frame.data(), frame.size());
   REQUIRE(m.kind == ClientMsg::Kind::Req);
-  const auto o = core::app::button_set(lonely, h.buttons, h.scenes, r, m.args);
+  const auto o = core::app::button_set(lonely, h.buttons, h.scenes, h.groups, r, m.args);
   CHECK(o.err == Err::NotFound);
   CHECK(std::string(o.msg) == "no such target");  // the target, not the remote
   const auto* b = h.buttons.find(0x0104);
@@ -1371,7 +1401,7 @@ TEST_CASE("button.set fills the table and says so") {
       R"({"type":"req","id":1,"op":"x","args":{"entity":260,"gesture":"double","op":"toggle","target":257}})";
   const ClientMsg m = decode_client(r, frame.data(), frame.size());
   REQUIRE(m.kind == ClientMsg::Kind::Req);
-  CHECK(core::app::button_set(h.reg, tiny, h.scenes, r, m.args).err == Err::TableFull);
+  CHECK(core::app::button_set(h.reg, tiny, h.scenes, h.groups, r, m.args).err == Err::TableFull);
 }
 
 TEST_CASE("a remote cannot be bound to a device on another chip") {
@@ -1405,4 +1435,167 @@ TEST_CASE("button.learn refuses anything that is not a remote") {
   CHECK(h.button_learn(R"({"entity":257})").err == Err::BadArgs);   // a plug
   CHECK(h.button_learn(R"({"entity":9999})").err == Err::NotFound);
   CHECK(h.button_learn(R"({})").err == Err::BadArgs);
+}
+
+// ---- groups ----------------------------------------------------------------------------------
+
+TEST_CASE("group.put stores a group and answers with its id") {
+  Home h;
+  const auto o = h.group_put(R"({"name":"Lamps","visible":true,"room":"Office","members":[256,257]})");
+  REQUIRE(o.ok);
+  CHECK(h.put_id != 0);
+  const auto* g = h.groups.find_by_id(h.put_id);
+  REQUIRE(g != nullptr);
+  CHECK(g->count == 2);
+  CHECK(std::string(g->name) == "Lamps");
+  CHECK(std::string(g->room) == "Office");
+}
+
+TEST_CASE("group.put refuses a member without a writable on_off") {
+  Home h;
+  // 0x0102 is an occupancy sensor, 0x0103 a switch whose on/off is read-only.
+  CHECK(h.group_put(R"({"name":"Lamps","visible":true,"members":[256,258]})").ok == false);
+  const auto ro = h.group_put(R"({"name":"Lamps","visible":true,"members":[256,259]})");
+  CHECK_FALSE(ro.ok);
+  CHECK(h.group_put(R"({"name":"Lamps","visible":true,"members":[256,9999]})").ok == false);
+}
+
+TEST_CASE("group.put refuses the same device twice") {
+  Home h;
+  CHECK_FALSE(h.group_put(R"({"name":"Lamps","visible":true,"members":[256,256]})").ok);
+}
+
+TEST_CASE("group.put allows a device that is already in another group") {
+  // "all the lights" and "the bedroom lights" are both legitimate (spec 5.1).
+  Home h;
+  REQUIRE(h.group_put(R"({"name":"All","visible":true,"members":[256,257]})").ok);
+  CHECK(h.group_put(R"({"name":"Some","visible":true,"members":[257]})").ok);
+}
+
+TEST_CASE("group.put refuses a name that is not a device name") {
+  Home h;
+  CHECK_FALSE(h.group_put(R"({"name":"0x10","visible":true,"members":[256]})").ok);
+  CHECK_FALSE(h.group_put(R"({"name":"  ","visible":true,"members":[256]})").ok);
+  CHECK_FALSE(h.group_put(R"({"name":"","visible":true,"members":[256]})").ok);
+}
+
+TEST_CASE("group.put allows no name when the group is invisible") {
+  Home h;
+  const auto o = h.group_put(R"({"visible":false,"members":[256,257]})");
+  REQUIRE(o.ok);
+  const auto* g = h.groups.find_by_id(h.put_id);
+  REQUIRE(g != nullptr);
+  CHECK_FALSE(g->visible);
+  CHECK(g->name[0] == '\0');
+}
+
+TEST_CASE("group.put replaces a group by id and keeps the id") {
+  Home h;
+  REQUIRE(h.group_put(R"({"name":"Lamps","visible":true,"members":[256]})").ok);
+  const std::uint8_t id = h.put_id;
+  const std::string again =
+      R"({"id":)" + std::to_string(id) + R"(,"name":"Lamps","visible":true,"members":[256,257]})";
+  REQUIRE(h.group_put(again).ok);
+  CHECK(h.groups.active_count() == 1);
+  CHECK(h.groups.find_by_id(id)->count == 2);
+  // An id that names no group is a mistake, not a request to create one.
+  CHECK_FALSE(h.group_put(R"({"id":99,"name":"Ghost","visible":true,"members":[256]})").ok);
+}
+
+TEST_CASE("group.del refuses while a remote uses the group") {
+  Home h;
+  REQUIRE(h.group_put(R"({"name":"Lamps","visible":true,"members":[256]})").ok);
+  const std::uint8_t id = h.put_id;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","group":)" + std::to_string(id) + "}").ok);
+
+  const auto o = h.group_del(R"({"id":)" + std::to_string(id) + "}");
+  CHECK_FALSE(o.ok);
+  CHECK(o.err == Err::BadArgs);
+  CHECK(std::string(o.msg).find("remote") != std::string::npos);
+  CHECK(h.groups.find_by_id(id) != nullptr);
+
+  // Once the key no longer points at it, it goes.
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"none"})").ok);
+  CHECK(h.group_del(R"({"id":)" + std::to_string(id) + "}").ok);
+  CHECK(h.groups.find_by_id(id) == nullptr);
+}
+
+TEST_CASE("group.del on a group that is not there says so") {
+  Home h;
+  const auto o = h.group_del(R"({"id":9})");
+  CHECK_FALSE(o.ok);
+  CHECK(o.err == Err::NotFound);
+}
+
+TEST_CASE("group.apply toggles and reports what went out") {
+  Home h;
+  REQUIRE(h.group_put(R"({"name":"Lamps","visible":true,"members":[256,257]})").ok);
+  const std::string id = std::to_string(h.put_id);
+  h.known = {{0x0100, true}, {0x0101, false}};
+
+  const auto o = h.group_apply(R"({"id":)" + id + R"(,"op":"toggle"})");
+  REQUIRE(o.ok);
+  CHECK(o.has_counts);
+  CHECK(o.sent == 1);      // only the one that is on has to change
+  CHECK(o.skipped == 1);
+  REQUIRE(h.sent.size() == 1);
+  CHECK(h.sent[0] == "256:1");
+
+  h.sent.clear();
+  const auto on = h.group_apply(R"({"id":)" + id + R"(,"op":"on"})");
+  REQUIRE(on.ok);
+  CHECK(on.sent == 1);     // 256 is already on
+  CHECK(h.sent[0] == "257:1");
+
+  CHECK_FALSE(h.group_apply(R"({"id":)" + id + R"(,"op":"sideways"})").ok);
+  CHECK(h.group_apply(R"({"id":99,"op":"on"})").err == Err::NotFound);
+}
+
+TEST_CASE("group.apply skips a member that is gone") {
+  Home h;
+  REQUIRE(h.group_put(R"({"name":"Lamps","visible":true,"members":[256,257]})").ok);
+  h.accept_group = false;  // the dispatcher takes nothing: both members have gone
+  const auto o = h.group_apply(R"({"id":)" + std::to_string(h.put_id) + R"(,"op":"off"})");
+  REQUIRE(o.ok);
+  CHECK(o.sent == 0);
+  CHECK(o.skipped == 2);
+}
+
+TEST_CASE("button.set points a key at a group") {
+  Home h;
+  REQUIRE(h.group_put(R"({"name":"Lamps","visible":true,"members":[256,257]})").ok);
+  const std::uint8_t id = h.put_id;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","group":)" + std::to_string(id) + "}").ok);
+
+  const auto* b = h.buttons.find(0x0104);
+  REQUIRE(b != nullptr);
+  const auto& g = b->gestures[static_cast<std::size_t>(core::Gesture::On)];
+  CHECK(g.op == core::Op::Toggle);
+  CHECK(g.entity == core::kGroupTarget);
+  CHECK(g.attr == id);
+  CHECK(h.buttons.uses_group(id));
+}
+
+TEST_CASE("pointing a key at a group does not pretend the remote sends that code") {
+  // `seen` means "this device sent this code itself". The hub reads it to decide whether a
+  // double press is one it has to count: marking it here would quietly stop the counting.
+  Home h;
+  REQUIRE(h.group_put(R"({"name":"Lamps","visible":true,"members":[256]})").ok);
+  const std::string id = std::to_string(h.put_id);
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"double","op":"toggle","group":)" + id + "}").ok);
+  const auto* b = h.buttons.find(0x0104);
+  REQUIRE(b != nullptr);
+  CHECK((b->seen & core::seen_bit(hubproto::attr::ButtonEvent::Double)) == 0);
+  CHECK(h.buttons.wants_synthesis(0x0104));
+}
+
+TEST_CASE("button.set refuses a group that does not exist") {
+  Home h;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  const auto o = h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","group":42})");
+  CHECK_FALSE(o.ok);
+  CHECK(o.err == Err::NotFound);
+  CHECK(std::string(o.msg).find("group") != std::string::npos);
 }

@@ -17,6 +17,7 @@
 #include "core/button_map.hpp"
 #include "core/civil_time.hpp"
 #include "core/entity_registry.hpp"  // AttrState
+#include "core/group_table.hpp"
 #include "core/scene_table.hpp"
 
 namespace core::app {
@@ -219,6 +220,39 @@ bool on_off_target(const Reg& reg, const Reader& r, int args, std::uint16_t& ent
   return false;
 }
 
+// A `group` field: the id of a group that exists. Keys and requests name a group by id, never
+// by name, because an invisible group (one that belongs to a key) has no name.
+template <typename Groups, typename Reader>
+bool group_ref(const Groups& groups, const Reader& r, int args, std::uint8_t& id, Outcome& fail) {
+  std::int64_t g = 0;
+  if (!get_int(r, args, "group", g) || g < 1 || g > 0xFF) {
+    fail = Outcome::fail(Err::BadArgs, "group: an id");
+    return false;
+  }
+  if (groups.find_by_id(static_cast<std::uint8_t>(g)) == nullptr) {
+    fail = Outcome::fail(Err::NotFound, "no such group");
+    return false;
+  }
+  id = static_cast<std::uint8_t>(g);
+  return true;
+}
+
+// Is this a device the hub can switch? A group holds only things with a writable on/off, which
+// is what makes "turn the group off" mean the same for every member.
+template <typename Reg>
+bool switchable(const Reg& reg, std::uint16_t id) {
+  const auto* ent = reg.find(id);
+  if (ent == nullptr || ent->device_type == hubproto::DeviceType::Chip) return false;
+  for (std::uint8_t i = 0; i < ent->attr_count; ++i) {
+    const AttrState& a = ent->attrs[i];
+    if (a.attr_id == kOnOffAttr && a.value_type == hubproto::ValueType::Bool &&
+        (a.flags & hubproto::kFlagWritable) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // What a schedule or timer does: either {entity, action} (on/off/toggle of a switch) or {scene: "name"}
 // (apply that scene). A scene is stored as the reserved target (kSceneTarget, attr = scene id).
 template <typename Reg, typename Scenes, typename Reader>
@@ -355,9 +389,11 @@ Outcome button_err(typename Map::Err e) {
 
 /** `button.set {entity, gesture, op, …}`. `op` is none | set | toggle | dim_up | dim_down |
  *  scene; `set` and the dim ops take a `target`, `set` also a `value` (and optionally an
- *  `attr`, defaulting to the on/off switch), and `scene` takes a scene name. */
-template <typename Reg, typename Map, typename Scenes, typename Reader>
-Outcome button_set(const Reg& reg, Map& map, const Scenes& scenes, const Reader& r, int args) {
+ *  `attr`, defaulting to the on/off switch), and `scene` takes a scene name. `toggle` and `set`
+ *  take `group` instead of `target` to switch a whole group. */
+template <typename Reg, typename Map, typename Scenes, typename Groups, typename Reader>
+Outcome button_set(const Reg& reg, Map& map, const Scenes& scenes, const Groups& groups,
+                   const Reader& r, int args) {
   if (args < 0) return Outcome::fail(Err::BadArgs, "args");
   Outcome fail;
   std::uint16_t button = 0;
@@ -385,6 +421,14 @@ Outcome button_set(const Reg& reg, Map& map, const Scenes& scenes, const Reader&
   if (!std::strcmp(op, "none")) {
     b = typename Map::Binding{};
   } else if (!std::strcmp(op, "toggle")) {
+    if (r.find(args, "group") >= 0) {
+      std::uint8_t gid = 0;
+      if (!detail::group_ref(groups, r, args, gid, fail)) return fail;
+      b.op = Op::Toggle;
+      b.entity = core::kGroupTarget;
+      b.attr = gid;
+      return detail::button_err<Map>(map.set(button, g, b));
+    }
     const AttrState* st = nullptr;
     if (!detail::button_target(reg, r, args, kOnOffAttr, "target has no on/off switch", b.entity,
                                st, fail)) {
@@ -404,6 +448,19 @@ Outcome button_set(const Reg& reg, Map& map, const Scenes& scenes, const Reader&
     b.op = op[4] == 'u' ? Op::DimUp : Op::DimDown;
     b.attr = hubproto::attr::kBrightness;
   } else if (!std::strcmp(op, "set")) {
+    if (r.find(args, "group") >= 0) {
+      std::uint8_t gid = 0;
+      if (!detail::group_ref(groups, r, args, gid, fail)) return fail;
+      bool on = false;
+      if (!r.get_bool(r.find(args, "value"), on)) {
+        return Outcome::fail(Err::BadArgs, "value: true or false");
+      }
+      b.op = Op::Set;
+      b.entity = core::kGroupTarget;
+      b.attr = gid;
+      b.value = hubproto::Value::make_bool(on);
+      return detail::button_err<Map>(map.set(button, g, b));
+    }
     std::int64_t a = kOnOffAttr;
     const bool named = r.find(args, "attr") >= 0;
     if (named && (!detail::get_int(r, args, "attr", a) || a < 0 || a > 0xFF)) {
@@ -874,6 +931,124 @@ Outcome scene_apply(const Reg& reg, const Scenes& scenes, const Reader& r, int a
   const auto res = apply_scene(reg, scenes, name, send);
   if (!res.found) return Outcome::fail(Err::NotFound, "no such scene");
   return Outcome::counts(static_cast<std::int64_t>(res.sent), static_cast<std::int64_t>(res.skipped));
+}
+
+// ---- groups ----------------------------------------------------------------------------------
+
+/** `group.put {id?, name?, visible, room?, members:[…]}` — create a group, or replace the one with
+ *  that id (keeping the id, so keys pointing at it keep working). Every member must be a device
+ *  with a writable on/off. A group the person can see must be named; one that belongs to a key
+ *  (`visible: false`) has no name to give. The id chosen goes back in `id`. */
+template <typename Reg, typename Groups, typename Reader>
+Outcome group_put(const Reg& reg, Groups& groups, const Reader& r, int args, std::uint8_t& id) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+
+  std::int64_t want = 0;
+  const bool replacing = r.find(args, "id") >= 0;
+  if (replacing && (!detail::get_int(r, args, "id", want) || want < 1 || want > 0xFF)) {
+    return Outcome::fail(Err::BadArgs, "id");
+  }
+  if (replacing && groups.find_by_id(static_cast<std::uint8_t>(want)) == nullptr) {
+    return Outcome::fail(Err::NotFound, "no such group");
+  }
+
+  bool visible = true;
+  const int vis = r.find(args, "visible");
+  if (vis >= 0 && !r.get_bool(vis, visible)) return Outcome::fail(Err::BadArgs, "visible");
+
+  char name[kMaxNameChars + 2] = {};
+  const int nm = r.find(args, "name");
+  if (nm >= 0 && !r.get_string(nm, name, sizeof(name))) return Outcome::fail(Err::BadArgs, "name");
+  if (visible || name[0] != '\0') {
+    if (!detail::valid_entity_name(name)) {
+      return Outcome::fail(Err::BadArgs, "name: up to 15 characters, letters and spaces");
+    }
+  }
+
+  char room[kMaxRoomNameBytes + 2] = {};
+  const int rm = r.find(args, "room");
+  if (rm >= 0) {
+    if (!r.get_string(rm, room, sizeof(room))) return Outcome::fail(Err::BadArgs, "room");
+    if (room[0] != '\0' && !detail::valid_entity_name(room)) {
+      return Outcome::fail(Err::BadArgs, "room: up to 15 characters, letters and spaces");
+    }
+  }
+
+  const int list = r.find(args, "members");
+  if (list < 0 || !r.is(list, Reader::Type::Array) || r.count(list) < 1 ||
+      static_cast<std::size_t>(r.count(list)) > Groups::kMaxMembers) {
+    return Outcome::fail(Err::BadArgs, "members: 1..8 devices");
+  }
+  std::uint16_t members[Groups::kMaxMembers];
+  const std::size_t n = static_cast<std::size_t>(r.count(list));
+  for (std::size_t i = 0; i < n; ++i) {
+    std::int64_t e = 0;
+    if (!r.get_i64(r.at(list, static_cast<int>(i)), e) || e < 0 || e > 0xFFFF) {
+      return Outcome::fail(Err::BadArgs, "members: device ids");
+    }
+    members[i] = static_cast<std::uint16_t>(e);
+    if (!detail::switchable(reg, members[i])) {
+      return Outcome::fail(Err::BadArgs, "a member has no on/off switch");
+    }
+    for (std::size_t k = 0; k < i; ++k) {
+      if (members[k] == members[i]) return Outcome::fail(Err::BadArgs, "the same device twice");
+    }
+  }
+
+  const int slot = groups.put(static_cast<std::uint8_t>(want), name, visible, room, members, n);
+  if (slot < 0) return Outcome::fail(Err::TableFull, "no room for another group");
+  id = groups.id_at(slot);
+  return Outcome::at(static_cast<std::int64_t>(id));
+}
+
+/** `group.del {id}`. `in_use(id)` says whether a remote's key switches this group: such a group is
+ *  kept. A group that empties itself (its last device was unpaired) goes quietly — but a person
+ *  pulling a group out from under a working key is told. */
+template <typename Groups, typename Reader, typename InUse>
+Outcome group_del(Groups& groups, const Reader& r, int args, InUse&& in_use) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  std::int64_t want = 0;
+  if (!detail::get_int(r, args, "id", want) || want < 1 || want > 0xFF) {
+    return Outcome::fail(Err::BadArgs, "id");
+  }
+  const auto id = static_cast<std::uint8_t>(want);
+  if (groups.find_by_id(id) == nullptr) return Outcome::fail(Err::NotFound, "no such group");
+  if (in_use(id)) return Outcome::fail(Err::BadArgs, "a remote switches this group");
+  groups.remove(id);
+  return Outcome::done();
+}
+
+/** `group.apply {id, op}` with op on | off | toggle. `known(entity, bool& on) -> bool` answers what
+ *  the hub believes each member is doing (false = no value yet); `send(entity, attr, value) -> bool`
+ *  dispatches. A member already in the target state is skipped, and so is one that has since gone. */
+template <typename Reg, typename Groups, typename Reader, typename Known, typename Send>
+Outcome group_apply(const Reg& reg, const Groups& groups, const Reader& r, int args, Known&& known,
+                    Send&& send) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  std::int64_t want = 0;
+  if (!detail::get_int(r, args, "id", want) || want < 1 || want > 0xFF) {
+    return Outcome::fail(Err::BadArgs, "id");
+  }
+  const auto* g = groups.find_by_id(static_cast<std::uint8_t>(want));
+  if (g == nullptr) return Outcome::fail(Err::NotFound, "no such group");
+
+  char op[8];
+  if (!r.get_string(r.find(args, "op"), op, sizeof(op))) {
+    return Outcome::fail(Err::BadArgs, "op: on, off or toggle");
+  }
+  GroupOp what{};
+  if (!std::strcmp(op, "on")) what = GroupOp::On;
+  else if (!std::strcmp(op, "off")) what = GroupOp::Off;
+  else if (!std::strcmp(op, "toggle")) what = GroupOp::Toggle;
+  else return Outcome::fail(Err::BadArgs, "op: on, off or toggle");
+
+  const bool target = group_target(*g, what, known);
+  const hubproto::Value value = hubproto::Value::make_bool(target);
+  const std::size_t sent = apply_group(*g, target, known, [&](std::uint16_t e) {
+    return detail::switchable(reg, e) && send(e, kOnOffAttr, value);
+  });
+  return Outcome::counts(static_cast<std::int64_t>(sent),
+                         static_cast<std::int64_t>(g->count - sent));
 }
 
 // ---- presence --------------------------------------------------------------------------------
