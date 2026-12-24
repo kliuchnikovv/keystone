@@ -776,163 +776,436 @@ Outcome history_parse(const Reader& r, int args, HistoryQuery& q) {
   return Outcome::done();
 }
 
-// ---- rules ---------------------------------------------------------------------------
+// ---- automations: rules, schedules and timers, one family ----------------------------
+//
+// Outside the hub there is one kind of thing — an automation — addressed by an
+// id from one space, carrying a name, a switch and a LIST of steps. Which table
+// holds it follows from what starts it: a `when` makes it a rule, a `time` makes
+// it a schedule, and neither makes it a timer. The person never picks a table,
+// and two automations never share a number.
 
-template <typename Reg, typename Scenes, typename Engine, typename Reader>
-Outcome rule_add(Reg& reg, const Scenes& scenes, Engine& rules, const Reader& r, int args) {
-  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
-  Outcome fail;
-  Rule ru{};
-  ru.match = nullptr;
+enum class AutoKind : std::uint8_t { Rule, Schedule, Timer };
 
-  // when: any attribute (a chip's own telemetry included), any comparison.
+namespace detail {
+
+// One step: a device attribute, a scene, or a group. `after` is its own delay in
+// seconds; 0 means "at once".
+template <typename Reg, typename Scenes, typename Groups, typename Reader>
+bool parse_step(const Reg& reg, const Scenes& scenes, const Groups& groups, const Reader& r,
+                int obj, Action& out, Outcome& fail) {
+  out = Action{};
+  if (obj < 0 || !r.is(obj, Reader::Type::Object)) {
+    fail = Outcome::fail(Err::BadArgs, "then: a step is an object");
+    return false;
+  }
+  const int at = r.find(obj, "after");
+  if (at >= 0) {
+    std::int64_t after = 0;
+    if (!r.get_i64(at, after) || after < 0 || after > static_cast<std::int64_t>(kMaxActionDelayS)) {
+      fail = Outcome::fail(Err::BadArgs, "after: 0..604800");
+      return false;
+    }
+    out.delay_s = static_cast<std::uint32_t>(after);
+  }
+
+  const int kinds = (r.find(obj, "scene") >= 0 ? 1 : 0) + (r.find(obj, "group") >= 0 ? 1 : 0) +
+                    (r.find(obj, "entity") >= 0 ? 1 : 0);
+  if (kinds != 1) {
+    fail = Outcome::fail(Err::BadArgs, "then: a device, a scene or a group");
+    return false;
+  }
+
+  if (r.find(obj, "scene") >= 0) {
+    if (r.find(obj, "attr") >= 0 || r.find(obj, "value") >= 0 || r.find(obj, "action") >= 0) {
+      fail = Outcome::fail(Err::BadArgs, "then: a scene is the whole step");
+      return false;
+    }
+    char name[kMaxNameChars + 2];
+    if (!r.get_string(r.find(obj, "scene"), name, sizeof(name)) || !core::valid_scene_name(name)) {
+      fail = Outcome::fail(Err::BadArgs, "scene: a scene name");
+      return false;
+    }
+    const auto* found = scenes.find(name);
+    if (found == nullptr) {
+      fail = Outcome::fail(Err::NotFound, "no such scene");
+      return false;
+    }
+    out.entity = core::kSceneTarget;
+    out.attr = found->id;
+    out.value = hubproto::Value::make_bool(true);
+    return true;
+  }
+
+  if (r.find(obj, "group") >= 0) {
+    if (r.find(obj, "attr") >= 0 || r.find(obj, "value") >= 0) {
+      fail = Outcome::fail(Err::BadArgs, "then: a group takes an action, not an attribute");
+      return false;
+    }
+    std::uint8_t gid = 0;
+    if (!group_ref(groups, r, obj, gid, fail)) return false;
+    if (!parse_action(r, obj, out.value)) {
+      fail = Outcome::fail(Err::BadArgs, "action: on, off or toggle");
+      return false;
+    }
+    out.entity = core::kGroupTarget;
+    out.attr = gid;
+    return true;
+  }
+
+  // A device: the on/off word, or an attribute with a value.
+  if (r.find(obj, "action") >= 0) {
+    if (!parse_action(r, obj, out.value)) {
+      fail = Outcome::fail(Err::BadArgs, "action: on, off or toggle");
+      return false;
+    }
+    out.attr = kOnOffAttr;
+    return on_off_target(reg, r, obj, out.entity, fail);
+  }
+  const AttrState* ts = nullptr;
+  if (!lookup(reg, r, obj, false, out.entity, out.attr, ts, fail, "then")) return false;
+  if ((ts->flags & hubproto::kFlagWritable) == 0) {
+    fail = Outcome::fail(Err::ReadOnly, "then: attribute is read-only");
+    return false;
+  }
+  if (!to_value(read_scalar(r, r.find(obj, "value")), ts->value_type, out.value)) {
+    fail = Outcome::fail(Err::BadArgs, "then.value does not fit the attribute");
+    return false;
+  }
+  return true;
+}
+
+template <typename Reg, typename Scenes, typename Groups, typename Reader>
+bool parse_action_list(const Reg& reg, const Scenes& scenes, const Groups& groups, const Reader& r,
+                       int then, ActionList& out, Outcome& fail) {
+  out = ActionList{};
+  if (then < 0 || !r.is(then, Reader::Type::Array) || r.count(then) == 0) {
+    fail = Outcome::fail(Err::BadArgs, "then: a list of steps");
+    return false;
+  }
+  if (r.count(then) > static_cast<int>(kMaxActions)) {
+    fail = Outcome::fail(Err::TableFull, "then: at most 8 steps");
+    return false;
+  }
+  for (int i = 0; i < r.count(then); ++i) {
+    Action a{};
+    if (!parse_step(reg, scenes, groups, r, r.at(then, i), a, fail)) return false;
+    out.add(a);
+  }
+  return true;
+}
+
+// Everything one request says about an automation, before any table is touched:
+// nothing is half-applied when the last field turns out to be wrong.
+struct AutomationDraft {
+  AutoKind      kind = AutoKind::Timer;
+  char          name[kAutomationNameCap] = {};
+  bool          enabled = true;
+  ActionList    actions{};
+  Rule          rule{};                 // kind == Rule
+  std::uint16_t point = 0;              // kind == Schedule
+  std::uint8_t  days = kEveryDay;
+  std::int32_t  once = 0;
+};
+
+template <typename Reg, typename Scenes, typename Groups, typename Reader>
+bool parse_automation(Reg& reg, const Scenes& scenes, const Groups& groups, const Reader& r,
+                      int args, std::int32_t today, AutomationDraft& d, Outcome& fail) {
+  if (args < 0) {
+    fail = Outcome::fail(Err::BadArgs, "args");
+    return false;
+  }
+  const int name_tok = r.find(args, "name");
+  if (name_tok >= 0) {
+    char n[kMaxEntityNameBytes + 2];
+    if (!r.get_string(name_tok, n, sizeof(n)) || !valid_entity_name(n)) {
+      fail = Outcome::fail(Err::BadArgs, "name: up to 15 characters");
+      return false;
+    }
+    std::strncpy(d.name, n, kAutomationNameCap - 1);
+  }
+  const int en = r.find(args, "enabled");
+  if (en >= 0 && !r.get_bool(en, d.enabled)) {
+    fail = Outcome::fail(Err::BadArgs, "enabled: true or false");
+    return false;
+  }
+
+  if (!parse_action_list(reg, scenes, groups, r, r.find(args, "then"), d.actions, fail)) return false;
+
   const int when = r.find(args, "when");
-  const int then = r.find(args, "then");
-  if (when < 0 || then < 0) return Outcome::fail(Err::BadArgs, "when/then required");
-  const AttrState* ws = nullptr;
-  if (!detail::lookup(reg, r, when, true, ru.trigger_entity, ru.trigger_attr, ws, fail, "when")) return fail;
-  char opname[6];
-  if (!r.get_string(r.find(when, "op"), opname, sizeof(opname)) || !detail::parse_cmp(opname, ru.op)) {
-    return Outcome::fail(Err::BadArgs, "when.op");
-  }
-  if (ru.op == CmpOp::Always) {
-    ru.operand.type = ws->value_type;
-    ru.operand.len = static_cast<std::uint8_t>(hubproto::value_size(ws->value_type));
-  } else if (!to_value(read_scalar(r, r.find(when, "value")), ws->value_type, ru.operand)) {
-    return Outcome::fail(Err::BadArgs, "when.value does not fit the attribute");
+  const int time = r.find(args, "time");
+  if (when >= 0 && time >= 0) {
+    fail = Outcome::fail(Err::BadArgs, "when and time exclude each other");
+    return false;
   }
 
-  // then: either {scene: "name"} or a writable attribute of a real device.
-  if (r.find(then, "scene") >= 0) {
-    if (r.find(then, "entity") >= 0 || r.find(then, "attr") >= 0 || r.find(then, "value") >= 0) {
-      return Outcome::fail(Err::BadArgs, "then: scene excludes entity/attr/value");
+  if (when >= 0) {
+    d.kind = AutoKind::Rule;
+    Rule& ru = d.rule;
+    ru.match = nullptr;
+    const AttrState* ws = nullptr;
+    if (!lookup(reg, r, when, true, ru.trigger_entity, ru.trigger_attr, ws, fail, "when")) return false;
+    char opname[6];
+    if (!r.get_string(r.find(when, "op"), opname, sizeof(opname)) || !parse_cmp(opname, ru.op)) {
+      fail = Outcome::fail(Err::BadArgs, "when.op");
+      return false;
     }
-    if (!detail::action_target(reg, scenes, r, then, ru.actions.first().entity, ru.actions.first().attr, ru.actions.first().value, fail)) return fail;
+    if (ru.op == CmpOp::Always) {
+      ru.operand.type = ws->value_type;
+      ru.operand.len = static_cast<std::uint8_t>(hubproto::value_size(ws->value_type));
+    } else if (!to_value(read_scalar(r, r.find(when, "value")), ws->value_type, ru.operand)) {
+      fail = Outcome::fail(Err::BadArgs, "when.value does not fit the attribute");
+      return false;
+    }
+
+    const int between = r.find(args, "between");
+    if (between >= 0) {
+      char from[16], to[16];
+      std::uint16_t p1 = 0, p2 = 0;
+      if (!r.get_string(r.find(between, "from"), from, sizeof(from)) || !parse_time_point(from, p1) ||
+          !r.get_string(r.find(between, "to"), to, sizeof(to)) || !parse_time_point(to, p2) || p1 == p2) {
+        fail = Outcome::fail(Err::BadArgs, "between: HH:MM or sunrise/sunset[+-min], two different times");
+        return false;
+      }
+      ru.window_start = p1;
+      ru.window_end = p2;
+    }
+
+    const int cond = r.find(args, "and");
+    if (cond >= 0) {
+      const AttrState* cs = nullptr;
+      if (!lookup(reg, r, cond, true, ru.cond_entity, ru.cond_attr, cs, fail, "and")) return false;
+      char cop[6];
+      if (!r.get_string(r.find(cond, "op"), cop, sizeof(cop)) || !parse_cmp(cop, ru.cond_op) ||
+          ru.cond_op == CmpOp::Always) {
+        fail = Outcome::fail(Err::BadArgs, "and.op");
+        return false;
+      }
+      if (!to_value(read_scalar(r, r.find(cond, "value")), cs->value_type, ru.cond_operand)) {
+        fail = Outcome::fail(Err::BadArgs, "and.value does not fit the attribute");
+        return false;
+      }
+      ru.has_cond = true;
+    }
+
+    const int cd = r.find(args, "cooldown_s");
+    if (cd >= 0) {
+      std::int64_t s = 0;
+      if (!r.get_i64(cd, s) || s < 1 || s > 65535) {
+        fail = Outcome::fail(Err::BadArgs, "cooldown_s: 1..65535");
+        return false;
+      }
+      ru.cooldown_s = static_cast<std::uint16_t>(s);
+    }
+    return true;
+  }
+
+  if (time >= 0) {
+    d.kind = AutoKind::Schedule;
+    char t[16];
+    if (!r.get_string(time, t, sizeof(t)) || !parse_time_point(t, d.point)) {
+      fail = Outcome::fail(Err::BadArgs, "time: HH:MM or sunrise/sunset[+-min]");
+      return false;
+    }
+    if (!parse_days(r, r.find(args, "days"), d.days)) {
+      fail = Outcome::fail(Err::BadArgs, "days");
+      return false;
+    }
+    const int date_tok = r.find(args, "date");
+    if (date_tok >= 0) {
+      char dt[16];
+      if (r.find(args, "days") >= 0) {
+        fail = Outcome::fail(Err::BadArgs, "date and days exclude each other");
+        return false;
+      }
+      if (!r.get_string(date_tok, dt, sizeof(dt)) || !parse_date(dt, d.once)) {
+        fail = Outcome::fail(Err::BadArgs, "date: YYYY-MM-DD");
+        return false;
+      }
+      if (today != 0 && d.once < today) {
+        fail = Outcome::fail(Err::BadArgs, "date is in the past");
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Nothing starts it but the clock running down: a timer. Every step needs a
+  // delay, because a timer with nothing to wait for is a scene with no name.
+  d.kind = AutoKind::Timer;
+  for (std::uint8_t i = 0; i < d.actions.count; ++i) {
+    if (d.actions.items[i].delay_s == 0) {
+      fail = Outcome::fail(Err::BadArgs, "a timer needs after on every step");
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename Engine, typename Sched, typename Timers>
+struct IdProbe {
+  const Engine* rules;
+  const Sched* sched;
+  const Timers* timers;
+};
+
+template <typename Engine, typename Sched, typename Timers>
+bool id_taken(void* ctx, std::uint8_t id) {
+  const auto* p = static_cast<IdProbe<Engine, Sched, Timers>*>(ctx);
+  return p->rules->find_by_id(id) != nullptr || p->sched->find_by_id(id) != nullptr ||
+         p->timers->has_owner(id);
+}
+
+// Where does this id live now?
+template <typename Engine, typename Sched, typename Timers>
+bool find_kind(const Engine& rules, const Sched& sched, const Timers& timers, std::uint8_t id,
+               AutoKind& out) {
+  if (rules.find_by_id(id) != nullptr) { out = AutoKind::Rule; return true; }
+  if (sched.find_by_id(id) != nullptr) { out = AutoKind::Schedule; return true; }
+  if (timers.has_owner(id)) { out = AutoKind::Timer; return true; }
+  return false;
+}
+
+// Put a parsed draft into its table under `id`. Nothing is left half-written: a
+// timer that runs out of room takes back the steps it had already armed.
+template <typename Engine, typename Sched, typename Timers>
+Outcome place(Engine& rules, Sched& sched, Timers& timers, const AutomationDraft& d,
+              std::uint8_t id, std::uint32_t now_ms, std::uint64_t now_epoch_s) {
+  if (d.kind == AutoKind::Rule) {
+    Rule ru = d.rule;
+    ru.id = id;
+    ru.enabled = d.enabled;
+    ru.actions = d.actions;
+    std::memcpy(ru.name, d.name, kAutomationNameCap);
+    if (!rules.add_rule(ru)) return Outcome::fail(Err::TableFull, "rule table is full");
+    return Outcome::at(id);
+  }
+  if (d.kind == AutoKind::Schedule) {
+    if (sched.add_point(d.actions, d.point, d.days, d.once, id, d.name, d.enabled) < 0) {
+      return Outcome::fail(Err::TableFull, "schedule table is full");
+    }
+    return Outcome::at(id);
+  }
+  for (std::uint8_t i = 0; i < d.actions.count; ++i) {
+    if (timers.arm(id, true, d.name, d.actions.items[i], now_ms, now_epoch_s) < 0) {
+      timers.cancel_owner(id);
+      return Outcome::fail(Err::TableFull, "timer table is full");
+    }
+  }
+  return Outcome::at(id);
+}
+
+template <typename Engine, typename Sched, typename Timers>
+void drop(Engine& rules, Sched& sched, Timers& timers, std::uint8_t id) {
+  rules.remove_by_id(id);
+  sched.remove_by_id(id);
+  timers.cancel_owner(id);
+}
+
+}  // namespace detail
+
+template <typename Reg, typename Scenes, typename Groups, typename Engine, typename Sched,
+          typename Timers, typename Reader>
+Outcome automation_add(Reg& reg, const Scenes& scenes, const Groups& groups, Engine& rules,
+                       Sched& sched, Timers& timers, IdSpace& ids, const Reader& r, int args,
+                       std::uint32_t now_ms, std::uint64_t now_epoch_s, std::int32_t today = 0) {
+  Outcome fail;
+  detail::AutomationDraft d;
+  if (!detail::parse_automation(reg, scenes, groups, r, args, today, d, fail)) return fail;
+
+  detail::IdProbe<Engine, Sched, Timers> probe{&rules, &sched, &timers};
+  const std::uint8_t id = ids.alloc(&detail::id_taken<Engine, Sched, Timers>, &probe);
+  if (id == 0) return Outcome::fail(Err::TableFull, "no automation numbers left");
+  return detail::place(rules, sched, timers, d, id, now_ms, now_epoch_s);
+}
+
+// Edit an automation in place. A rule keeps its cool-down and a schedule keeps the
+// day it last ran, so editing one cannot make it fire again inside a window it has
+// already served; the steps it was waiting on are taken back, since they belong to
+// what the automation used to say.
+template <typename Reg, typename Scenes, typename Groups, typename Engine, typename Sched,
+          typename Timers, typename Reader>
+Outcome automation_set(Reg& reg, const Scenes& scenes, const Groups& groups, Engine& rules,
+                       Sched& sched, Timers& timers, IdSpace& ids, const Reader& r, int args,
+                       std::uint32_t now_ms, std::uint64_t now_epoch_s, std::int32_t today = 0) {
+  std::int64_t raw = 0;
+  if (args < 0 || !detail::get_int(r, args, "id", raw) || raw < 1 || raw > 0xFF) {
+    return Outcome::fail(Err::BadArgs, "id");
+  }
+  const auto id = static_cast<std::uint8_t>(raw);
+  AutoKind was = AutoKind::Timer;
+  if (!detail::find_kind(rules, sched, timers, id, was)) {
+    return Outcome::fail(Err::NotFound, "no such automation");
+  }
+
+  Outcome fail;
+  detail::AutomationDraft d;
+  if (!detail::parse_automation(reg, scenes, groups, r, args, today, d, fail)) return fail;
+
+  timers.cancel_owner(id);  // whatever it was waiting on belonged to the old wording
+  if (d.kind == was && was == AutoKind::Rule) {
+    Rule ru = d.rule;
+    ru.enabled = d.enabled;
+    ru.actions = d.actions;
+    std::memcpy(ru.name, d.name, kAutomationNameCap);
+    if (!rules.replace_by_id(id, ru)) return Outcome::fail(Err::NotFound, "no such automation");
+    return Outcome::at(id);
+  }
+  if (d.kind == was && was == AutoKind::Schedule) {
+    typename Sched::Schedule s = *sched.find_by_id(id);
+    s.actions = d.actions;
+    s.minute_of_day = d.point;
+    s.weekdays = d.days;
+    s.once_day = d.once;
+    s.enabled = d.enabled;
+    std::memcpy(s.name, d.name, kAutomationNameCap);
+    if (!sched.replace_by_id(id, s)) return Outcome::fail(Err::BadArgs, "schedule");
+    return Outcome::at(id);
+  }
+  // The kind changed, or it is a timer: it is a different thing now.
+  detail::drop(rules, sched, timers, id);
+  (void)ids;
+  return detail::place(rules, sched, timers, d, id, now_ms, now_epoch_s);
+}
+
+template <typename Engine, typename Sched, typename Timers, typename Reader>
+Outcome automation_del(Engine& rules, Sched& sched, Timers& timers, const Reader& r, int args) {
+  std::int64_t raw = 0;
+  if (args < 0 || !detail::get_int(r, args, "id", raw) || raw < 1 || raw > 0xFF) {
+    return Outcome::fail(Err::BadArgs, "id");
+  }
+  const auto id = static_cast<std::uint8_t>(raw);
+  AutoKind was = AutoKind::Timer;
+  if (!detail::find_kind(rules, sched, timers, id, was)) {
+    return Outcome::fail(Err::NotFound, "no such automation");
+  }
+  detail::drop(rules, sched, timers, id);
+  return Outcome::done();
+}
+
+// A timer has no switch: it runs once and is gone, so "off" for it means delete.
+template <typename Engine, typename Sched, typename Timers, typename Reader>
+Outcome automation_enable(Engine& rules, Sched& sched, Timers& timers, const Reader& r, int args) {
+  std::int64_t raw = 0;
+  if (args < 0 || !detail::get_int(r, args, "id", raw) || raw < 1 || raw > 0xFF) {
+    return Outcome::fail(Err::BadArgs, "id");
+  }
+  bool on = false;
+  if (!r.get_bool(r.find(args, "enabled"), on)) {
+    return Outcome::fail(Err::BadArgs, "enabled: true or false");
+  }
+  const auto id = static_cast<std::uint8_t>(raw);
+  AutoKind was = AutoKind::Timer;
+  if (!detail::find_kind(rules, sched, timers, id, was)) {
+    return Outcome::fail(Err::NotFound, "no such automation");
+  }
+  if (was == AutoKind::Timer) {
+    return Outcome::fail(Err::BadArgs, "a timer has no switch; cancel it instead");
+  }
+  if (was == AutoKind::Rule) {
+    rules.enable(id, on);
   } else {
-    const AttrState* ts = nullptr;
-    if (!detail::lookup(reg, r, then, false, ru.actions.first().entity, ru.actions.first().attr, ts, fail, "then")) return fail;
-    if ((ts->flags & hubproto::kFlagWritable) == 0) return Outcome::fail(Err::ReadOnly, "then: attribute is read-only");
-    if (!to_value(read_scalar(r, r.find(then, "value")), ts->value_type, ru.actions.first().value)) {
-      return Outcome::fail(Err::BadArgs, "then.value does not fit the attribute");
-    }
+    sched.enable(id, on);
   }
-
-  const int between = r.find(args, "between");
-  if (between >= 0) {
-    char from[16], to[16];
-    std::uint16_t p1 = 0, p2 = 0;
-    if (!r.get_string(r.find(between, "from"), from, sizeof(from)) || !parse_time_point(from, p1) ||
-        !r.get_string(r.find(between, "to"), to, sizeof(to)) || !parse_time_point(to, p2) || p1 == p2) {
-      return Outcome::fail(Err::BadArgs, "between: HH:MM or sunrise/sunset[+-min], two different times");
-    }
-    ru.window_start = p1;
-    ru.window_end = p2;
-  }
-
-  const int cond = r.find(args, "and");
-  if (cond >= 0) {
-    const AttrState* cs = nullptr;
-    if (!detail::lookup(reg, r, cond, true, ru.cond_entity, ru.cond_attr, cs, fail, "and")) return fail;
-    char cop[6];
-    if (!r.get_string(r.find(cond, "op"), cop, sizeof(cop)) || !detail::parse_cmp(cop, ru.cond_op) ||
-        ru.cond_op == CmpOp::Always) {
-      return Outcome::fail(Err::BadArgs, "and.op");
-    }
-    if (!to_value(read_scalar(r, r.find(cond, "value")), cs->value_type, ru.cond_operand)) {
-      return Outcome::fail(Err::BadArgs, "and.value does not fit the attribute");
-    }
-    ru.has_cond = true;
-  }
-
-  const int cd = r.find(args, "cooldown_s");
-  if (cd >= 0) {
-    std::int64_t s = 0;
-    if (!r.get_i64(cd, s) || s < 1 || s > 65535) return Outcome::fail(Err::BadArgs, "cooldown_s: 1..65535");
-    ru.cooldown_s = static_cast<std::uint16_t>(s);
-  }
-
-  if (!rules.add_rule(ru)) return Outcome::fail(Err::TableFull, "rule table is full");
-  return Outcome::at(static_cast<std::int64_t>(rules.rule_count()) - 1);
-}
-
-template <typename Engine, typename Reader>
-Outcome rule_del(Engine& rules, const Reader& r, int args) {
-  std::int64_t i = 0;
-  if (args < 0 || !detail::get_int(r, args, "index", i) || i < 0) return Outcome::fail(Err::BadArgs, "index");
-  if (!rules.remove_rule(static_cast<std::size_t>(i))) return Outcome::fail(Err::NotFound, "no such rule");
-  return Outcome::done();
-}
-
-// ---- schedules -----------------------------------------------------------------------
-
-// `date` ("YYYY-MM-DD", local) makes a one-off: it runs on that day and is removed (then `days` must be
-// absent). `today` is the hub's local civil_day_number, 0 while its clock is unknown (a date in the past
-// is then not noticed here: the table drops it the next day).
-template <typename Reg, typename Scenes, typename Sched, typename Reader>
-Outcome schedule_add(Reg& reg, const Scenes& scenes, Sched& sched, const Reader& r, int args,
-                     std::int32_t today = 0) {
-  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
-  Outcome fail;
-  char t[16];
-  std::uint16_t point = 0;
-  if (!r.get_string(r.find(args, "time"), t, sizeof(t)) || !parse_time_point(t, point)) {
-    return Outcome::fail(Err::BadArgs, "time: HH:MM or sunrise/sunset[+-min]");
-  }
-  std::uint8_t days = kEveryDay;
-  if (!detail::parse_days(r, r.find(args, "days"), days)) return Outcome::fail(Err::BadArgs, "days");
-  std::int32_t once = 0;
-  const int date_tok = r.find(args, "date");
-  if (date_tok >= 0) {
-    char d[16];
-    if (r.find(args, "days") >= 0) return Outcome::fail(Err::BadArgs, "date and days exclude each other");
-    if (!r.get_string(date_tok, d, sizeof(d)) || !parse_date(d, once)) return Outcome::fail(Err::BadArgs, "date: YYYY-MM-DD");
-    if (today != 0 && once < today) return Outcome::fail(Err::BadArgs, "date is in the past");
-  }
-  hubproto::Value action{};
-  std::uint16_t entity = 0;
-  std::uint8_t attr = 0;
-  if (!detail::action_target(reg, scenes, r, args, entity, attr, action, fail)) return fail;
-  const int slot = sched.add_point(entity, attr, action, point, days, once);
-  if (slot < 0) return Outcome::fail(Err::TableFull, "schedule table is full");
-  return Outcome::at(slot);
-}
-
-template <typename Sched, typename Reader>
-Outcome schedule_del(Sched& sched, const Reader& r, int args) {
-  std::int64_t i = 0;
-  if (args < 0 || !detail::get_int(r, args, "index", i) || i < 0) return Outcome::fail(Err::BadArgs, "index");
-  if (!sched.remove(static_cast<std::size_t>(i))) return Outcome::fail(Err::NotFound, "no such schedule");
-  return Outcome::done();
-}
-
-// ---- timers --------------------------------------------------------------------------
-
-inline constexpr std::int64_t kMaxTimerDelayS = 7 * 24 * 3600;
-
-template <typename Reg, typename Scenes, typename Timers, typename Reader>
-Outcome timer_add(Reg& reg, const Scenes& scenes, Timers& timers, const Reader& r, int args, std::uint32_t now_ms,
-                  std::uint64_t now_epoch_s) {
-  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
-  Outcome fail;
-  std::int64_t delay = 0;
-  if (!detail::get_int(r, args, "delay_s", delay) || delay < 1 || delay > kMaxTimerDelayS) {
-    return Outcome::fail(Err::BadArgs, "delay_s: 1..604800");
-  }
-  hubproto::Value action{};
-  std::uint16_t entity = 0;
-  std::uint8_t attr = 0;
-  if (!detail::action_target(reg, scenes, r, args, entity, attr, action, fail)) return fail;
-  const int slot = timers.schedule(entity, attr, action, static_cast<std::uint32_t>(delay) * 1000u,
-                                   now_ms, now_epoch_s);
-  if (slot < 0) return Outcome::fail(Err::TableFull, "timer table is full");
-  return Outcome::at(slot);
-}
-
-template <typename Timers, typename Reader>
-Outcome timer_cancel(Timers& timers, const Reader& r, int args) {
-  std::int64_t i = 0;
-  if (args < 0 || !detail::get_int(r, args, "index", i) || i < 0) return Outcome::fail(Err::BadArgs, "index");
-  if (!timers.cancel(static_cast<std::size_t>(i))) return Outcome::fail(Err::NotFound, "no such timer");
   return Outcome::done();
 }
 

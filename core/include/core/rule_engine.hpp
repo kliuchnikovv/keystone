@@ -225,6 +225,16 @@ class RuleEngine {
     return false;
   }
 
+  bool enable(std::uint8_t id, bool on) noexcept {
+    if (id == 0) return false;
+    for (int i = 0; i < count_; ++i) {
+      if (rules_[i].id != id) continue;
+      rules_[i].enabled = on;
+      return true;
+    }
+    return false;
+  }
+
   bool remove_by_id(std::uint8_t id) noexcept {
     if (id == 0) return false;
     for (int i = 0; i < count_; ++i) {

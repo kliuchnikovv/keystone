@@ -71,8 +71,11 @@ class ScheduleTable {
   // `once_day` != 0 makes it a one-off on that date (`weekdays` is then ignored).
   // Returns the slot (0..MaxSchedules-1), or -1 if the table is full or the
   // arguments are out of range.
+  // `id` 0 lets the table number it from its own counter; the brain passes a
+  // number from the space shared with the rules and the timers instead.
   int add_point(const ActionList& actions, std::uint16_t point,
-                std::uint8_t weekdays = kEveryDay, std::int32_t once_day = 0) noexcept {
+                std::uint8_t weekdays = kEveryDay, std::int32_t once_day = 0,
+                std::uint8_t id = 0, const char* name = nullptr, bool enabled = true) noexcept {
     if (!valid_point(point) || (weekdays & kEveryDay) == 0 || once_day < 0) return -1;
     if (actions.count == 0) return -1;
     for (std::size_t i = 0; i < MaxSchedules; ++i) {
@@ -80,7 +83,14 @@ class ScheduleTable {
       Schedule& s = items_[i];
       s = Schedule{};
       s.active = true;
-      s.id = next_id();
+      s.id = id != 0 ? id : next_id();
+      if (id > id_counter_) id_counter_ = id;
+      s.enabled = enabled;
+      if (name != nullptr) {
+        std::size_t k = 0;
+        while (name[k] != '\0' && k < kAutomationNameCap - 1) ++k;
+        std::memcpy(s.name, name, k);
+      }
       s.actions = actions;
       s.minute_of_day = point;
       s.weekdays = static_cast<std::uint8_t>(weekdays & kEveryDay);
