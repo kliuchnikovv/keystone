@@ -118,7 +118,16 @@ class EntityRegistry {
     return names_.get_name(entity_id);
   }
 
+  // Names are unique, and a name outlives the entity that wore it so a re-paired device
+  // gets it back (clear_chip keeps it). The two rules collide once a device is gone for
+  // good: its name would block every later device from taking it, and nothing the person
+  // can reach still carries that name. So a name held by an id this registry no longer
+  // knows is handed over to whoever asks for it.
   bool set_name(std::uint16_t entity_id, const char* name) noexcept {
+    std::uint16_t holder = 0;
+    if (names_.get_id(name, holder) && holder != entity_id && find(holder) == nullptr) {
+      names_.clear_name(holder);
+    }
     return names_.set_name(entity_id, name);
   }
 

@@ -9,13 +9,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 
 #include "core/app_protocol.hpp"
+#include "core/button_map.hpp"
 #include "core/civil_time.hpp"
 #include "core/entity_registry.hpp"  // AttrState
+#include "core/group_table.hpp"
 #include "core/scene_table.hpp"
 
 namespace core::app {
@@ -218,6 +221,39 @@ bool on_off_target(const Reg& reg, const Reader& r, int args, std::uint16_t& ent
   return false;
 }
 
+// A `group` field: the id of a group that exists. Keys and requests name a group by id, never
+// by name, because an invisible group (one that belongs to a key) has no name.
+template <typename Groups, typename Reader>
+bool group_ref(const Groups& groups, const Reader& r, int args, std::uint8_t& id, Outcome& fail) {
+  std::int64_t g = 0;
+  if (!get_int(r, args, "group", g) || g < 1 || g > 0xFF) {
+    fail = Outcome::fail(Err::BadArgs, "group: an id");
+    return false;
+  }
+  if (groups.find_by_id(static_cast<std::uint8_t>(g)) == nullptr) {
+    fail = Outcome::fail(Err::NotFound, "no such group");
+    return false;
+  }
+  id = static_cast<std::uint8_t>(g);
+  return true;
+}
+
+// Is this a device the hub can switch? A group holds only things with a writable on/off, which
+// is what makes "turn the group off" mean the same for every member.
+template <typename Reg>
+bool switchable(const Reg& reg, std::uint16_t id) {
+  const auto* ent = reg.find(id);
+  if (ent == nullptr || ent->device_type == hubproto::DeviceType::Chip) return false;
+  for (std::uint8_t i = 0; i < ent->attr_count; ++i) {
+    const AttrState& a = ent->attrs[i];
+    if (a.attr_id == kOnOffAttr && a.value_type == hubproto::ValueType::Bool &&
+        (a.flags & hubproto::kFlagWritable) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // What a schedule or timer does: either {entity, action} (on/off/toggle of a switch) or {scene: "name"}
 // (apply that scene). A scene is stored as the reserved target (kSceneTarget, attr = scene id).
 template <typename Reg, typename Scenes, typename Reader>
@@ -252,7 +288,282 @@ bool action_target(const Reg& reg, const Scenes& scenes, const Reader& r, int ar
   return true;
 }
 
+// The remote a button request is about: an entity that exists and is a button. A button is
+// not a device you switch, so the usual "not a chip" check is not enough here — pointing a
+// gesture at a plug would store a row nothing ever reads.
+template <typename Reg, typename Reader>
+bool button_entity(const Reg& reg, const Reader& r, int args, std::uint16_t& entity, Outcome& fail) {
+  std::int64_t e = 0;
+  if (!get_int(r, args, "entity", e) || e < 0 || e > 0xFFFF) {
+    fail = Outcome::fail(Err::BadArgs, "entity");
+    return false;
+  }
+  const auto* ent = reg.find(static_cast<std::uint16_t>(e));
+  if (ent == nullptr || ent->device_type == hubproto::DeviceType::Chip) {
+    fail = Outcome::fail(Err::NotFound, "no such entity");
+    return false;
+  }
+  if (ent->device_type != hubproto::DeviceType::Button) {
+    fail = Outcome::fail(Err::BadArgs, "that device is not a button");
+    return false;
+  }
+  entity = static_cast<std::uint16_t>(e);
+  return true;
+}
+
+// Which key, or which way of pressing it. Release is deliberately not assignable: it ends a
+// hold rather than being a thing a person chooses.
+template <typename Reader>
+bool button_gesture(const Reader& r, int args, Gesture& out, Outcome& fail) {
+  char name[12];
+  if (!r.get_string(r.find(args, "gesture"), name, sizeof(name)) ||
+      !core::gesture_from_name(name, out)) {
+    fail = Outcome::fail(Err::BadArgs, "gesture: on, off, press, up, …");
+    return false;
+  }
+  return true;
+}
+
+// A device this remote may be pointed at for a given op.
+//
+// `named` says whether the person chose the attribute (`set {attr: n}`) or the op implied it
+// (toggle means on/off, dim means brightness). That decides what a miss means: an attribute
+// they named and the device does not have is NotFound, while an op the device cannot do at all
+// is a fact about the device — BadArgs with `lacks`, which the app shows as it stands.
+template <typename Reg, typename Reader>
+bool button_target(const Reg& reg, const Reader& r, int args, std::uint8_t want_attr,
+                   const char* lacks, std::uint16_t& entity, const AttrState*& state,
+                   Outcome& fail, bool named = false) {
+  std::int64_t t = 0;
+  if (!get_int(r, args, "target", t) || t < 0 || t > 0xFFFF) {
+    fail = Outcome::fail(Err::BadArgs, "target");
+    return false;
+  }
+  const auto* ent = reg.find(static_cast<std::uint16_t>(t));
+  if (ent == nullptr || ent->device_type == hubproto::DeviceType::Chip) {
+    fail = Outcome::fail(Err::NotFound, "no such target");
+    return false;
+  }
+  for (std::uint8_t i = 0; i < ent->attr_count; ++i) {
+    const AttrState& a = ent->attrs[i];
+    if (a.attr_id != want_attr) continue;
+    if ((a.flags & hubproto::kFlagWritable) == 0) {
+      fail = named ? Outcome::fail(Err::ReadOnly, "that attribute is read-only")
+                   : Outcome::fail(Err::BadArgs, lacks);
+      return false;
+    }
+    entity = static_cast<std::uint16_t>(t);
+    state = &a;
+    return true;
+  }
+  fail = named ? Outcome::fail(Err::NotFound, "no such attribute")
+               : Outcome::fail(Err::BadArgs, lacks);
+  return false;
+}
+
+// What a ButtonMap refusal means to the person holding the remote. Zigbee binds a whole
+// (endpoint, cluster), so a bound remote acts on its own: the hub neither counts its presses
+// nor runs anything for it, and the two ways of using a remote exclude each other.
+template <typename Map>
+Outcome button_err(typename Map::Err e) {
+  switch (e) {
+    case Map::Err::Ok: return Outcome::done();
+    case Map::Err::Full: return Outcome::fail(Err::TableFull, "no room for more buttons");
+    case Map::Err::NoButton: return Outcome::fail(Err::NotFound, "nothing set for that button");
+    case Map::Err::BoundExcludesSynth:
+      return Outcome::fail(Err::BadArgs, "it is bound: no double press");
+    case Map::Err::BoundExcludesActions:
+      return Outcome::fail(Err::BadArgs, "it is bound; unbind it first");
+    case Map::Err::ActionsExcludeBound:
+      return Outcome::fail(Err::BadArgs, "its keys do something; clear them");
+  }
+  return Outcome::fail(Err::Internal, "button");
+}
+
 }  // namespace detail
+
+// ---- buttons -------------------------------------------------------------------------
+//
+// What each press of a remote does (SPEC §6.1). `button.set` writes one gesture,
+// `button.clear` removes it, and `button.bind` / `button.unbind` hand the remote to the
+// device itself so its keys keep working while the hub is down.
+
+/** `button.set {entity, gesture, op, …}`. `op` is none | set | toggle | dim_up | dim_down |
+ *  scene; `set` and the dim ops take a `target`, `set` also a `value` (and optionally an
+ *  `attr`, defaulting to the on/off switch), and `scene` takes a scene name. `toggle` and `set`
+ *  take `group` instead of `target` to switch a whole group. */
+template <typename Reg, typename Map, typename Scenes, typename Groups, typename Reader>
+Outcome button_set(const Reg& reg, Map& map, const Scenes& scenes, const Groups& groups,
+                   const Reader& r, int args) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  Outcome fail;
+  std::uint16_t button = 0;
+  if (!detail::button_entity(reg, r, args, button, fail)) return fail;
+  Gesture g{};
+  if (!detail::button_gesture(r, args, g, fail)) return fail;
+
+  // A native gesture this remote has never sent is almost certainly the app guessing: the wire
+  // says only that the device has an `event` attribute, never which codes it uses, so the hub
+  // learns them from real presses. Double and Triple are counted by the hub, so they need no
+  // sighting.
+  if (is_native_gesture(g)) {
+    const auto* known = map.find(button);
+    if (known == nullptr || (known->seen & seen_bit(event_of(g))) == 0) {
+      return Outcome::fail(Err::BadArgs, "that key has not been pressed yet");
+    }
+  }
+
+  char op[10];
+  if (!r.get_string(r.find(args, "op"), op, sizeof(op))) {
+    return Outcome::fail(Err::BadArgs, "op: none, set, toggle, dim_up, …");
+  }
+
+  typename Map::Binding b;
+  if (!std::strcmp(op, "none")) {
+    b = typename Map::Binding{};
+  } else if (!std::strcmp(op, "toggle")) {
+    if (r.find(args, "group") >= 0) {
+      std::uint8_t gid = 0;
+      if (!detail::group_ref(groups, r, args, gid, fail)) return fail;
+      b.op = Op::Toggle;
+      b.entity = core::kGroupTarget;
+      b.attr = gid;
+      return detail::button_err<Map>(map.set(button, g, b));
+    }
+    const AttrState* st = nullptr;
+    if (!detail::button_target(reg, r, args, kOnOffAttr, "target has no on/off switch", b.entity,
+                               st, fail)) {
+      return fail;
+    }
+    if (st->value_type != hubproto::ValueType::Bool) {
+      return Outcome::fail(Err::BadArgs, "target has no on/off switch");
+    }
+    b.op = Op::Toggle;
+    b.attr = kOnOffAttr;
+  } else if (!std::strcmp(op, "dim_up") || !std::strcmp(op, "dim_down")) {
+    const AttrState* st = nullptr;
+    if (!detail::button_target(reg, r, args, hubproto::attr::kBrightness,
+                               "target has no brightness", b.entity, st, fail)) {
+      return fail;
+    }
+    b.op = op[4] == 'u' ? Op::DimUp : Op::DimDown;
+    b.attr = hubproto::attr::kBrightness;
+  } else if (!std::strcmp(op, "set")) {
+    if (r.find(args, "group") >= 0) {
+      std::uint8_t gid = 0;
+      if (!detail::group_ref(groups, r, args, gid, fail)) return fail;
+      bool on = false;
+      if (!r.get_bool(r.find(args, "value"), on)) {
+        return Outcome::fail(Err::BadArgs, "value: true or false");
+      }
+      b.op = Op::Set;
+      b.entity = core::kGroupTarget;
+      b.attr = gid;
+      b.value = hubproto::Value::make_bool(on);
+      return detail::button_err<Map>(map.set(button, g, b));
+    }
+    std::int64_t a = kOnOffAttr;
+    const bool named = r.find(args, "attr") >= 0;
+    if (named && (!detail::get_int(r, args, "attr", a) || a < 0 || a > 0xFF)) {
+      return Outcome::fail(Err::BadArgs, "attr");
+    }
+    const AttrState* st = nullptr;
+    if (!detail::button_target(reg, r, args, static_cast<std::uint8_t>(a),
+                               "target has no on/off switch", b.entity, st, fail, named)) {
+      return fail;
+    }
+    if (!to_value(read_scalar(r, r.find(args, "value")), st->value_type, b.value)) {
+      return Outcome::fail(Err::BadArgs, "value does not fit the attribute");
+    }
+    b.op = Op::Set;
+    b.attr = static_cast<std::uint8_t>(a);
+  } else if (!std::strcmp(op, "scene")) {
+    char name[kMaxNameChars + 2];
+    if (!r.get_string(r.find(args, "scene"), name, sizeof(name)) || !core::valid_scene_name(name)) {
+      return Outcome::fail(Err::BadArgs, "scene: a scene name");
+    }
+    const auto* found = scenes.find(name);
+    if (found == nullptr) return Outcome::fail(Err::NotFound, "no such scene");
+    b.op = Op::Scene;
+    b.entity = core::kSceneTarget;
+    b.attr = found->id;
+  } else {
+    return Outcome::fail(Err::BadArgs, "op: none, set, toggle, dim_up, …");
+  }
+
+  return detail::button_err<Map>(map.set(button, g, b));
+}
+
+/** `button.clear {entity, gesture}` — that key stops doing anything. */
+template <typename Reg, typename Map, typename Reader>
+Outcome button_clear(const Reg& reg, Map& map, const Reader& r, int args) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  Outcome fail;
+  std::uint16_t button = 0;
+  if (!detail::button_entity(reg, r, args, button, fail)) return fail;
+  Gesture g{};
+  if (!detail::button_gesture(r, args, g, fail)) return fail;
+  if (!map.clear(button, g)) return Outcome::fail(Err::NotFound, "that key does nothing already");
+  return Outcome::done();
+}
+
+/** `button.bind {entity, target}` — hand the remote to the device, so it keeps working with no
+ *  hub. The caller sends the BIND message to the coordinator; this only records the intent. */
+template <typename Reg, typename Map, typename Reader>
+Outcome button_bind(const Reg& reg, Map& map, const Reader& r, int args) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  Outcome fail;
+  std::uint16_t button = 0;
+  if (!detail::button_entity(reg, r, args, button, fail)) return fail;
+  std::uint16_t target = 0;
+  const AttrState* st = nullptr;
+  if (!detail::button_target(reg, r, args, kOnOffAttr, "target has no on/off switch", target, st,
+                             fail)) {
+    return fail;
+  }
+  if (st->value_type != hubproto::ValueType::Bool) {
+    return Outcome::fail(Err::BadArgs, "target has no on/off switch");
+  }
+  // A radio binding reaches only what that radio owns: the Zigbee coordinator cannot bind a
+  // remote to a Matter device. Without this the hub would record a binding the radio can
+  // never make, and the remote would be dead in every direction at once — the chip refuses
+  // it, the hub's own functions are refused too (a bound remote has none), and its tile
+  // leaves the room. The owning chip is the entity id's high byte.
+  if ((target >> 8) != (button >> 8)) {
+    return Outcome::fail(Err::BadArgs, "it is on another chip");
+  }
+  return detail::button_err<Map>(map.bind(button, target));
+}
+
+/** `button.unbind {entity}` — the hub takes the remote back. Unbinding one that is not bound is
+ *  not an error: the app asks for a state, not for a transition. */
+template <typename Reg, typename Map, typename Reader>
+Outcome button_unbind(const Reg& reg, Map& map, const Reader& r, int args) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  Outcome fail;
+  std::uint16_t button = 0;
+  if (!detail::button_entity(reg, r, args, button, fail)) return fail;
+  map.unbind(button);
+  return Outcome::done();
+}
+
+/** `button.learn {entity}` — the app's setup screen is open on this remote, so count its
+ *  presses even though nothing on it needs counting yet.
+ *
+ *  Counting is normally off until a key has a double or a triple on it, because waiting out
+ *  the window to learn a press was single is felt in the hand. That rule left the person with
+ *  no way in: the screen asks them to press a key twice to see which row it is, and a press
+ *  nobody counts can never read as two. While the screen is open the latency costs nothing —
+ *  they are setting the remote up, not using it — so the screen says it is watching, and the
+ *  caller keeps that window open for as long as it lasts. This only names the remote; how long
+ *  the window runs is the caller's to decide. */
+template <typename Reg, typename Reader>
+Outcome button_learn(const Reg& reg, const Reader& r, int args, std::uint16_t& entity) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  Outcome fail;
+  if (!detail::button_entity(reg, r, args, entity, fail)) return fail;
+  return Outcome::done();
+}
 
 // ---- names ---------------------------------------------------------------------------
 
@@ -669,6 +980,140 @@ Outcome scene_apply(const Reg& reg, const Scenes& scenes, const Reader& r, int a
   const auto res = apply_scene(reg, scenes, name, send);
   if (!res.found) return Outcome::fail(Err::NotFound, "no such scene");
   return Outcome::counts(static_cast<std::int64_t>(res.sent), static_cast<std::int64_t>(res.skipped));
+}
+
+// ---- groups ----------------------------------------------------------------------------------
+
+/** `group.put {id?, name?, visible, room?, members:[…]}` — create a group, or replace the one with
+ *  that id (keeping the id, so keys pointing at it keep working). Every member must be a device
+ *  with a writable on/off. A group the person can see must be named; one that belongs to a key
+ *  (`visible: false`) has no name to give. The id chosen goes back in `id`. */
+template <typename Reg, typename Groups, typename Reader>
+Outcome group_put(const Reg& reg, Groups& groups, const Reader& r, int args, std::uint8_t& id) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+
+  std::int64_t want = 0;
+  const bool replacing = r.find(args, "id") >= 0;
+  if (replacing && (!detail::get_int(r, args, "id", want) || want < 1 || want > 0xFF)) {
+    return Outcome::fail(Err::BadArgs, "id");
+  }
+  if (replacing && groups.find_by_id(static_cast<std::uint8_t>(want)) == nullptr) {
+    return Outcome::fail(Err::NotFound, "no such group");
+  }
+
+  bool visible = true;
+  const int vis = r.find(args, "visible");
+  if (vis >= 0 && !r.get_bool(vis, visible)) return Outcome::fail(Err::BadArgs, "visible");
+
+  // Sized by the rule below, not by the scene-name cap: 15 Cyrillic letters are 30 bytes, and a
+  // short buffer would refuse a name with the very message that says it is allowed.
+  char name[kMaxEntityNameBytes + 2] = {};
+  const int nm = r.find(args, "name");
+  if (nm >= 0 && !r.get_string(nm, name, sizeof(name))) return Outcome::fail(Err::BadArgs, "name");
+  if (visible || name[0] != '\0') {
+    if (!detail::valid_entity_name(name)) {
+      return Outcome::fail(Err::BadArgs, "name: up to 15 characters, letters and spaces");
+    }
+  }
+
+  char room[kMaxRoomNameBytes + 2] = {};
+  const int rm = r.find(args, "room");
+  if (rm >= 0) {
+    if (!r.get_string(rm, room, sizeof(room))) return Outcome::fail(Err::BadArgs, "room");
+    if (room[0] != '\0' && !detail::valid_entity_name(room)) {
+      return Outcome::fail(Err::BadArgs, "room: up to 15 characters, letters and spaces");
+    }
+  }
+
+  const int list = r.find(args, "members");
+  if (list < 0 || !r.is(list, Reader::Type::Array) || r.count(list) < 1 ||
+      static_cast<std::size_t>(r.count(list)) > Groups::kMaxMembers) {
+    return Outcome::fail(Err::BadArgs, "members: 1..8 devices");
+  }
+  std::uint16_t members[Groups::kMaxMembers];
+  const std::size_t n = static_cast<std::size_t>(r.count(list));
+  for (std::size_t i = 0; i < n; ++i) {
+    std::int64_t e = 0;
+    if (!r.get_i64(r.at(list, static_cast<int>(i)), e) || e < 0 || e > 0xFFFF) {
+      return Outcome::fail(Err::BadArgs, "members: device ids");
+    }
+    members[i] = static_cast<std::uint16_t>(e);
+    if (!detail::switchable(reg, members[i])) {
+      return Outcome::fail(Err::BadArgs, "a member has no on/off switch");
+    }
+    for (std::size_t k = 0; k < i; ++k) {
+      if (members[k] == members[i]) return Outcome::fail(Err::BadArgs, "the same device twice");
+    }
+  }
+
+  // Where the group lives, when the request did not say: the room its members share. The group
+  // takes their place in the grid, so it belongs beside what it replaced; members that live
+  // apart (or a group nobody sees) get no room at all.
+  if (rm < 0 && visible) {
+    const char* shared = reg.room_of(members[0]);
+    for (std::size_t i = 1; i < n && shared != nullptr; ++i) {
+      const char* other = reg.room_of(members[i]);
+      if (other == nullptr || std::strcmp(shared, other) != 0) shared = nullptr;
+    }
+    if (shared != nullptr && std::strlen(shared) < sizeof(room)) {
+      std::memcpy(room, shared, std::strlen(shared));
+    }
+  }
+
+  const int slot = groups.put(static_cast<std::uint8_t>(want), name, visible, room, members, n);
+  if (slot < 0) return Outcome::fail(Err::TableFull, "no room for another group");
+  id = groups.id_at(slot);
+  return Outcome::at(static_cast<std::int64_t>(id));
+}
+
+/** `group.del {id}`. `in_use(id)` says whether a remote's key switches this group: such a group is
+ *  kept. A group that empties itself (its last device was unpaired) goes quietly — but a person
+ *  pulling a group out from under a working key is told. */
+template <typename Groups, typename Reader, typename InUse>
+Outcome group_del(Groups& groups, const Reader& r, int args, InUse&& in_use) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  std::int64_t want = 0;
+  if (!detail::get_int(r, args, "id", want) || want < 1 || want > 0xFF) {
+    return Outcome::fail(Err::BadArgs, "id");
+  }
+  const auto id = static_cast<std::uint8_t>(want);
+  if (groups.find_by_id(id) == nullptr) return Outcome::fail(Err::NotFound, "no such group");
+  if (in_use(id)) return Outcome::fail(Err::BadArgs, "a remote switches this group");
+  groups.remove(id);
+  return Outcome::done();
+}
+
+/** `group.apply {id, op}` with op on | off | toggle. `known(entity, bool& on) -> bool` answers what
+ *  the hub believes each member is doing (false = no value yet); `send(entity, attr, value) -> bool`
+ *  dispatches. A member already in the target state is skipped, and so is one that has since gone. */
+template <typename Reg, typename Groups, typename Reader, typename Known, typename Send>
+Outcome group_apply(const Reg& reg, const Groups& groups, const Reader& r, int args, Known&& known,
+                    Send&& send) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  std::int64_t want = 0;
+  if (!detail::get_int(r, args, "id", want) || want < 1 || want > 0xFF) {
+    return Outcome::fail(Err::BadArgs, "id");
+  }
+  const auto* g = groups.find_by_id(static_cast<std::uint8_t>(want));
+  if (g == nullptr) return Outcome::fail(Err::NotFound, "no such group");
+
+  char op[8];
+  if (!r.get_string(r.find(args, "op"), op, sizeof(op))) {
+    return Outcome::fail(Err::BadArgs, "op: on, off or toggle");
+  }
+  GroupOp what{};
+  if (!std::strcmp(op, "on")) what = GroupOp::On;
+  else if (!std::strcmp(op, "off")) what = GroupOp::Off;
+  else if (!std::strcmp(op, "toggle")) what = GroupOp::Toggle;
+  else return Outcome::fail(Err::BadArgs, "op: on, off or toggle");
+
+  const bool target = group_target(*g, what, known);
+  const hubproto::Value value = hubproto::Value::make_bool(target);
+  const std::size_t sent = apply_group(*g, target, known, [&](std::uint16_t e) {
+    return detail::switchable(reg, e) && send(e, kOnOffAttr, value);
+  });
+  return Outcome::counts(static_cast<std::int64_t>(sent),
+                         static_cast<std::int64_t>(g->count - sent));
 }
 
 // ---- presence --------------------------------------------------------------------------------

@@ -35,10 +35,13 @@ export function FindDevicesScreen({
   home,
   commands,
   onClose,
+  onSetUpButton,
 }: {
   home: HomeState;
   commands: Commands;
   onClose(): void;
+  /** A remote that just joined: take the person straight to its setup screen. */
+  onSetUpButton?(entity: number): void;
 }) {
   const t = useTheme();
   const scan = useBleScan(true);
@@ -121,6 +124,7 @@ export function FindDevicesScreen({
         home={home}
         commands={commands}
         onClose={onClose}
+        {...(onSetUpButton ? { onSetUpButton } : {})}
       />
     );
   }
@@ -587,11 +591,14 @@ function PostJoinSettings({
   home,
   commands,
   onClose,
+  onSetUpButton,
 }: {
   entityId: number;
   home: HomeState;
   commands: Commands;
   onClose(): void;
+  /** A remote that just joined: take the person straight to its setup screen. */
+  onSetUpButton?(entity: number): void;
 }) {
   const t = useTheme();
   const entity = home.entities.find((e) => e.id === entityId);
@@ -662,6 +669,28 @@ function PostJoinSettings({
                   <Text style={{ color: r === room ? t.accent : t.text, fontSize: 13, fontWeight: r === room ? '600' : '400' }}>{r}</Text>
                 </Pressable>
               ))}
+            </View>
+          </>
+        ) : null}
+
+        {entity?.device === 'button' ? (
+          <>
+            <Text style={[styles.section, { color: t.muted }]}>WHAT ITS KEYS DO</Text>
+            <View style={[styles.row, { borderColor: t.border, backgroundColor: t.card }]}>
+              <Text style={{ color: t.muted, fontSize: 12, lineHeight: 17 }}>
+                A remote arrives doing nothing. Open it, press each key, and say what that key
+                should do.
+              </Text>
+              <View style={{ marginTop: 8 }}>
+                <Button
+                  kind="secondary"
+                  label="Set this button up"
+                  onPress={() => void (async () => {
+                    await done();
+                    onSetUpButton?.(entityId);
+                  })()}
+                />
+              </View>
             </View>
           </>
         ) : null}

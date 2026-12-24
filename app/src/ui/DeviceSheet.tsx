@@ -24,7 +24,7 @@ import {
   stepperFor,
   type DeviceStatus,
 } from '../model/devices';
-import type { Attr, DeviceOtaSession, Entity, Value } from '../protocol/messages';
+import type { Attr, Button as ButtonRow, DeviceOtaSession, Entity, Value } from '../protocol/messages';
 import { Button, ErrorText, Input } from './controls';
 import { ColorSheet } from './ColorSheet';
 import { FirmwareUpdatePanel, OtaProgress } from './FirmwareUpdatePanel';
@@ -65,6 +65,11 @@ export interface DeviceSheetProps {
   updatedText?: string | null;
   /** "Last pressed: 2 min ago" (buttons only). */
   pressedText?: string | null;
+  /** The remotes that drive this device. A remote that drives only this one is part of how
+   *  this device is used, so it lives here rather than as a tile of its own in the room. */
+  controllers?: { entity: Entity; button: ButtonRow }[];
+  /** Open a remote's setup screen. */
+  onOpenButton?(entity: Entity): void;
 }
 
 export function DeviceSheet({
@@ -84,6 +89,8 @@ export function DeviceSheet({
   ota,
   onRemove,
   notify,
+  controllers,
+  onOpenButton,
   updatedText,
   pressedText,
 }: DeviceSheetProps) {
@@ -278,7 +285,8 @@ export function DeviceSheet({
             glyph={<Glyph name="room" size={18} color={t.muted} />}
             onPress={() => setChangingRoom(true)}
           />
-        )}        {onSetPurpose !== undefined && (
+        )}
+        {onSetPurpose !== undefined && (
           <SheetRow
             label={entity.icon ? `What it is: ${purposeLabel(entity.icon)}` : 'Say what this is'}
             a11y={entity.icon ? `Change what ${title} is (now ${purposeLabel(entity.icon)})` : `Say what ${title} is`}
@@ -286,6 +294,37 @@ export function DeviceSheet({
             onPress={() => setChangingPurpose(true)}
           />
         )}
+        {entity.device === 'button' && onOpenButton !== undefined ? (
+          // A remote's own way into its setup. Without it the only route was the "Controlled by"
+          // row in the sheet of the device it is bound to — so an unbound remote, which is a
+          // tile of its own, could not be reached at all, and could never be bound again.
+          <SheetRow
+            label="Set up this remote"
+            a11y={`Set up ${title}`}
+            glyph={<Glyph name="button" size={18} color={t.muted} />}
+            onPress={() => {
+              onClose();
+              onOpenButton(entity);
+            }}
+          />
+        ) : null}
+        {(controllers ?? []).length > 0 ? (
+          <>
+            <Text style={[styles.sectionTitle, { color: t.muted }]}>Controlled by</Text>
+            {(controllers ?? []).map((c) => (
+              <SheetRow
+                key={c.entity.id}
+                label={deviceTitle(c.entity)}
+                a11y={`Set up ${deviceTitle(c.entity)}`}
+                glyph={<Glyph name="button" size={18} color={t.muted} />}
+                onPress={() => {
+                  onClose();
+                  onOpenButton?.(c.entity);
+                }}
+              />
+            ))}
+          </>
+        ) : null}
         {onIdentify ? (
           <SheetRow
             label="Blink"
@@ -553,6 +592,7 @@ function RenameBox({ current, onSave, onDone }: { current: string | null; onSave
 }
 
 const styles = StyleSheet.create({
+  sectionTitle: { fontSize: 10.5, letterSpacing: 0.6, textTransform: 'uppercase', paddingHorizontal: 4, paddingTop: 10, paddingBottom: 4 },
   subtitle: { fontSize: 13, marginTop: 2, marginBottom: 10 },
   toggle: {
     flexDirection: 'row',

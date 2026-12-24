@@ -326,7 +326,7 @@ them, the rest are converted by `hubproto/units.hpp`):
 | mode | enum8 | thermostat SystemMode: 0 off, 1 auto, 3 cool, 4 heat (same numbers in Zigbee and Matter) |
 | occupied | bool | true = someone is there |
 | contact | bool | true = **closed** (Matter BooleanState StateValue); an IAS "alarm" is "opened" |
-| event | enum8 | button: 0 idle, 1 press, 2 double, 3 hold, 4 release, 5 on, 6 off, 7 up, 8 down |
+| event | enum8 | button: 0 idle, 1 press, 2 double, 3 hold, 4 release, 5 on, 6 off, 7 up, 8 down, 9 triple |
 
 A button press is a *pulse*: STATE(event=N), then STATE(event=0) 0.4 s later. The brain's state
 machine is edge-triggered, so a rule `event == 1` fires on every press although two presses carry

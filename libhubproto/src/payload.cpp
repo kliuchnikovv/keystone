@@ -642,6 +642,33 @@ bool decode_identify(const std::uint8_t* in, std::size_t len,
   return true;
 }
 
+// ---- BIND -------------------------------------------------------------------
+
+EncodeResult encode_bind(BindOp op, std::uint16_t target, std::uint8_t* out,
+                         std::size_t cap) noexcept {
+  if (out == nullptr || cap < kBindSize) return {false, 0};
+  if (op != BindOp::Bind && op != BindOp::Unbind) return {false, 0};
+  if (target == 0) return {false, 0};
+  out[0] = static_cast<std::uint8_t>(op);
+  out[1] = static_cast<std::uint8_t>(target & 0xFF);
+  out[2] = static_cast<std::uint8_t>((target >> 8) & 0xFF);
+  return {true, kBindSize};
+}
+
+bool decode_bind(const std::uint8_t* in, std::size_t len, BindOp& op,
+                 std::uint16_t& target) noexcept {
+  if (in == nullptr || len != kBindSize) return false;
+  if (in[0] != static_cast<std::uint8_t>(BindOp::Bind) &&
+      in[0] != static_cast<std::uint8_t>(BindOp::Unbind)) {
+    return false;
+  }
+  const auto t = static_cast<std::uint16_t>(in[1] | (in[2] << 8));
+  if (t == 0) return false;
+  op = static_cast<BindOp>(in[0]);
+  target = t;
+  return true;
+}
+
 // ---- MatterShare / MatterShareCode ------------------------------------------
 
 EncodeResult encode_matter_share(std::uint16_t seconds, std::uint32_t req_id,

@@ -18,6 +18,7 @@ add_executable(core_tests
   test_timer_table.cpp
   test_schedule_table.cpp
   test_scene_table.cpp
+  test_group_table.cpp
   test_presence.cpp
   test_sun.cpp
   test_zcl_profile.cpp
@@ -30,6 +31,11 @@ add_executable(core_tests
   test_setup_mode.cpp
   test_ble_onboarding.cpp
   test_button_hold.cpp
+  test_button_map.cpp
+  test_ble_confirm.cpp
+  test_button_tap.cpp
+  test_dim_ramp.cpp
+  test_press_counter.cpp
   test_json.cpp
   test_app_protocol.cpp
   test_app_requests.cpp

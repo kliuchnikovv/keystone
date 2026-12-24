@@ -27,6 +27,9 @@ struct Callbacks {
   void (*on_apply)(const char* ssid, const char* password, const char* token, bool keep_wifi) = nullptr;
   /** Called from poll() on the main loop when `abort` arrives. */
   void (*on_abort)() = nullptr;
+  /** Called from poll() on the main loop after the central went away, so a request it
+   *  abandoned does not look like a second phone to the one that comes next. */
+  void (*on_disconnect)() = nullptr;
 };
 
 /** Fingerprint (SHA-256 of the TLS cert, "AA:BB:...") or nullptr if the firmware has
@@ -44,7 +47,16 @@ void set_wifi_ssid(const char* ssid);
 /** Wire callbacks before calling start(). */
 void set_callbacks(const Callbacks& cb);
 
-/** Push an `apply` status notification to the connected central (best-effort). */
+/** Identifies the connection that wrote the pending `apply`; 0 when there is none. Counts up
+ *  per connection and is never reused, unlike the stack's handles — the caller binds its
+ *  confirmation to this, so a press at the hub answers one phone's request and no other. */
+std::uint32_t apply_gen();
+
+/** Whether that same connection is still up and encrypted with a full-length key. */
+bool conn_live(std::uint32_t gen);
+
+/** Push an `apply` status notification to the central that asked (best-effort). A status
+ *  carrying a token is withheld unless that link is still up and encrypted. */
 void notify_apply_status(core::app::ble::ApplyStage stage,
                          const char* ip_or_null,
                          const char* name_or_null,

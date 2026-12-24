@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include <vector>
 
 #include "core/app_protocol.hpp"
+#include "core/group_table.hpp"
 #include "core/entity_registry.hpp"
 
 using namespace core;
@@ -370,7 +372,8 @@ TEST_CASE("rules, schedules and timers are encoded like the console lists them")
 namespace {
 
 struct FakeSource {
-  std::size_t entities = 0, chips = 0, rules = 0, schedules = 0, timers = 0, scenes = 0;
+  std::size_t entities = 0, chips = 0, rules = 0, schedules = 0, timers = 0, scenes = 0, buttons = 0,
+              groups = 0;
   std::size_t count(Section s) const {
     switch (s) {
       case Section::Entities: return entities;
@@ -379,6 +382,8 @@ struct FakeSource {
       case Section::Schedules: return schedules;
       case Section::Timers: return timers;
       case Section::Scenes: return scenes;
+      case Section::Buttons: return buttons;
+      case Section::Groups: return groups;
     }
     return 0;
   }
@@ -627,4 +632,185 @@ TEST_CASE("the Matter attempt has a line to show for every state and code") {
                  hubproto::MatterCode::Timeout, hubproto::MatterCode::Failed}) {
     CHECK(std::string(matter_message(hubproto::MatterState::Failed, c)) != "");
   }
+}
+
+// ---- buttons in the snapshot ---------------------------------------------------------
+
+namespace {
+
+using ButtonMap4 = core::ButtonMap<4>;
+
+const char* scene_named(std::uint8_t id) { return id == 7 ? "evening" : nullptr; }
+
+std::string button_json(const ButtonMap4::Button& b, bool bind_pending) {
+  char buf[kMaxFrame];
+  JsonWriter w(buf, sizeof(buf));
+  write_button(w, b, bind_pending, scene_named);
+  REQUIRE(w.ok());
+  return std::string(buf, w.size());
+}
+
+}  // namespace
+
+TEST_CASE("a button is written with its seen codes and its functions") {
+  ButtonMap4 m;
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::On);
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::Off);
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::Up);
+  ButtonMap4::Binding t;
+  t.op = core::Op::Toggle;
+  t.entity = 0x0101;
+  REQUIRE(m.set(0x0104, core::Gesture::On, t) == ButtonMap4::Err::Ok);
+  ButtonMap4::Binding d;
+  d.op = core::Op::DimUp;
+  d.entity = 0x0101;
+  d.attr = 0x02;
+  REQUIRE(m.set(0x0104, core::Gesture::Up, d) == ButtonMap4::Err::Ok);
+
+  const std::string j = button_json(*m.find(0x0104), false);
+  CHECK(j.find("\"entity\":260") != std::string::npos);
+  CHECK(j.find("\"seen\":[\"on\",\"off\",\"up\"]") != std::string::npos);
+  CHECK(j.find("\"bound_to\":0") != std::string::npos);
+  CHECK(j.find("\"bind_pending\":false") != std::string::npos);
+  CHECK(j.find("{\"gesture\":\"on\",\"op\":\"toggle\",\"target\":257}") != std::string::npos);
+  CHECK(j.find("{\"gesture\":\"up\",\"op\":\"dim_up\",\"target\":257}") != std::string::npos);
+  // Gestures that do nothing are left out: the app offers keys from `seen`, not from here.
+  CHECK(j.find("\"gesture\":\"off\"") == std::string::npos);
+}
+
+TEST_CASE("a set function carries its attribute and value") {
+  ButtonMap4 m;
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::On);
+  ButtonMap4::Binding b;
+  b.op = core::Op::Set;
+  b.entity = 0x0101;
+  b.attr = 0x02;
+  b.value = hubproto::Value::make_u8(40);
+  REQUIRE(m.set(0x0104, core::Gesture::On, b) == ButtonMap4::Err::Ok);
+  const std::string j = button_json(*m.find(0x0104), false);
+  CHECK(j.find("\"op\":\"set\"") != std::string::npos);
+  CHECK(j.find("\"attr\":2") != std::string::npos);
+  CHECK(j.find("\"value\":40") != std::string::npos);
+}
+
+TEST_CASE("a scene function is written by name, not by id") {
+  ButtonMap4 m;
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::Press);
+  ButtonMap4::Binding b;
+  b.op = core::Op::Scene;
+  b.entity = kSceneTarget;
+  b.attr = 7;
+  REQUIRE(m.set(0x0104, core::Gesture::Press, b) == ButtonMap4::Err::Ok);
+  const std::string j = button_json(*m.find(0x0104), false);
+  CHECK(j.find("\"op\":\"scene\"") != std::string::npos);
+  CHECK(j.find("\"scene\":\"evening\"") != std::string::npos);
+  CHECK(j.find("\"target\"") == std::string::npos);  // a scene is not a device
+
+  b.attr = 9;  // a scene the resolver does not know
+  ButtonMap4 gone;
+  gone.note_seen(0x0104, hubproto::attr::ButtonEvent::Press);
+  REQUIRE(gone.set(0x0104, core::Gesture::Press, b) == ButtonMap4::Err::Ok);
+  CHECK(button_json(*gone.find(0x0104), false).find("\"scene\":\"?\"") != std::string::npos);
+}
+
+TEST_CASE("a bound button carries bound_to and no gesture functions") {
+  ButtonMap4 m;
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::On);
+  REQUIRE(m.bind(0x0104, 0x0101) == ButtonMap4::Err::Ok);
+  const std::string j = button_json(*m.find(0x0104), true);
+  CHECK(j.find("\"bound_to\":257") != std::string::npos);
+  CHECK(j.find("\"bind_pending\":true") != std::string::npos);
+  CHECK(j.find("\"gestures\":[]") != std::string::npos);
+}
+
+TEST_CASE("the snapshot has a buttons section") {
+  CHECK(std::string(section_key(Section::Buttons)) == "buttons");
+  CHECK(std::string(section_key(Section::Groups)) == "groups");
+  // Every section has to be written: a count that drifts from the enum silently drops one.
+  CHECK(kSections == static_cast<int>(Section::Groups) + 1);
+}
+
+TEST_CASE("the snapshot splits parts with buttons in them") {
+  FakeSource src;
+  src.entities = 20;
+  src.buttons = 12;
+  const auto out = run(src, 600);
+  CHECK(out.ok);
+  CHECK(out.items[static_cast<int>(Section::Buttons)] == 12);
+  CHECK(out.frames > 1);
+}
+
+TEST_CASE("a key that switches a group is written as a group, not as a device") {
+  // The group rides in the binding as a reserved entity id. Printed as `target` it would read
+  // as a device 65533 that the app would then fail to find.
+  ButtonMap4 m;
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::On);
+  ButtonMap4::Binding g;
+  g.op = core::Op::Toggle;
+  g.entity = core::kGroupTarget;
+  g.attr = 7;
+  REQUIRE(m.set(0x0104, core::Gesture::On, g) == ButtonMap4::Err::Ok);
+
+  const std::string j = button_json(*m.find(0x0104), false);
+  CHECK(j.find("{\"gesture\":\"on\",\"op\":\"toggle\",\"group\":7}") != std::string::npos);
+  CHECK(j.find("\"target\"") == std::string::npos);
+}
+
+TEST_CASE("a group is written with its members") {
+  core::GroupTable<4, 4> t;
+  const std::uint16_t members[] = {0x0100, 0x0101};
+  const int slot = t.put(0, "Lamps", true, "Office", members, 2);
+  REQUIRE(slot >= 0);
+
+  char buf[512];
+  JsonWriter w(buf, sizeof(buf));
+  core::app::write_group(w, *t.get(static_cast<std::size_t>(slot)));
+  const std::string j(w.c_str(), w.size());
+  CHECK(j.find("\"id\":1") != std::string::npos);
+  CHECK(j.find("\"name\":\"Lamps\"") != std::string::npos);
+  CHECK(j.find("\"room\":\"Office\"") != std::string::npos);
+  CHECK(j.find("\"visible\":true") != std::string::npos);
+  CHECK(j.find("\"members\":[256,257]") != std::string::npos);
+
+  // A group that belongs to a key has no name and no room. Both keys are still there — a
+  // client never has to tell "absent" from "not set" — and an unset room is null, the same
+  // way a device's unset room is, so one test in the app covers both.
+  const std::uint16_t one[] = {0x0100};
+  const int hidden = t.put(0, "", false, "", one, 1);
+  REQUIRE(hidden >= 0);
+  JsonWriter w2(buf, sizeof(buf));
+  core::app::write_group(w2, *t.get(static_cast<std::size_t>(hidden)));
+  const std::string h(w2.c_str(), w2.size());
+  CHECK(h.find("\"visible\":false") != std::string::npos);
+  CHECK(h.find("\"name\":\"\"") != std::string::npos);
+  CHECK(h.find("\"room\":null") != std::string::npos);
+}
+
+TEST_CASE("the snapshot carries the groups") {
+  FakeSource src{};
+  src.groups = 2;
+  char buf[kMaxFrame];
+  JsonWriter w(buf, sizeof(buf));
+  SnapshotCursor c;
+  REQUIRE(encode_snapshot_part(c, src, w, 3000));
+  CHECK(c.done());
+  BigReader r;
+  REQUIRE(r.parse(w.c_str(), w.size()));
+  const int arr = r.find(r.root(), "groups");
+  REQUIRE(arr >= 0);
+  CHECK(r.count(arr) == 2);
+}
+
+TEST_CASE("the snapshot splits a long list of groups") {
+  // 16 groups of 8 devices do not fit one 4 KB frame. Every group must arrive whole: half a
+  // group in one part and half in the next would leave the app with a group it cannot read.
+  FakeSource src{};
+  src.groups = 16;
+  const auto out = run(src, 600);
+  CHECK(out.ok);
+  CHECK(out.frames > 1);
+  CHECK(out.items[static_cast<int>(Section::Groups)] == 16);
+  CHECK(out.max_frame <= kMaxFrame);
+  CHECK(out.parts_in_order);
+  CHECK(out.last_only_at_end);
 }

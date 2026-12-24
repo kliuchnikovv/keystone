@@ -99,8 +99,35 @@ a client must treat part 0 as "start over" at any time:
   "timers":    [ … ],
   "scenes":    [ { "name": "evening",
                    "actions": [ { "entity": 256, "attr": 1, "value": false },
-                                { "entity": 257, "attr": 2, "value": 100 } ] } ] }
+                                { "entity": 257, "attr": 2, "value": 100 } ] } ],
+  "buttons":   [ { "entity": 260, "seen": [ "on", "off", "up", "down" ],
+                   "bound_to": 0, "bind_pending": false,
+                   "gestures": [ { "gesture": "on",  "op": "toggle", "target": 257 },
+                                 { "gesture": "up",  "op": "dim_up", "target": 257 },
+                                 { "gesture": "double", "op": "scene", "scene": "evening" } ] } ],
+  "groups":    [ { "id": 3, "name": "Lamps", "room": "Office", "visible": true,   // room: null when unset, as for a device
+                   "members": [ 256, 257 ] } ] }
 ```
+
+`groups` is devices treated as one thing (§5, `group.*`). Every member has a
+writable on/off, which is what lets the whole group be turned on, turned off and
+— unlike a scene, which is a snapshot of absolute values — **toggled**. A group
+the person made is `visible` and belongs in the room's grid, where it stands for
+its members (a client that shows it should not also show them, or the same thing
+is on screen twice); a group that belongs to a remote's key is invisible and has
+an empty `name`. A key refers to a group by `id`, never by name, because an
+invisible group has no name to refer to. The hub does not send the group's
+state: a client has the members' values already and counts them itself.
+
+`buttons` is what each press of a remote does (§5, `button.*`). `seen` is the
+codes the device has really sent, learned from presses — the wire declares only
+that a button has an `event` attribute, never which codes it uses, so a client
+offers the keys in `seen` and nothing else (`double` and `triple` are always
+offerable: the hub counts them). A gesture that does nothing is left out of
+`gestures`. `bound_to` is the device the remote was handed to directly, 0 when
+the hub drives it; while `bind_pending` is true the request is waiting for the
+remote to wake up and the client says so. A bound remote has an empty `gestures`
+(the hub runs nothing for it).
 
 `value: null` = never reported. Chip self-entities (`device: "chip"`) are **not**
 in `entities`; their data is in `chips[].telemetry`.
@@ -195,8 +222,16 @@ so they also update the desired state (reconciler).
 | `presence.list` | — | the phones the hub knows: `result: {phones: [{entity, name, known, home}]}`. `known` is false when the phone has not reported (or has gone quiet for more than 15 minutes) — its presence is then **unknown**, not "away", so a rule that watches it stays quiet rather than acting on a stale answer |
 | `presence.remove` | `entity` | forgets the phone: the entity goes away and the rules that pointed at it stop firing. `not_found` for an unknown id |
 | `scene.put` | `name`, `actions: [{entity, attr, value}…]` | creates or **replaces** a scene (name `[a-z][a-z0-9_]{0,22}`, 1..8 actions, up to 8 scenes). Every action must target a writable attribute of a real device (chips excluded) with a value that fits it, and an attribute may appear once: `bad_args` / `read_only` / `not_found` / `table_full`, nothing stored on error |
-| `scene.del` | `name` | `not_found` if there is no such scene |
+| `scene.del` | `name` | `not_found` if there is no such scene; `bad_args` while a schedule, timer, rule or button applies it (scene ids are reused, so deleting one out from under them would make them run a different scene) |
 | `scene.apply` | `name` | sends every action as an ordinary command (so desired state and reconciliation see it) and answers `result: {sent, skipped}` once they are queued, not when the devices acked. An action whose entity has since gone, turned read-only or changed type, or that the command queue refused, is `skipped` rather than an error. Scenes change only through these ops, so clients just receive the new snapshot (`scenes` is a snapshot section; there is no scene event) |
+| `button.set` | `entity` (a button), `gesture`, `op`, plus `target` / `value` / `attr` / `scene` | what one press of a remote does. `gesture` is `on`, `off`, `press`, `up`, `down`, `hold`, `double` or `triple` (`release` ends a hold and is not assignable). `op` is `none` (clear it), `set` (`target` + `value`, and optionally `attr` — the on/off switch by default), `toggle` / `dim_up` / `dim_down` (`target`), or `scene` (`scene`). `toggle` and `set` take **`group`** (a group id) instead of `target` to switch a whole group — the same rule as `group.apply`; a group that does not exist is `not_found`. A **native** gesture the device has never actually sent is `bad_args`: the wire declares only that the device has an `event` attribute, never which codes it uses, so the hub learns them from real presses and the app offers only the keys it has seen. `double` and `triple` are counted by the hub, so they need no sighting. The target must be a real device (chips excluded) whose relevant attribute is writable: a `toggle` target with no on/off switch and a dim target with no brightness are `bad_args` (a fact about the device), while an `attr` the person named is `not_found` when the device has no such attribute and `read_only` when it has one it will not take. A value that does not fit is `bad_args`. While the remote is bound to a device (`button.bind`) the hub runs nothing for it, so setting any function is `bad_args` |
+| `group.put` | `id` (optional), `name` (optional when invisible), `visible`, `room` (optional), `members: [entity…]` | creates a group, or **replaces** the one with that `id`, keeping the id — so a key pointing at it keeps working. 1..8 members, up to 16 groups; every member must be a real device (chips excluded) with a writable boolean on/off, and may appear once. A device may belong to several groups ("all the lights" and "the bedroom lights" are both legitimate). A `visible` group must be named by the rules of a device name (up to 15 characters, letters, digits and spaces); an invisible one — a group that belongs to a key — needs no name. **The room** is where the group sits in the app's grid: left out, the hub takes the room its members share (and none at all when they live apart, or when nobody can see the group), so the group stands where the devices it hides stood. Answers `result: {index: <id>}`. `bad_args` / `not_found` (an `id` that names no group) / `table_full`, nothing stored on error |
+| `group.del` | `id` | removes the group. A group a remote's key switches is kept and answered `bad_args`: deleting it would leave that key pointing at an id the next group would inherit. (A group that loses its last device — the device was unpaired — is removed by the hub quietly; nobody is pulling it away from under a working key.) An unknown id is `not_found` |
+| `group.apply` | `id`, `op` (`on`, `off` or `toggle`) | switches the whole group, as ordinary commands (so desired state, reconciliation and history see them), and answers `result: {sent, skipped}` once they are queued. **Toggle:** a member that is on — or whose state the hub does not know — counts as on, so the group goes off if any of it might be lit; after a hub reboot nothing is known and the first press turns everything off, which is the safer way to be wrong. A member already in the target state is skipped rather than commanded, and so is one that has since disappeared. An unknown id is `not_found`, an op that is not one of the three `bad_args` |
+| `button.clear` | `entity`, `gesture` | that key stops doing anything; a key that already does nothing is `not_found` |
+| `button.learn` | `entity` (a button) | the app's setup screen is open on this remote: count its presses for a while even though no key needs counting yet. The hub normally counts only for a remote that has a `double` or a `triple` on it, because resolving a press costs the length of the window (400 ms) and that is felt in the hand — which left no way to ever *see* a double, since the screen asks the person to press twice and an uncounted press can never read as two. The window is the hub's to choose (two minutes) and the screen re-arms it while it stays open. Anything that is not a button is `bad_args` / `not_found` |
+| `button.bind` | `entity`, `target` | hands the remote to the device itself (a Zigbee bind), so its keys keep switching that device while the hub is down, rebooting or mid-OTA. Fire-and-forget like `pair`: `ok` means the hub recorded it and sent the request to the coordinator, and the remote may be asleep — the snapshot shows `bind_pending` until the coordinator confirms. Zigbee binds a whole (endpoint, cluster), so this is per remote, not per key, and the hub keeps its own binding too, so presses still reach it. A target with no writable on/off is `bad_args`; a remote whose keys already carry functions is `bad_args` (clear them first) |
+| `button.unbind` | `entity` | the hub takes the remote back. Unbinding one that is not bound is `ok`: the app asks for a state, not a transition |
 | `pair` | `seconds` (optional, 1..254, default 180) | opens the Zigbee network for joining. Fire-and-forget: `res ok` means the command was sent to the Zigbee chip; a device that joins simply appears (the hub re-sends the snapshot). The hub does not report the window, so a client keeps its own countdown |
 | `unpair` | `entity` | removes the device from the hub and from Apple Home. A **Zigbee** device gets Leave on the coordinator; the chip then re-HELLOs so the brain forgets the entity (the snapshot is re-sent). A **Matter** device is taken out of the fabric by the hub's own commissioner: the bridge undeclares the device's entities (the app's snapshot loses them at once) and the commissioner removes the node from the fabric — `unsupported` if the hub has no Matter commissioner, `busy` if it is in the middle of commissioning something. A chip entity or an unknown id is `not_found`, an entity of the Matter co-processor's own mirror `bad_args` |
 | `identify` | `entity` | makes the device blink for ~10 s. A **Zigbee** device gets a chip-meta COMMAND to the coordinator (fire-and-forget, as with `unpair`); a **Matter** device is invoked by the hub's own commissioner — `res ok` means the invoke went out, `unsupported` that the device has no Identify cluster or the hub has no Matter chip, `busy` that the commissioner is in the middle of something |

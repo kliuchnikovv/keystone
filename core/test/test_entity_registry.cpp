@@ -233,3 +233,32 @@ TEST_CASE("EntityRegistry naming, resolution and persistence across clear_chip")
   CHECK(reg.clear_name(0x0100));
   CHECK(reg.name_of(0x0100) == nullptr);
 }
+
+// A name is kept when a chip's entities are cleared, so a re-paired device gets its name
+// back. But a name whose holder the hub no longer knows must not block a new device from
+// taking it: a person who removes a plug and pairs another one expects to call it what the
+// first one was called, and has no way to reach the name of a device that is gone.
+TEST_CASE("EntityRegistry hands over a name its holder no longer exists to claim") {
+  core::EntityRegistry<> reg;
+  DeclareBytes first(0x0100, DeviceType::Switch, kSwitchAttrs.data(), 1);
+  DeclareBytes second(0x0103, DeviceType::Switch, kSwitchAttrs.data(), 1);
+  REQUIRE(reg.declare(0x01, first.view));
+  REQUIRE(reg.set_name(0x0100, "Table"));
+
+  // While the first plug is still here, the name is taken.
+  REQUIRE(reg.declare(0x01, second.view));
+  CHECK_FALSE(reg.set_name(0x0103, "Table"));
+
+  // The first plug is removed for good (unpaired: the coordinator re-declares without it).
+  reg.undeclare(0x0100);
+  CHECK(reg.find(0x0100) == nullptr);
+
+  // Now the name is free, and goes to the device asking for it.
+  REQUIRE(reg.set_name(0x0103, "Table"));
+  REQUIRE(reg.name_of(0x0103) != nullptr);
+  CHECK(std::string(reg.name_of(0x0103)) == "Table");
+  CHECK(reg.name_of(0x0100) == nullptr);  // the ghost does not keep it too
+  const auto* found = reg.find_by_name("Table");
+  REQUIRE(found != nullptr);
+  CHECK(found->entity_id == 0x0103);
+}

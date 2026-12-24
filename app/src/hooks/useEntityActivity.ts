@@ -12,6 +12,8 @@ export interface Activity {
   updatedAt: Map<number, number>;
   /** When the button was last pressed (client clock, ms). */
   pressedAt: Map<number, number>;
+  /** Which code that press was — the `event` enum, never the 0 that ends the pulse. */
+  lastEvent: Map<number, number>;
 }
 
 function sameValue(a: Value | undefined, b: Value | undefined): boolean {
@@ -36,6 +38,7 @@ export function useEntityActivity(entities: Entity[], knownAt?: number | null): 
   const prev = useRef(new Map<number, Map<number, Value>>());
   const updatedAt = useRef(new Map<number, number>());
   const pressedAt = useRef(new Map<number, number>());
+  const lastEvent = useRef(new Map<number, number>());
   const [, bump] = useState(0);
 
   useEffect(() => {
@@ -63,7 +66,14 @@ export function useEntityActivity(entities: Entity[], knownAt?: number | null): 
         if (v !== null && v !== undefined && !sameValue(before.get(id), v)) {
           changed = true;
           updatedAt.current.set(e.id, now);
-          if (id === EVENT_ATTR) pressedAt.current.set(e.id, now);
+          // A press is a pulse: the code, then 0 again about 0.4 s later. The 0 is the end
+          // of the press, not another one — counting it would say "pressed" twice for one
+          // press, and four times for a double, which is exactly what the setup screen is
+          // meant to disentangle.
+          if (id === EVENT_ATTR && typeof v === 'number' && v !== 0) {
+            pressedAt.current.set(e.id, now);
+            lastEvent.current.set(e.id, v);
+          }
           break;
         }
       }
@@ -72,5 +82,5 @@ export function useEntityActivity(entities: Entity[], knownAt?: number | null): 
     if (changed) bump((n) => n + 1);
   }, [entities, knownAt]);
 
-  return { updatedAt: updatedAt.current, pressedAt: pressedAt.current };
+  return { updatedAt: updatedAt.current, pressedAt: pressedAt.current, lastEvent: lastEvent.current };
 }

@@ -6,8 +6,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
+#include "core/button_map.hpp"
 #include "core/event_log.hpp"
 #include "core/json.hpp"
 #include "core/presence.hpp"
@@ -633,6 +635,7 @@ inline const char* event_what(const Event& e) noexcept {
         case CmdSource::Scene: return "scene";
         case CmdSource::Matter: return "matter";
         case CmdSource::Reconcile: return "reconcile";
+        case CmdSource::Button: return "button";
         case CmdSource::Unknown: break;
       }
       return nullptr;
@@ -976,6 +979,85 @@ void write_scene(JsonWriter& w, const S& s) noexcept {
   w.end_array().end_object();
 }
 
+/** `G` is GroupTable<..>::Group. A group that belongs to a key has an empty name; the keys are
+ *  written all the same, so a client never has to tell "absent" from "not set". A room nobody
+ *  set is null, the way a device's is — a client that compares it with a device's room must get
+ *  the same shape, or a group lands in no room at all. The group's state is not written: the
+ *  client has its members' values and counts them itself. */
+template <typename G>
+void write_group(JsonWriter& w, const G& g) noexcept {
+  w.begin_object()
+      .kv("id", static_cast<std::int64_t>(g.id))
+      .kv("name", g.name)
+      .key("room");
+  if (g.room[0] != '\0') w.str(g.room);
+  else w.null();
+  w.kv("visible", g.visible)
+      .key("members")
+      .begin_array();
+  for (std::size_t i = 0; i < g.count; ++i) w.i64(static_cast<std::int64_t>(g.members[i]));
+  w.end_array().end_object();
+}
+
+inline const char* button_op_name(Op o) noexcept {
+  switch (o) {
+    case Op::None: return "none";
+    case Op::Set: return "set";
+    case Op::Toggle: return "toggle";
+    case Op::DimUp: return "dim_up";
+    case Op::DimDown: return "dim_down";
+    case Op::Scene: return "scene";
+  }
+  return "none";
+}
+
+/** One remote: which codes it has been heard to send, what each gesture does, and whether it is
+ *  handed to a device directly.
+ *
+ *  `bind_pending` is runtime state the brain keeps, not a field of the table: a remote may be
+ *  asleep when the bind goes out, so the request sits with the coordinator until the next press.
+ *  The app shows "press any key to finish" while it is true.
+ *
+ *  Gestures that do nothing are left out. The app offers keys from `seen` — what the device
+ *  really sends — so an empty row would say nothing a reader cannot already work out. */
+template <typename Button>
+void write_button(JsonWriter& w, const Button& b, bool bind_pending,
+                  const char* (*scene_name)(std::uint8_t)) noexcept {
+  w.begin_object().kv("entity", static_cast<std::int64_t>(b.entity_id)).key("seen").begin_array();
+  for (std::uint8_t i = 0; i < kGestures; ++i) {
+    const auto g = static_cast<Gesture>(i);
+    if ((b.seen & (1u << i)) != 0) w.str(gesture_name(g));
+  }
+  w.end_array()
+      .kv("bound_to", static_cast<std::int64_t>(b.bound_to))
+      .kv("bind_pending", bind_pending)
+      .key("gestures")
+      .begin_array();
+  for (std::uint8_t i = 0; i < kGestures; ++i) {
+    const auto& g = b.gestures[i];
+    if (g.op == Op::None) continue;
+    w.begin_object()
+        .kv("gesture", gesture_name(static_cast<Gesture>(i)))
+        .kv("op", button_op_name(g.op));
+    if (g.op == Op::Scene) {
+      const char* n = scene_name != nullptr ? scene_name(g.attr) : nullptr;
+      w.kv("scene", n != nullptr ? n : "?");
+    } else if (g.entity == core::kGroupTarget) {
+      // A group rides in the binding as a reserved entity id; written as a `target` it would
+      // read as a device 65533 and the app would look for one.
+      w.kv("group", static_cast<std::int64_t>(g.attr));
+    } else {
+      w.kv("target", static_cast<std::int64_t>(g.entity));
+      if (g.op == Op::Set) {
+        w.kv("attr", static_cast<std::int64_t>(g.attr)).key("value");
+        write_value(w, g.value);
+      }
+    }
+    w.end_object();
+  }
+  w.end_array().end_object();
+}
+
 struct TimerView {
   std::size_t index;
   std::uint16_t entity;
@@ -1004,8 +1086,8 @@ inline void write_timer(JsonWriter& w, const TimerView& t) noexcept {
 // part with "last":true completes it. A Source provides, per section, a count and
 // a writer for item i (the brain adapts its registry, rules, … to this):
 //   size_t count(Section) ; void write(Section, size_t i, JsonWriter&)
-enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes };
-inline constexpr int kSections = 6;
+enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes, Buttons, Groups };
+inline constexpr int kSections = 8;
 
 inline const char* section_key(Section s) noexcept {
   switch (s) {
@@ -1015,6 +1097,8 @@ inline const char* section_key(Section s) noexcept {
     case Section::Schedules: return "schedules";
     case Section::Timers: return "timers";
     case Section::Scenes: return "scenes";
+    case Section::Buttons: return "buttons";
+    case Section::Groups: return "groups";
   }
   return "";
 }

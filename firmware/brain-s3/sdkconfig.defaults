@@ -93,3 +93,10 @@ CONFIG_BT_LE_FEAT_LL_EXT_ADV=n
 CONFIG_BT_LE_FEAT_LL_PERIODIC_ADV=n
 CONFIG_BT_LE_FEAT_LL_PERIODIC_ADV_SYNC=n
 CONFIG_BT_LE_ERROR_SIM_ENABLED=n
+
+# BLE onboarding pairs with LE Secure Connections only. Legacy pairing derives its key from
+# a 6-digit value that is "000000" under Just Works, so a listener who catches the exchange
+# can decrypt the link the hub's token travels on. Secure Connections uses ECDH instead.
+# Not "Secure Connections Only Mode": that is security level 4, which needs an authenticated
+# passkey, and the hub has no display to show one — the press on its button answers for that.
+CONFIG_BT_NIMBLE_SM_LEGACY=n

@@ -76,6 +76,8 @@
 #include "core/sun.hpp"
 #include "core/setup_mode.hpp"
 #include "core/button_hold.hpp"
+#include "core/ble_confirm.hpp"
+#include "core/button_tap.hpp"
 #include "driver/gpio.h"
 #include "ble_setup.hpp"
 #include "core/thread_dataset.hpp"
@@ -87,6 +89,8 @@
 #include "core/app_protocol.hpp"
 #include "core/zcl_profile.hpp"
 #include "core/app_requests.hpp"
+#include "core/dim_ramp.hpp"
+#include "core/press_counter.hpp"
 #include "core/event_log.hpp"
 #include "event_log_store.hpp"
 #include "ota_job.hpp"
@@ -425,6 +429,9 @@ void app_on_cmd_result(std::uint16_t seq, hubproto::CmdAckStatus status);
 QueueHandle_t g_matter_undeclare_q = nullptr;
 std::atomic<int> g_setup_force{0};  // 1 = open the access point, 2 = close it
 Registry* g_reg = nullptr;
+// The coordinator, so a gesture the hub counted itself can be re-published with the owning
+// chip's current boot_id (a frame with the wrong one is taken for a chip that rebooted).
+core::RadioCoordinator<Registry>* g_coord = nullptr;  // set in app_main
 using Dispatcher = core::CommandDispatcher<Registry>;
 using Rules = core::RuleEngine<Dispatcher>;
 using Reconciler = core::Reconciler<Dispatcher>;
@@ -569,10 +576,22 @@ std::uint32_t g_ev_flush_at_ms = 0;
 // on one task, so a per-task value set around the call is enough; rules are the one producer that sends from
 // inside the engine, so the fire hook sets it and the send observer takes it.
 thread_local core::CmdSource t_cmd_src = core::CmdSource::Unknown;
+// Which thing of the home caused it, when the source kind alone does not say: the remote
+// whose key was pressed. One send writes one history entry, so the entry has to carry this
+// — a second entry written beside it read as the hub sending the command twice.
+thread_local std::uint16_t t_cmd_ref = 0;
 struct CmdSrcScope {
   core::CmdSource prev;
-  explicit CmdSrcScope(core::CmdSource s) : prev(t_cmd_src) { t_cmd_src = s; }
-  ~CmdSrcScope() { t_cmd_src = prev; }
+  std::uint16_t prev_ref;
+  explicit CmdSrcScope(core::CmdSource s, std::uint16_t ref = 0)
+      : prev(t_cmd_src), prev_ref(t_cmd_ref) {
+    t_cmd_src = s;
+    t_cmd_ref = ref;
+  }
+  ~CmdSrcScope() {
+    t_cmd_src = prev;
+    t_cmd_ref = prev_ref;
+  }
 };
 core::CmdSource cmd_src_of(const char* kind) {
   if (std::strcmp(kind, "rule") == 0) return core::CmdSource::Rule;
@@ -698,6 +717,17 @@ void readings_restore(Registry& reg, std::uint16_t entity_id) {
   }
 }
 
+// A press the hub has resolved into one gesture, on its way from the UART task to the main
+// loop. The UART task learns the code and counts the press; the main loop runs the function,
+// where the timers and the schedules already run theirs — so a ramp is only ever touched by
+// one task, and a press costs no more latency than a timer does (one loop, ~50 ms).
+struct ButtonFire {
+  std::uint16_t entity;
+  std::uint8_t gesture;
+};
+QueueHandle_t g_btn_q = nullptr;
+void on_button_event(std::uint16_t entity, std::uint8_t raw);
+
 void on_state_change(void* /*ctx*/, std::uint16_t entity_id, std::uint8_t attr_id,
                      const hubproto::Value& v) {
   if (g_reg != nullptr) {
@@ -711,6 +741,12 @@ void on_state_change(void* /*ctx*/, std::uint16_t entity_id, std::uint8_t attr_i
           break;
         }
       }
+    }
+  }
+  if (attr_id == hubproto::attr::kEvent && g_reg != nullptr) {
+    const auto* e = g_reg->find(entity_id);
+    if (e != nullptr && e->device_type == hubproto::DeviceType::Button) {
+      on_button_event(entity_id, v.as_enum8());
     }
   }
   app_on_state(nullptr, entity_id, attr_id, v);
@@ -813,7 +849,8 @@ SemaphoreHandle_t g_rec_mu = nullptr;
 
 void rec_note_command(void* /*ctx*/, std::uint16_t entity, std::uint8_t attr,
                       const hubproto::Value& v) {
-  ev_attr(core::EventKind::Command, entity, attr, &v, static_cast<std::uint8_t>(t_cmd_src));
+  ev_attr(core::EventKind::Command, entity, attr, &v, static_cast<std::uint8_t>(t_cmd_src),
+          t_cmd_ref);
   if (t_cmd_src == core::CmdSource::Rule) t_cmd_src = core::CmdSource::Unknown;  // set by the fire hook for this one send
   xSemaphoreTakeRecursive(g_rec_mu, portMAX_DELAY);
   g_rec->note_command(entity, attr, v);
@@ -904,6 +941,13 @@ constexpr std::uint32_t kMatterTimeoutMs = 180000;
 // ChipRouter fan_out fires only for messages coming IN over a UART, not for
 // our own publish() calls, so no loop.
 void send_chip_meta(core::Bus& bus, std::uint8_t chip, std::uint8_t attr, std::uint16_t arg);
+
+// The button table lives further down, next to the main loop that owns it; the bus
+// forwarder above only needs to know that these exist.
+bool bind_is_pending(std::uint16_t entity);
+bool bind_answers_us(std::uint16_t entity);
+void on_bind_ack(std::uint16_t entity, std::uint16_t seq, const std::uint8_t* payload,
+                 std::size_t len);
 
 void on_bus_forward(void* ctx, const hubproto::Header& h,
                     const std::uint8_t* p, std::size_t len) {
@@ -1002,6 +1046,12 @@ void on_bus_forward(void* ctx, const hubproto::Header& h,
                static_cast<unsigned>(res.state), static_cast<unsigned>(res.code),
                static_cast<unsigned>(res.entity_id));
     }
+  } else if (h.type == hubproto::MsgType::CmdAck && bind_answers_us(h.entity_id)) {
+    // The coordinator's answer to a Bind or an Unbind, matched to the request by its seq.
+    // A button has no writable attribute, so CommandDispatcher never sends it a command and
+    // no ordinary ack can arrive for one; on_bind_ack checks the seq against the requests
+    // actually outstanding and ignores anything else.
+    on_bind_ack(h.entity_id, h.seq, p, len);
   } else if (h.type == hubproto::MsgType::MatterShareCode && h.chip_id == kMatterChipId) {
     // The co-processor opened the commissioning window and sent the device's own
     // setup code and QR payload.  This is what the app shows: a manual code to
@@ -1099,7 +1149,7 @@ enum ReqKind { REQ_HOME, REQ_GET, REQ_SETONOFF, REQ_TIMER, REQ_TIMERS, REQ_CANCE
                REQ_ROOM_SET, REQ_ROOM_CLEAR, REQ_ROOMS_LIST,
                REQ_ICON_SET, REQ_ICON_CLEAR, REQ_ICONS_LIST,
                REQ_RULE, REQ_DESIRED, REQ_SCENE, REQ_INJECT, REQ_DEV_OTA,
-               REQ_PLUGIN };
+               REQ_PLUGIN, REQ_BUTTON, REQ_GROUP };
 
 struct Req {
   ReqKind kind;
@@ -1388,6 +1438,9 @@ void restore_schedules(Schedules& sched) {
 }
 
 using Scenes = core::SceneTable<8, 8>;
+// 16 groups, not 8: every key of every remote may own an invisible one (8 remotes x 8 keys),
+// so a table the size of the scenes' would fill up for a person who made no groups at all.
+using Groups = core::GroupTable<16, 8>;
 constexpr std::size_t kSceneBlobMax =
     Scenes::kHeaderSize + 8 * (Scenes::kNameWire + 1 + 8 * Scenes::kActionWire);
 
@@ -1541,7 +1594,123 @@ void wifi_service(std::uint32_t now) {
 // The scene store is edited and read only by the main loop (console, app requests, schedules, timers).
 // Rules fire in the UART task, so they only queue the scene id (g_scene_q) and the main loop applies it.
 Scenes* g_scenes = nullptr;
+Groups* g_groups = nullptr;
+bool g_groups_known = false;  // the stored blob was read (see persist_groups)
+
+// ---- remote controls (SPEC §6.1) ------------------------------------------------------
+//
+// What each press of a remote does. The table is portable (core::ButtonMap); the brain adds
+// the parts that need a clock, a radio and a flash: it learns which codes a device really
+// sends, counts repeated presses into a double or a triple, walks a brightness while a key is
+// held, and persists the lot.
+using Buttons = core::ButtonMap<8>;
+Buttons* g_buttons = nullptr;
+// Guards the table, the press counters and the ramps: presses arrive on the UART task while
+// the main loop ticks the counters and the ramps, and the console/app write the table.
+SemaphoreHandle_t g_btn_mu = nullptr;
+bool g_buttons_dirty = false;  // persist + resync, done by the main loop
+
+// One press counter per remote, keyed by entity. A remote the hub has heard from but that has
+// no functions still gets one; it costs 12 bytes and saves a lookup on every press.
+struct ButtonRuntime {
+  std::uint16_t entity = 0;
+  bool armed = false;  // the chip has been told about this remote's direct binding
+  // While the app's setup screen is open on this remote, presses are counted even though
+  // nothing on it needs counting (`button.learn`). Milliseconds on the esp_timer clock;
+  // 0 = nobody is watching.
+  std::uint32_t learn_until = 0;
+  core::PressCounter press;
+};
+// Long enough that a person reading the screen and trying their keys is not cut off mid-try,
+// short enough that a screen left open on a table stops costing every press 400 ms before
+// long. The screen re-arms it while it stays open.
+inline constexpr std::uint32_t kButtonLearnMs = 120'000;
+ButtonRuntime g_btn_rt[Buttons::kMaxButtons];
+
+// Two ramps: a dim-while-held needs one per finger, and two hands on two remotes is already
+// more than a home does at once. A third hold simply replaces the oldest ramp.
+core::DimRamp g_ramps[2];
+
+// A BIND or UNBIND that has gone to the coordinator and has not been answered. A remote can
+// be asleep for minutes, so the app shows "press any key to finish" until the chip replies.
+//
+// Each request carries its own seq and remembers its target, because a move from one device
+// to another is an UNBIND of the old pair followed by a BIND of the new one, and both are in
+// flight at once. Without the seq the two answers are indistinguishable, and the wrong one
+// would decide whether the hub believes the remote is bound.
+struct BindRequest {
+  std::uint16_t entity = 0;  // 0 = free
+  std::uint16_t target = 0;
+  std::uint16_t seq = 0;
+  bool bind = true;
+  // This binding already worked before: it is being re-sent because the chip or the device
+  // restarted. A remote that simply does not wake within the chip's two minutes — the normal
+  // state of a battery remote nobody is touching — must not cost the person their setup.
+  bool rearm = false;
+};
+BindRequest g_bind_pending[Buttons::kMaxButtons];
+std::uint16_t g_bind_seq = 1;
+
+bool bind_is_pending(std::uint16_t entity) {
+  for (const auto& r : g_bind_pending) {
+    if (r.entity == entity && r.bind) return true;
+  }
+  return false;
+}
+
+/** Is this remote waiting on any answer from the coordinator — a bind or an unbind? */
+bool bind_answers_us(std::uint16_t entity) {
+  for (const auto& r : g_bind_pending) {
+    if (r.entity == entity) return true;
+  }
+  return false;
+}
+
+/** Remember a request and give it its seq, or forget every one for this remote (seq 0). */
+std::uint16_t bind_pending_add(std::uint16_t entity, std::uint16_t target, bool bind, bool rearm) {
+  for (auto& r : g_bind_pending) {
+    if (r.entity != 0 && !(r.entity == entity && r.target == target && r.bind == bind)) continue;
+    if (r.entity == 0 || r.entity == entity) {
+      if (g_bind_seq == 0) g_bind_seq = 1;
+      r = BindRequest{entity, target, g_bind_seq++, bind, rearm};
+      return r.seq;
+    }
+  }
+  return 0;  // the table is full: the request still goes out, its answer is simply ignored
+}
+
+/** Take the request this ack answers out of the table. False when it answers none. */
+bool bind_pending_take(std::uint16_t entity, std::uint16_t seq, BindRequest& out) {
+  for (auto& r : g_bind_pending) {
+    if (r.entity != entity || r.seq != seq) continue;
+    out = r;
+    r = BindRequest{};
+    return true;
+  }
+  return false;
+}
+
+void bind_pending_forget(std::uint16_t entity) {
+  for (auto& r : g_bind_pending) {
+    if (r.entity == entity) r = BindRequest{};
+  }
+}
+
+ButtonRuntime* button_runtime(std::uint16_t entity) {
+  ButtonRuntime* free_slot = nullptr;
+  for (auto& b : g_btn_rt) {
+    if (b.entity == entity) return &b;
+    if (b.entity == 0 && free_slot == nullptr) free_slot = &b;
+  }
+  if (free_slot == nullptr) return nullptr;
+  *free_slot = ButtonRuntime{};
+  free_slot->entity = entity;
+  return free_slot;
+}
 QueueHandle_t g_scene_q = nullptr;
+// A key is resolved in the UART task, which must not touch the registry or the dispatcher, so it
+// only queues the group and the main loop switches it. One word: id in the low byte, op above.
+QueueHandle_t g_group_q = nullptr;
 
 void rule_fire_hook(void* /*ctx*/, std::size_t slot, const core::Rule& r) {
   if (r.action_entity != core::kSceneTarget) t_cmd_src = core::CmdSource::Rule;  // the engine sends right after
@@ -1562,6 +1731,137 @@ const char* scene_name_for(std::uint16_t entity, std::uint8_t attr) {
   if (entity != core::kSceneTarget || g_scenes == nullptr) return nullptr;
   const auto* sc = g_scenes->find_by_id(attr);
   return sc != nullptr ? sc->name : nullptr;
+}
+
+// Ask the coordinator to bind (or unbind) a remote straight to a device. The remote may be
+// asleep, so the chip keeps the request until its next press; `bind_pending` says so to the app.
+// What the coordinator made of a Bind or an Unbind. Without this the app's "press any key to
+// finish connecting it" would stay up for ever: the chip does its half (Ok once the remote
+// wakes, Unreachable after two minutes of silence) and the brain simply dropped the answer,
+// which is the endless wait SPEC §6.5 says not to leave a person in.
+void on_bind_ack(std::uint16_t entity, std::uint16_t seq, const std::uint8_t* payload,
+                 std::size_t len) {
+  if (g_buttons == nullptr || g_btn_mu == nullptr) return;
+  hubproto::CmdAckStatus st{};
+  if (!hubproto::decode_cmd_ack(payload, len, st)) return;
+  BindRequest req{};
+  if (!bind_pending_take(entity, seq, req)) return;  // not an answer to anything we asked
+  const bool ok = st == hubproto::CmdAckStatus::Ok;
+
+  // Roll back only a binding that never worked. A re-arm is a binding the chip already made
+  // once, re-sent because something restarted; a battery remote that nobody touches for two
+  // minutes is its ordinary state, and taking the person's setup away for that would be worse
+  // than the endless wait this function exists to end. The re-arm pass tries again.
+  bool rolled_back = false;
+  if (!ok && req.bind && !req.rearm) {
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+    const auto* b = g_buttons->find(entity);
+    if (b != nullptr && b->bound_to == req.target) {
+      g_buttons->unbind(entity);
+      ButtonRuntime* rt = button_runtime(entity);
+      if (rt != nullptr) rt->armed = false;
+      g_buttons_dirty = true;  // the main loop owns the flash write
+      rolled_back = true;
+    }
+    xSemaphoreGive(g_btn_mu);
+  } else if (!ok && req.bind) {
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+    ButtonRuntime* rt = button_runtime(entity);
+    if (rt != nullptr) rt->armed = false;  // so the re-arm pass sends it again
+    xSemaphoreGive(g_btn_mu);
+  }
+
+  ESP_LOGI(kTag, "remote 0x%04x: the chip %s %s device 0x%04x%s",
+           static_cast<unsigned>(entity), ok ? "made" : "could not make",
+           req.bind ? "a binding to" : "the unbinding from",
+           static_cast<unsigned>(req.target),
+           rolled_back ? " — the remote never woke up; it is loose again"
+                       : (ok || !req.bind ? "" : " — it is still set up; we will try again"));
+}
+
+void send_bind(core::Bus& bus, std::uint16_t button, std::uint16_t target, bool bind,
+               bool rearm = false) {
+  std::uint8_t buf[hubproto::kBindSize];
+  const auto enc = hubproto::encode_bind(bind ? hubproto::BindOp::Bind : hubproto::BindOp::Unbind,
+                                         target, buf, sizeof(buf));
+  if (!enc.ok) return;
+  hubproto::Header h{};
+  h.version = hubproto::kProtocolVersion;
+  h.type = hubproto::MsgType::Bind;
+  h.chip_id = static_cast<std::uint8_t>(button >> 8);
+  h.entity_id = button;
+  h.seq = bind_pending_add(button, target, bind, rearm);
+  bus.publish(h, buf, enc.len);
+  // One place tells the chip, so one place records that it has been told: otherwise the
+  // re-arm pass in the main loop would send the same bind again on its next turn.
+  if (g_btn_mu != nullptr) {
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+    ButtonRuntime* rt = button_runtime(button);
+    if (rt != nullptr) rt->armed = bind;
+    xSemaphoreGive(g_btn_mu);
+  }
+}
+
+// The name of a scene by its id, in the shape the snapshot writers take.
+const char* snapshot_scene_name(std::uint8_t id) {
+  if (g_scenes == nullptr) return nullptr;
+  const auto* sc = g_scenes->find_by_id(id);
+  return sc != nullptr ? sc->name : nullptr;
+}
+
+constexpr std::size_t kGroupBlobMax = Groups::kHeaderSize + Groups::kMaxGroups * Groups::kEntryWire;
+
+void persist_groups(const Groups& groups) {
+  nvs_handle_t h;
+  if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) {
+    ESP_LOGE(kTag, "cannot save the groups");
+    return;
+  }
+  // static PSRAM: see restore_groups. This runs in the request-drain path of the main task.
+  static EXT_RAM_BSS_ATTR std::uint8_t buf[kGroupBlobMax];
+  const std::size_t written = groups.save(buf, sizeof(buf));
+  esp_err_t err = ESP_OK;
+  // An empty table is written too, not erased: its six-byte header carries the id counter, and
+  // starting it over would hand the id of a deleted group to the next one made — whereupon a key
+  // still holding that id switches a group its owner never chose. Not written when the stored
+  // copy was never read: an empty table here would then be a loss, not the truth.
+  if (written > 0 && (groups.active_count() > 0 || g_groups_known)) {
+    err = nvs_set_blob(h, "groups", buf, written);
+  } else {
+    nvs_close(h);
+    return;
+  }
+  if (err == ESP_OK) err = nvs_commit(h);
+  nvs_close(h);
+  if (err != ESP_OK) ESP_LOGE(kTag, "could not save the groups: %s", esp_err_to_name(err));
+}
+
+void restore_groups(Groups& groups) {
+  nvs_handle_t h;
+  const esp_err_t open_err = nvs_open(kNvsNamespace, NVS_READONLY, &h);
+  if (open_err != ESP_OK) {
+    g_groups_known = open_err == ESP_ERR_NVS_NOT_FOUND;  // a blank device has nothing to lose
+    return;
+  }
+  // static PSRAM, like the names and rooms: a group's entry is wide enough that the blob is
+  // no longer a sensible local in a task with an 8 KB stack.
+  static EXT_RAM_BSS_ATTR std::uint8_t buf[kGroupBlobMax];
+  std::size_t sz = sizeof(buf);
+  const esp_err_t err = nvs_get_blob(h, "groups", buf, &sz);
+  if (err == ESP_OK) {
+    if (groups.load(buf, sz)) {
+      g_groups_known = true;
+      ESP_LOGI(kTag, "restored %u group(s) from NVS", static_cast<unsigned>(groups.active_count()));
+    } else {
+      ESP_LOGW(kTag, "stored groups are corrupt - ignored");
+    }
+  } else if (err == ESP_ERR_NVS_NOT_FOUND) {
+    g_groups_known = true;
+    ESP_LOGI(kTag, "no groups stored yet");
+  } else {
+    ESP_LOGE(kTag, "cannot read the groups: %s", esp_err_to_name(err));
+  }
+  nvs_close(h);
 }
 
 void persist_scenes(const Scenes& scenes) {
@@ -1589,6 +1889,80 @@ void restore_scenes(Scenes& scenes) {
     } else {
       ESP_LOGW(kTag, "stored scenes are corrupt — ignored");
     }
+  }
+  nvs_close(h);
+}
+
+constexpr std::size_t kButtonBlobMax = Buttons::kHeaderSize + Buttons::kMaxButtons * Buttons::kButtonWire;
+// Whether the hub knows what is stored: set once the stored copy has been read, or once it is
+// known that nothing is stored. Until then an empty table means ignorance, not emptiness.
+bool g_buttons_known = false;
+
+void persist_buttons(const Buttons& buttons) {
+  // The table is written by the UART task (it learns a new code the moment a remote sends
+  // one) and saved from the main loop, so the blob is serialized under the lock and written
+  // to flash outside it. Reading the table while slot_for is halfway through claiming a slot
+  // would store `entity_id == 0`, which load() rejects — and the next boot would come up with
+  // every remote's setup gone, blaming a corrupt blob.
+  std::uint8_t buf[kButtonBlobMax];
+  std::size_t written = 0;
+  std::size_t active = 0;
+  if (g_btn_mu != nullptr) xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+  written = buttons.save(buf, sizeof(buf));
+  active = buttons.active_count();
+  if (g_btn_mu != nullptr) xSemaphoreGive(g_btn_mu);
+
+  nvs_handle_t h;
+  esp_err_t err = nvs_open(kNvsNamespace, NVS_READWRITE, &h);
+  if (err != ESP_OK) {
+    ESP_LOGE(kTag, "cannot save what the remotes do: %s", esp_err_to_name(err));
+    return;
+  }
+  if (active > 0 && written > 0) {
+    err = nvs_set_blob(h, "buttons", buf, written);
+  } else if (g_buttons_known) {
+    // Empty because the person removed their last remote — the stored copy has to go too.
+    // NOT when the table was never read: a failed read would then delete, on the next save
+    // of anything, the only copy of what every remote in the house does.
+    err = nvs_erase_key(h, "buttons");
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+  } else {
+    ESP_LOGW(kTag, "not saving the remotes: the stored copy was never read, so an empty "
+                   "table here means we lost it, not that it is empty");
+    nvs_close(h);
+    return;
+  }
+  if (err == ESP_OK) err = nvs_commit(h);
+  nvs_close(h);
+  // Silence here is how a person loses every remote's setup without being told.
+  if (err != ESP_OK) ESP_LOGE(kTag, "could not save what the remotes do: %s", esp_err_to_name(err));
+}
+
+void restore_buttons(Buttons& buttons) {
+  nvs_handle_t h;
+  const esp_err_t open_err = nvs_open(kNvsNamespace, NVS_READONLY, &h);
+  if (open_err != ESP_OK) {
+    // A blank device has no namespace yet, and that is not a loss: nothing was stored.
+    g_buttons_known = open_err == ESP_ERR_NVS_NOT_FOUND;
+    if (!g_buttons_known) ESP_LOGE(kTag, "cannot read what the remotes do: %s",
+                                   esp_err_to_name(open_err));
+    return;
+  }
+  std::uint8_t buf[kButtonBlobMax];
+  std::size_t sz = sizeof(buf);
+  const esp_err_t err = nvs_get_blob(h, "buttons", buf, &sz);
+  if (err == ESP_OK) {
+    if (buttons.load(buf, sz)) {
+      g_buttons_known = true;
+      ESP_LOGI(kTag, "restored %u remote(s) from NVS", static_cast<unsigned>(buttons.active_count()));
+    } else {
+      ESP_LOGW(kTag, "stored button functions are corrupt — ignored");
+    }
+  } else if (err == ESP_ERR_NVS_NOT_FOUND) {
+    g_buttons_known = true;  // nothing stored, and we know it: an empty table is the truth
+    ESP_LOGI(kTag, "no remotes stored yet");
+  } else {
+    ESP_LOGE(kTag, "cannot read what the remotes do: %s", esp_err_to_name(err));
   }
   nvs_close(h);
 }
@@ -2148,6 +2522,35 @@ const char* timer_action_text(const hubproto::Value& v) {
 // Send a stored action (timer or schedule). A "toggle" is resolved against the live
 // state; an unknown state means there is nothing to flip, so it is skipped.
 // Apply a scene by id: every action as an ordinary command. Main loop only.
+// Switch a whole group. Which way a toggle goes, and who needs a command at all, are decided by
+// the portable rule in core/group_table.hpp — the console, the app and a remote's key all come
+// through here, so there is one answer to "what does this group do now".
+void run_group(Dispatcher& disp, Registry& reg, std::uint8_t group_id, core::GroupOp op,
+               std::uint32_t now, const char* kind) {
+  const auto* g = g_groups != nullptr ? g_groups->find_by_id(group_id) : nullptr;
+  if (g == nullptr) {
+    ESP_LOGW(kTag, "%s: group %u no longer exists", kind, static_cast<unsigned>(group_id));
+    return;
+  }
+  auto known = [&](std::uint16_t entity, bool& on) {
+    hubproto::Value v{};
+    if (!reg.get_value(entity, core::app::kOnOffAttr, v) || v.type != hubproto::ValueType::Bool) {
+      return false;
+    }
+    on = v.raw[0] != 0;
+    return true;
+  };
+  const bool target = core::group_target(*g, op, known);
+  const hubproto::Value value = hubproto::Value::make_bool(target);
+  const std::size_t sent = core::apply_group(*g, target, known, [&](std::uint16_t e) {
+    std::uint16_t seq = 0;
+    return disp.send(e, core::app::kOnOffAttr, value, now, seq);
+  });
+  ESP_LOGI(kTag, "%s switched group %s %s: %u sent, %u left alone", kind,
+           g->name[0] != '\0' ? g->name : "(a remote's own)", target ? "on" : "off",
+           static_cast<unsigned>(sent), static_cast<unsigned>(g->count - sent));
+}
+
 void run_scene(Dispatcher& disp, Registry& reg, std::uint8_t scene_id, std::uint32_t now, const char* kind) {
   const auto* sc = g_scenes != nullptr ? g_scenes->find_by_id(scene_id) : nullptr;
   if (sc == nullptr) {
@@ -2191,6 +2594,190 @@ void run_action(Dispatcher& disp, Registry& reg, std::uint32_t now, const char* 
   ESP_LOGI(kTag, "%s #%u fired: entity 0x%04x attr 0x%02x (seq=%u)", kind,
            static_cast<unsigned>(slot), static_cast<unsigned>(entity_id),
            static_cast<unsigned>(attr_id), static_cast<unsigned>(seq));
+}
+
+// True while the hub is re-publishing a gesture it counted itself, so the press handler does
+// not count its own echo. inject_inbound fans out on the calling task, so a flag is enough.
+bool g_btn_injecting = false;
+
+// A press arrived. Learn the code (the wire never declares which codes a remote uses — only
+// that it has an `event` attribute), count it, and hand the resolved gesture to the main loop.
+void on_button_event(std::uint16_t entity, std::uint8_t raw) {
+  if (g_btn_injecting || g_buttons == nullptr || g_btn_mu == nullptr) return;
+  const auto ev = static_cast<hubproto::attr::ButtonEvent>(raw);
+  ButtonFire fire{entity, 0};
+  bool have = false;
+  xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+  if (g_buttons->note_seen(entity, ev)) {
+    // A key nobody knew about: the app's setup screen offers only keys that exist, so this
+    // has to reach the clients.
+    g_buttons_dirty = true;
+    ESP_LOGI(kTag, "remote 0x%04x can also do '%s'", static_cast<unsigned>(entity),
+             [&] { core::Gesture g{}; return core::gesture_of(ev, g) ? core::gesture_name(g) : "?"; }());
+  }
+  ButtonRuntime* rt = button_runtime(entity);
+  if (rt != nullptr) {
+    const auto ms = static_cast<std::uint32_t>(esp_timer_get_time() / 1000);
+    // Counting is off until a key needs it, because the wait is felt in the hand — unless the
+    // app's setup screen is open on this remote, where the person is asking to be shown that a
+    // second press reads as two. A remote bound straight to a device is the one case the open
+    // screen does not change: the device has already acted on both presses, so a counted double
+    // could be shown but never assigned, and showing it would invite a refusal.
+    const bool watching = rt->learn_until != 0 && ms < rt->learn_until;
+    const bool count = (g_buttons->wants_synthesis(entity) || watching) && !g_buttons->is_bound(entity);
+    const auto out = rt->press.on_event(ev, count, ms);
+    if (out.fire && !out.release) {
+      fire.gesture = static_cast<std::uint8_t>(out.gesture);
+      have = true;
+    } else if (out.release) {
+      fire.gesture = 0xFF;  // stop whatever is ramping
+      have = true;
+    }
+  }
+  xSemaphoreGive(g_btn_mu);
+  if (have && g_btn_q != nullptr) xQueueSend(g_btn_q, &fire, 0);
+}
+
+// Run what one gesture was told to do. A remote bound straight to its device is not the hub's
+// business: the device has already acted, and the press only reaches us so the app can show it.
+// A device is gone for good. Take it out of every group, and take with it a group that is left
+// empty — plus the key functions that pointed at that group, because group ids are handed out
+// again and the key would otherwise switch whatever is made next. True when something changed.
+bool forget_device_in_groups(std::uint16_t entity) {
+  if (g_groups == nullptr || !g_groups->drop_member(entity)) return false;
+  if (g_buttons != nullptr && g_btn_mu != nullptr) {
+    bool keys_changed = false;
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+    for (std::uint8_t id = 1; id != 0; ++id) {
+      if (g_groups->find_by_id(id) == nullptr) keys_changed = g_buttons->forget_group(id) || keys_changed;
+    }
+    xSemaphoreGive(g_btn_mu);
+    // Written before the groups, and written at all: a key cleared only in RAM comes back
+    // after a reboot pointing at an id the next group made will inherit.
+    if (keys_changed) persist_buttons(*g_buttons);
+  }
+  return true;
+}
+
+// A group that belongs to a key (invisible) and that no key points at any more is litter: the
+// app makes one, then asks the hub to put it on a key, and that second request can be refused.
+// Nobody can see it, so nobody can delete it — the hub does. `keep` is the group a request has
+// just made, which no key can point at yet. True when something changed. (The rule itself is
+// core::sweep_orphan_groups; here it only gets the button table under its mutex.)
+bool sweep_orphan_groups(std::uint8_t keep = 0) {
+  if (g_groups == nullptr || g_buttons == nullptr || g_btn_mu == nullptr) return false;
+  xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+  const bool changed = core::sweep_orphan_groups(
+      *g_groups, [](std::uint8_t id) { return g_buttons->uses_group(id); }, keep);
+  xSemaphoreGive(g_btn_mu);
+  return changed;
+}
+
+void queue_group(std::uint8_t group_id, core::GroupOp op) {
+  const std::uint16_t word =
+      static_cast<std::uint16_t>(group_id) | static_cast<std::uint16_t>(static_cast<std::uint8_t>(op) << 8);
+  if (g_group_q == nullptr || xQueueSend(g_group_q, &word, 0) != pdTRUE) {
+    ESP_LOGW(kTag, "button: group queue full, group %u not switched", static_cast<unsigned>(group_id));
+  }
+}
+
+void run_gesture(ChipRouter& bus, Dispatcher& disp, Registry& reg, std::uint32_t now,
+                 std::uint16_t button, core::Gesture g) {
+  if (g_buttons == nullptr) return;
+  Buttons::Binding b;
+  bool synthesized = false;
+  {
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+    const auto* e = g_buttons->find(button);
+    if (e == nullptr || e->bound_to != 0) {
+      xSemaphoreGive(g_btn_mu);
+      return;
+    }
+    b = e->gestures[static_cast<std::size_t>(g)];
+    synthesized = !core::is_native_gesture(g) &&
+                  (e->seen & core::seen_bit(core::event_of(g))) == 0;
+    xSemaphoreGive(g_btn_mu);
+  }
+
+  // A double or a triple the hub counted is put on the bus as an ordinary STATE, with the
+  // owning chip's *current* boot_id: rules, history and the app then see it exactly like a
+  // press the device sent itself. publish() would go nowhere — the button's chip has a UART
+  // and this message did not come from it.
+  if (synthesized && g_coord != nullptr) {
+    hubproto::Header h{};
+    h.version = hubproto::kProtocolVersion;
+    h.type = hubproto::MsgType::State;
+    h.chip_id = static_cast<std::uint8_t>(button >> 8);
+    h.boot_id = g_coord->boot_id_of(h.chip_id);
+    h.entity_id = button;
+    std::uint8_t buf[16];
+    const hubproto::StateEntry entry{hubproto::attr::kEvent,
+                                     hubproto::Value::make_enum8(
+                                         static_cast<std::uint8_t>(core::event_of(g)))};
+    const auto enc = hubproto::encode_state(button, &entry, 1, buf, sizeof(buf));
+    if (enc.ok) {
+      g_btn_injecting = true;
+      bus.inject_inbound(h, buf, enc.len);
+      g_btn_injecting = false;
+    }
+  }
+
+  if (b.op == core::Op::None) return;
+  CmdSrcScope src(core::CmdSource::Button, button);
+  std::uint16_t seq = 0;
+  switch (b.op) {
+    case core::Op::Scene:
+      run_scene(disp, reg, b.attr, now, "button");
+      return;
+    case core::Op::Set:
+      if (b.entity == core::kGroupTarget) {
+        queue_group(b.attr, b.value.raw[0] != 0 ? core::GroupOp::On : core::GroupOp::Off);
+        return;
+      }
+      disp.send(b.entity, b.attr, b.value, now, seq);
+      return;
+    case core::Op::Toggle: {
+      if (b.entity == core::kGroupTarget) {
+        queue_group(b.attr, core::GroupOp::Toggle);
+        return;
+      }
+      hubproto::Value cur{};
+      if (!reg.get_value(b.entity, b.attr, cur) || cur.type != hubproto::ValueType::Bool) {
+        ESP_LOGW(kTag, "button 0x%04x: toggle skipped, state of 0x%04x unknown",
+                 static_cast<unsigned>(button), static_cast<unsigned>(b.entity));
+        return;
+      }
+      const auto v = hubproto::Value::make_bool(!cur.as_bool());
+      disp.send(b.entity, b.attr, v, now, seq);
+      return;
+    }
+    case core::Op::DimUp:
+    case core::Op::DimDown: {
+      hubproto::Value cur{};
+      const std::uint8_t from = reg.get_value(b.entity, b.attr, cur) && cur.type == hubproto::ValueType::U8
+                                    ? cur.as_u8()
+                                    : 127;  // unknown: start in the middle rather than refuse to dim
+      core::DimRamp* slot = &g_ramps[0];
+      for (auto& rr : g_ramps) {
+        if (!rr.running()) { slot = &rr; break; }
+        if (rr.entity() == b.entity) { slot = &rr; break; }
+      }
+      xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+      slot->start(b.entity, b.op == core::Op::DimUp, from, now);
+      xSemaphoreGive(g_btn_mu);
+      return;
+    }
+    case core::Op::None:
+      return;
+  }
+}
+
+// The finger lifted: stop every ramp this remote started. The remote is not on the wire of the
+// ramp, so stopping all of them is right — one hand, one hold.
+void stop_ramps(std::uint16_t /*button*/) {
+  xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+  for (auto& rr : g_ramps) rr.stop();
+  xSemaphoreGive(g_btn_mu);
 }
 
 // "daily" | "weekdays" | "weekends" | comma list of sun,mon,tue,wed,thu,fri,sat.
@@ -2535,6 +3122,22 @@ int cmd_identify(int argc, char** argv) {
   return 0;
 }
 
+// group                                    list
+// group <name> on|off|toggle               switch the whole group
+// group add <name> <id_or_name> …          create or replace
+// group del <name>
+int cmd_group(int argc, char** argv) {
+  static EXT_RAM_BSS_ATTR char buf[1024];
+  Req r{};
+  r.kind = REQ_GROUP;
+  r.argc = argc;
+  r.argv = argv;
+  r.out = buf;
+  r.out_cap = sizeof(buf);
+  printf(submit(r) ? "%s" : "timeout\n", buf);
+  return 0;
+}
+
 // scene                                   list
 // scene <name>                            apply
 // scene add <name> <id> <attr> <value> …  create or replace (one or more triples)
@@ -2543,6 +3146,18 @@ int cmd_scene(int argc, char** argv) {
   static EXT_RAM_BSS_ATTR char buf[1024];
   Req r{};
   r.kind = REQ_SCENE;
+  r.argc = argc;
+  r.argv = argv;
+  r.out = buf;
+  r.out_cap = sizeof(buf);
+  printf(submit(r) ? "%s" : "timeout\n", buf);
+  return 0;
+}
+
+int cmd_button(int argc, char** argv) {
+  static EXT_RAM_BSS_ATTR char buf[1024];
+  Req r{};
+  r.kind = REQ_BUTTON;
   r.argc = argc;
   r.argv = argv;
   r.out = buf;
@@ -3276,6 +3891,11 @@ void start_console() {
   reg_cmd("loc", "loc [<lat> <lon> | clear] - the hub's location, for sunrise/sunset", &cmd_loc);
   reg_cmd("sun", "today's sunrise and sunset", &cmd_sun);
   reg_cmd("scene", "scene [<name> | add <name> <id> <attr> <value> ... | del <name>] - named groups of actions", &cmd_scene);
+  reg_cmd("group", "group [<name> on|off|toggle | add <name> <id_or_name> ... | del <name>] - devices switched as one", &cmd_group);
+  reg_cmd("button",
+          "button [<id_or_name> <gesture> <on|off|toggle|dim_up|dim_down|scene <name>|none> | "
+          "<id_or_name> bind <target> | <id_or_name> unbind] - what a remote's keys do",
+          &cmd_button);
   reg_cmd("cancel", "cancel <n> - cancel a pending timer", &cmd_cancel);
   reg_cmd("at", "at [<YYYY-MM-DD>] <HH:MM> <on|off|toggle> <id> [daily|weekdays|weekends|mon,tue,..] - local-time action, recurring or once on a date", &cmd_at);
   reg_cmd("schedules", "list recurring time-of-day schedules", &cmd_schedules);
@@ -3502,6 +4122,21 @@ struct AppSource {
   std::size_t n_timers = 0;
   std::uint8_t scene_slots[8] = {};
   std::size_t n_scenes = 0;
+  // The button table is written by the UART task the moment a remote sends a code it has not
+  // sent before. A snapshot is built over many calls from the encoder, so it takes its own
+  // copy under the lock rather than reading the live table while it is being changed: a slot
+  // caught halfway through being claimed reads as entity 0, which would go out on the wire.
+  //
+  // The copy is one shared buffer, NOT a member on the stack: AppSource is a local in the
+  // main loop, whose task has an 8 KB stack, and 832 bytes of button table overflowed it the
+  // first time a remote taught the hub a key — the press made the table dirty, the dirty
+  // table forced a resync, the resync built a snapshot, and the hub panicked. Only the main
+  // loop ever builds a snapshot, one at a time, so a single buffer is enough.
+  inline static Buttons buttons{};
+  std::uint8_t button_slots[Buttons::kMaxButtons] = {};
+  std::size_t n_buttons = 0;
+  std::uint8_t group_slots[Groups::kMaxGroups] = {};
+  std::size_t n_groups = 0;
 
   AppSource(const Registry& r, const Rules& ru, const Schedules& sc, const core::TimerTable<8>& tm,
             const Scenes& scn, const core::RadioCoordinator<Registry>& co, std::uint32_t t)
@@ -3517,6 +4152,19 @@ struct AppSource {
     for (std::uint8_t i = 0; i < 8; ++i) if (sched.get(i) != nullptr) sched_slots[n_sched++] = i;
     for (std::uint8_t i = 0; i < 8; ++i) if (timers.get(i) != nullptr) timer_slots[n_timers++] = i;
     for (std::uint8_t i = 0; i < 8; ++i) if (scenes.get(i) != nullptr) scene_slots[n_scenes++] = i;
+    if (g_groups != nullptr) {
+      for (std::size_t i = 0; i < Groups::kMaxGroups; ++i) {
+        if (g_groups->get(i) != nullptr) group_slots[n_groups++] = static_cast<std::uint8_t>(i);
+      }
+    }
+    if (g_buttons != nullptr && g_btn_mu != nullptr) {
+      xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+      buttons = *g_buttons;
+      xSemaphoreGive(g_btn_mu);
+      for (std::uint8_t i = 0; i < Buttons::kMaxButtons; ++i) {
+        if (buttons.get(i) != nullptr) button_slots[n_buttons++] = i;
+      }
+    }
   }
 
   std::size_t count(core::app::Section s) const {
@@ -3527,6 +4175,8 @@ struct AppSource {
       case core::app::Section::Schedules: return n_sched;
       case core::app::Section::Timers: return n_timers;
       case core::app::Section::Scenes: return n_scenes;
+      case core::app::Section::Buttons: return n_buttons;
+      case core::app::Section::Groups: return n_groups;
     }
     return 0;
   }
@@ -3559,6 +4209,14 @@ struct AppSource {
       }
       case core::app::Section::Scenes:
         core::app::write_scene(w, *scenes.get(scene_slots[i]));
+        break;
+      case core::app::Section::Buttons: {
+        const auto* b = buttons.get(button_slots[i]);
+        core::app::write_button(w, *b, bind_is_pending(b->entity_id), &snapshot_scene_name);
+        break;
+      }
+      case core::app::Section::Groups:
+        core::app::write_group(w, *g_groups->get(group_slots[i]));
         break;
     }
   }
@@ -3608,6 +4266,23 @@ struct AppSource {
       core::app::write_scene(w, *scenes.get(scene_slots[i]));
       mix(big, w.size());
     }
+    for (std::size_t i = 0; i < n_buttons; ++i) {
+      core::JsonWriter w(big, sizeof(big));
+      const auto* b = buttons.get(button_slots[i]);
+      core::app::write_button(w, *b, bind_is_pending(b->entity_id), &snapshot_scene_name);
+      mix(big, w.size());
+    }
+    for (std::size_t i = 0; i < n_groups; ++i) {
+      // A group is structure: its name, room, visibility and members all change what a client
+      // draws, so any of them has to bring a fresh snapshot.
+      const auto* g = g_groups->get(group_slots[i]);
+      mix(&g->id, sizeof(g->id));
+      mix(g->name, std::strlen(g->name));
+      mix(g->room, std::strlen(g->room));
+      const std::uint8_t vis = g->visible ? 1u : 0u;
+      mix(&vis, 1);
+      mix(g->members, sizeof(g->members[0]) * g->count);
+    }
     for (std::size_t i = 0; i < n_timers; ++i) {  // no left_s: it changes every second
       const auto* tm = timers.get(timer_slots[i]);
       mix(&tm->entity_id, sizeof(tm->entity_id));
@@ -3617,6 +4292,14 @@ struct AppSource {
     return h;
   }
 };
+
+// AppSource is a local in the main loop, and that task has an 8 KB stack. Growth here is
+// paid in stack, and the overflow it causes shows up as a panic on the rig rather than as a
+// compile error — which is how an 832-byte button table got in. Keep large tables out: hold
+// them in one shared buffer, as `buttons` above does.
+static_assert(sizeof(AppSource) <= 1024,
+              "AppSource lives on the main task's stack — keep big tables out of it");
+
 
 // Send the snapshot (in parts) to one client, or to all (fd < 0). Main loop only: the
 // buffer is shared.
@@ -3728,6 +4411,20 @@ void forget_matter_entities(const std::uint16_t* ids, std::size_t n) {
       readings_forget(ids[i]);
     }
     xSemaphoreGiveRecursive(g_rec_mu);
+  }
+  if (g_buttons != nullptr && g_btn_mu != nullptr) {
+    bool dropped = false;
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+    for (std::size_t i = 0; i < n; ++i) {
+      dropped = g_buttons->forget(ids[i]) || g_buttons->forget_target(ids[i]) || dropped;
+    }
+    xSemaphoreGive(g_btn_mu);
+    if (dropped) persist_buttons(*g_buttons);
+  }
+  {
+    bool groups_changed = false;
+    for (std::size_t i = 0; i < n; ++i) groups_changed = forget_device_in_groups(ids[i]) || groups_changed;
+    if (groups_changed) persist_groups(*g_groups);
   }
   persist_desired();
   if (names_changed) persist_names(g_reg->names());
@@ -4137,6 +4834,89 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
         persist_presence();
       }
     }
+  } else if (!std::strcmp(op, "button.set") || !std::strcmp(op, "button.clear")) {
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+    o = op[7] == 's' ? core::app::button_set(reg, *g_buttons, scenes, *g_groups, reader, m.args)
+                     : core::app::button_clear(reg, *g_buttons, reader, m.args);
+    xSemaphoreGive(g_btn_mu);
+    if (o.ok) persist_buttons(*g_buttons);
+    if (sweep_orphan_groups()) persist_groups(*g_groups);
+  } else if (!std::strcmp(op, "button.learn")) {
+    std::uint16_t who = 0;
+    o = core::app::button_learn(reg, reader, m.args, who);
+    if (o.ok) {
+      xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+      ButtonRuntime* rt = button_runtime(who);
+      if (rt != nullptr) {
+        rt->learn_until = static_cast<std::uint32_t>(esp_timer_get_time() / 1000) + kButtonLearnMs;
+      }
+      xSemaphoreGive(g_btn_mu);
+      if (rt == nullptr) o = Outcome::fail(Err::TableFull, "no room for more buttons");
+    }
+  } else if (!std::strcmp(op, "button.bind") || !std::strcmp(op, "button.unbind")) {
+    const bool bind = std::strcmp(op, "button.bind") == 0;
+    std::int64_t e = 0, t64 = 0;
+    const bool have_e = reader.get_i64(reader.find(m.args, "entity"), e);
+    reader.get_i64(reader.find(m.args, "target"), t64);
+    std::uint16_t target = static_cast<std::uint16_t>(t64);
+    std::uint16_t was_bound = 0;
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+    if (have_e) {
+      // The device it was bound to has to be read before the table forgets it: an unbind
+      // needs it as the pair to undo, and a re-bind to a different device has to take the old
+      // binding off the chip — a Zigbee binding table holds several destinations, so leaving
+      // it would make the remote switch a device the person thinks they detached.
+      const auto* was = g_buttons->find(static_cast<std::uint16_t>(e));
+      was_bound = was != nullptr ? was->bound_to : 0;
+      if (!bind) target = was_bound;
+    }
+    o = bind ? core::app::button_bind(reg, *g_buttons, reader, m.args)
+             : core::app::button_unbind(reg, *g_buttons, reader, m.args);
+    xSemaphoreGive(g_btn_mu);
+    if (o.ok) {
+      persist_buttons(*g_buttons);
+      if (bind && was_bound != 0 && was_bound != target) {
+        send_bind(bus, static_cast<std::uint16_t>(e), was_bound, false);
+      }
+      // A remote that was not bound needs no message: there is nothing on the chip to undo.
+      if (have_e && target != 0) {
+        send_bind(bus, static_cast<std::uint16_t>(e), target, bind);
+      }
+    }
+  } else if (!std::strcmp(op, "group.put")) {
+    std::uint8_t gid = 0;
+    o = core::app::group_put(reg, *g_groups, reader, m.args, gid);
+    if (o.ok) persist_groups(*g_groups);
+    // The app makes an invisible group and then asks for it to be put on a key; if that second
+    // request is refused, nothing can ever see or delete the group it left behind. The group
+    // this request has just made is spared: no key points at it yet, and sweeping it here would
+    // delete it before the app could even read its id.
+    if (sweep_orphan_groups(o.ok ? gid : 0)) persist_groups(*g_groups);
+  } else if (!std::strcmp(op, "group.del")) {
+    o = core::app::group_del(*g_groups, reader, m.args, [&](std::uint8_t id) {
+      if (g_buttons == nullptr || g_btn_mu == nullptr) return false;
+      xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+      const bool used = g_buttons->uses_group(id);
+      xSemaphoreGive(g_btn_mu);
+      return used;  // group ids are reused: that key would switch the next group made
+    });
+    if (o.ok) persist_groups(*g_groups);
+  } else if (!std::strcmp(op, "group.apply")) {
+    o = core::app::group_apply(
+        reg, *g_groups, reader, m.args,
+        [&](std::uint16_t e, bool& on) {
+          hubproto::Value v{};
+          if (!reg.get_value(e, core::app::kOnOffAttr, v) || v.type != hubproto::ValueType::Bool) {
+            return false;
+          }
+          on = v.raw[0] != 0;
+          return true;
+        },
+        [&](std::uint16_t e, std::uint8_t a, const hubproto::Value& v) {
+          CmdSrcScope src(core::CmdSource::App);
+          std::uint16_t seq = 0;
+          return disp.send(e, a, v, now, seq);
+        });
   } else if (!std::strcmp(op, "scene.put")) {
     o = scene_put(reg, scenes, reader, m.args);
     if (o.ok) persist_scenes(scenes);
@@ -4151,6 +4931,12 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
       for (std::size_t i = 0; i < rules.rule_count(); ++i) {
         const auto* ru = rules.rule_at(i);
         if (ru->action_entity == core::kSceneTarget && ru->action_attr == id) return true;
+      }
+      if (g_buttons != nullptr && g_btn_mu != nullptr) {
+        xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+        const bool on_a_button = g_buttons->uses_scene(id);
+        xSemaphoreGive(g_btn_mu);
+        if (on_a_button) return true;  // scene ids are reused: a button would run another scene
       }
       return false;
     });
@@ -4556,6 +5342,10 @@ void persist_webplain(bool on) {
 constexpr const char* kFactoryResetKeys[] = {
     "rules", "ent_names", "schedules", "timers", "scenes", "desired",
     kWebTokenKey, kWebPlainKey, "relay_url", "relay_sec", "location",
+    // Everything else a person put into this hub. A factory reset that leaves the remotes'
+    // functions, the rooms, the groups and the phones behind hands the next owner the last
+    // one's home.
+    "groups", "buttons", "ent_rooms", "presence",
 };
 
 void factory_reset() {
@@ -4777,6 +5567,12 @@ void setup_token_request(const char* token, std::uint32_t now) {
   g_new_token.pending = true;
 }
 
+// Defined with the BOOT button below: the physical yes a BLE pairing needs before the hub
+// hands over the token.
+bool ble_confirm_take(std::uint32_t now, std::uint32_t gen);
+void ble_confirm_pend(std::uint32_t now, std::uint32_t gen);
+void ble_confirm_abandon(std::uint32_t now);
+
 void setup_ap_set(bool up) {
   const char* code = setup_code();
   if (up) {
@@ -4867,6 +5663,15 @@ void setup_ap_set(bool up) {
       char existing[core::app::kMaxToken + 1] = {};
       const bool has_existing = restore_webtoken(existing, sizeof(existing));
       const char* active_tok = has_existing ? existing : ntok;
+      // Every apply waits for the person at the hub, whether the hub has a token to give back
+      // or is blank. A blank hub has nothing to disclose, but it has itself to give away:
+      // whoever sets its token and its network owns it from then on.
+      const std::uint32_t gen = ble_setup::apply_gen();
+      if (!ble_confirm_take(now, gen)) {
+        ble_confirm_pend(now, gen);
+        std::memset(existing, 0, sizeof(existing));
+        return;
+      }
       if (!has_existing) {
         setup_token_request(ntok, now);
       } else {
@@ -4899,6 +5704,7 @@ void setup_ap_set(bool up) {
       g_setup_policy.force(false);
     };
     bcb.on_abort = []() { g_setup_force = 2; };
+    bcb.on_disconnect = []() { ble_confirm_abandon(now_ms(nullptr)); };
     ble_setup::set_callbacks(bcb);
     ble_setup::start();
     ESP_LOGW(kTag, "setup: access point %s is open (the code is on the label; `setup` shows it)", ssid);
@@ -4944,6 +5750,62 @@ void setup_service(std::uint32_t now) {
 // 5-second hold we set g_setup_force = 1, exactly what the console `setup on` command does.
 // After the hold the button must be released before it can fire again; cross-session state
 // sits in the state machine, not in globals.
+// Whether a person at the hub said yes to a pairing. The rules — the press must come after
+// the request, it answers one request for one connection, and two at once are both refused —
+// live in core::BleConfirm, where they are host-tested: this path cannot be exercised without
+// a phone and a finger on the button, so the rules are proven off the hardware instead.
+//
+// Whether the link is still up and encrypted stays here: that needs the radio.
+inline constexpr std::uint32_t kBleConfirmWindowMs = 60'000;
+core::BleConfirm g_ble_confirm{kBleConfirmWindowMs};
+portMUX_TYPE g_ble_confirm_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/** A short press on the BOOT button. Called from the button task. */
+void ble_confirm_tap(std::uint32_t now) {
+  taskENTER_CRITICAL(&g_ble_confirm_mux);
+  g_ble_confirm.tap(now);
+  taskEXIT_CRITICAL(&g_ble_confirm_mux);
+}
+
+/** Whether this request is the one that press answered. Spends the answer. */
+bool ble_confirm_take(std::uint32_t now, std::uint32_t gen) {
+  taskENTER_CRITICAL(&g_ble_confirm_mux);
+  const bool ok = g_ble_confirm.take(now, gen);
+  taskEXIT_CRITICAL(&g_ble_confirm_mux);
+  return ok && ble_setup::conn_live(gen);  // the radio's half of the question
+}
+
+/** The phone that asked has gone away. Its request goes with it, and nothing is approved
+ *  until it would have expired: the person it told to press the button may still be on the
+ *  way, and that press must not land on somebody who took its place. */
+void ble_confirm_abandon(std::uint32_t now) {
+  taskENTER_CRITICAL(&g_ble_confirm_mux);
+  g_ble_confirm.abandon(now);
+  taskEXIT_CRITICAL(&g_ble_confirm_mux);
+}
+
+/** Hold the request and ask for the press. */
+void ble_confirm_pend(std::uint32_t now, std::uint32_t gen) {
+  taskENTER_CRITICAL(&g_ble_confirm_mux);
+  const auto verdict = g_ble_confirm.pend(now, gen);
+  taskEXIT_CRITICAL(&g_ble_confirm_mux);
+  if (verdict == core::BleConfirm::Pend::Conflict) {
+    ESP_LOGW(kTag, "ble_setup: two pairings at once — refusing both");
+    ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,
+                                   "another phone is pairing with this hub; try again");
+    return;
+  }
+  if (verdict == core::BleConfirm::Pend::Interrupted) {
+    ESP_LOGW(kTag, "ble_setup: a pairing was interrupted — nothing is approved for a minute");
+    ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,
+                                   "a pairing was interrupted; wait a minute and start again");
+    return;
+  }
+  ESP_LOGW(kTag, "ble_setup: holding the request until someone presses the button on the hub");
+  ble_setup::notify_apply_status(core::app::ble::ApplyStage::Failed, nullptr, nullptr,
+                                 "press the button on the hub, then try again");
+}
+
 inline constexpr gpio_num_t kSetupButtonGpio = GPIO_NUM_0;
 inline constexpr std::uint32_t kSetupButtonPollMs = 50;      // 20 Hz
 inline constexpr std::uint32_t kSetupButtonHoldMs = 5000;    // 5 s
@@ -4959,12 +5821,16 @@ void setup_button_task(void*) {
   gpio_config(&cfg);
   core::ButtonHold hold(kSetupButtonHoldMs / kSetupButtonPollMs,
                         kSetupButtonDebounceMs / kSetupButtonPollMs);
+  // Shorter than 1.5 s is a tap: the person's yes to a pairing. Longer is the hold above,
+  // and ButtonTap is built so that one can never be read as the other.
+  core::ButtonTap tap(1500 / kSetupButtonPollMs, kSetupButtonDebounceMs / kSetupButtonPollMs);
   // No ESP_LOG* from this task — ESP_LOGW goes through newlib's vfprintf, which at Matter-build
   // call depth needs 4+ KB of stack and overflows (reboot loop each time the fire path ran).
   // The main loop logs in setup_service() when it picks up g_setup_force.
   while (true) {
     const bool pressed = gpio_get_level(kSetupButtonGpio) == 0;  // pulled up, active-low
     if (hold.tick(pressed)) g_setup_force = 1;
+    if (tap.tick(pressed)) ble_confirm_tap(now_ms(nullptr));
     vTaskDelay(pdMS_TO_TICKS(kSetupButtonPollMs));
   }
 }
@@ -5290,6 +6156,7 @@ extern "C" void app_main(void) {
   g_bus = &bus;
 
   static EXT_RAM_BSS_ATTR core::RadioCoordinator<Registry> coord(bus, reg);
+  g_coord = &coord;
   // A chip that starts a fresh declaration cycle drops its entities. The clients
   // show the list of devices, so they have to hear about the ones that went.
   coord.on_removed(&app_on_entity_gone, nullptr);
@@ -5374,6 +6241,26 @@ extern "C" void app_main(void) {
   restore_scenes(scene_store);
   g_scenes = &scene_store;
   g_scene_q = xQueueCreate(8, sizeof(std::uint8_t));
+  static EXT_RAM_BSS_ATTR Groups group_store;
+  g_groups = &group_store;
+  restore_groups(group_store);
+  g_group_q = xQueueCreate(8, sizeof(std::uint16_t));
+
+  // Remote controls: what each press does (`button`).
+  static EXT_RAM_BSS_ATTR Buttons button_map;
+  g_btn_mu = xSemaphoreCreateMutex();
+  g_btn_q = xQueueCreate(8, sizeof(ButtonFire));
+  restore_buttons(button_map);
+  g_buttons = &button_map;
+  // The two blobs can part company: groups lost or corrupt while the keys pointing at them
+  // survive. Without a floor the next group takes id 1 and that key starts switching a group
+  // its owner never chose, so no id a key still references is handed out again.
+  for (unsigned id = 255; id >= 1; --id) {
+    if (button_map.uses_group(static_cast<std::uint8_t>(id))) {
+      group_store.bump_last_id(static_cast<std::uint8_t>(id));
+      break;
+    }
+  }
   rules.set_action_hook(&rule_action_hook, nullptr);
   rules.set_fire_hook(&rule_fire_hook, nullptr);
   rules.set_sun(&sun_cb, nullptr);
@@ -5513,6 +6400,23 @@ extern "C" void app_main(void) {
       xSemaphoreTakeRecursive(g_rec_mu, portMAX_DELAY);
       if (reconciler.desired().clear_entity(u.entity) > 0) reconciler.note_dirty();
       xSemaphoreGiveRecursive(g_rec_mu);
+      // A remote that was explicitly unpaired has no functions any more. Deliberately here
+      // and not on g_gone_q: that queue also fires when a chip reboots, and a remote must not
+      // lose what it was taught every time the Zigbee chip restarts.
+      if (g_buttons != nullptr && g_btn_mu != nullptr) {
+        xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+        // Both directions: the remote itself is gone, and so is any gesture of another remote
+        // that pointed at it (entity ids are recycled).
+        const bool had = g_buttons->forget(u.entity) | g_buttons->forget_target(u.entity);
+        xSemaphoreGive(g_btn_mu);
+        if (had) {
+          bind_pending_forget(u.entity);
+          persist_buttons(*g_buttons);
+          // No resync flag: `buttons` is part of the snapshot's fingerprint, so the clients
+          // are sent a fresh snapshot on the next pass by themselves.
+        }
+      }
+      if (forget_device_in_groups(u.entity)) persist_groups(*g_groups);
       ESP_LOGI(kTag, "unpair 0x%04x done: told the Matter chip to drop its bridged endpoint",
                static_cast<unsigned>(u.entity));
       u.used = false;
@@ -5609,6 +6513,86 @@ extern "C" void app_main(void) {
     wasm_host::poll_timers(t);
 #endif
 
+    // A key nobody had pressed before: the table changed on the UART task, so the flash write
+    // (and with it the clients' resync, through the snapshot fingerprint) happens here.
+    if (g_buttons_dirty && g_buttons != nullptr && g_btn_mu != nullptr) {
+      xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+      g_buttons_dirty = false;
+      xSemaphoreGive(g_btn_mu);
+      persist_buttons(*g_buttons);
+    }
+
+    // Remote controls: run the gesture the UART task resolved, give the counters a chance to
+    // decide a press was single after all, and walk any brightness that is being held.
+    if (g_buttons != nullptr && g_btn_mu != nullptr) {
+      ButtonFire bf{};
+      while (g_btn_q != nullptr && xQueueReceive(g_btn_q, &bf, 0) == pdTRUE) {
+        if (bf.gesture == 0xFF) {
+          stop_ramps(bf.entity);
+        } else {
+          run_gesture(bus, disp, reg, t, bf.entity, static_cast<core::Gesture>(bf.gesture));
+        }
+      }
+      // A remote that comes back (re-paired, or its chip rebooted) has an empty binding table
+      // on the chip, while the hub still remembers the binding. Send it again, once, as soon
+      // as the entity is in the registry; the chip holds it until the remote next wakes up.
+      for (std::uint8_t i = 0; i < Buttons::kMaxButtons; ++i) {
+        // Read the row and the runtime together under the lock: the UART task can claim a
+        // slot between the two, and a half-claimed slot reads as entity 0.
+        std::uint16_t ent = 0;
+        std::uint16_t bound = 0;
+        bool armed = false;
+        ButtonRuntime* rt = nullptr;
+        xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+        const auto* b = g_buttons->get(i);
+        if (b != nullptr && b->bound_to != 0) {
+          ent = b->entity_id;
+          bound = b->bound_to;
+          rt = button_runtime(ent);
+          if (rt != nullptr) armed = rt->armed;
+        }
+        const bool present = ent != 0 && reg.find(ent) != nullptr;
+        if (rt != nullptr && !present) rt->armed = false;
+        xSemaphoreGive(g_btn_mu);
+
+        if (ent == 0 || rt == nullptr || !present || armed) continue;
+        send_bind(bus, ent, bound, true, /*rearm=*/true);
+        ESP_LOGI(kTag, "remote 0x%04x is back: told the chip to bind it to 0x%04x again",
+                 static_cast<unsigned>(ent), static_cast<unsigned>(bound));
+      }
+
+      std::uint16_t ramp_ent[2] = {};
+      std::uint8_t ramp_level[2] = {};
+      int ramps = 0;
+      xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+      for (auto& rt : g_btn_rt) {
+        if (rt.entity == 0) continue;
+        const auto out = rt.press.on_tick(t);
+        if (!out.fire) continue;
+        ButtonFire f{rt.entity, out.release ? static_cast<std::uint8_t>(0xFF)
+                                            : static_cast<std::uint8_t>(out.gesture)};
+        if (g_btn_q != nullptr) xQueueSend(g_btn_q, &f, 0);
+      }
+      for (auto& rr : g_ramps) {
+        // The entity has to be read before the step: the step that reaches the end of the
+        // range also ends the ramp, and an ended ramp reports no entity.
+        const std::uint16_t who = rr.entity();
+        const auto st = rr.tick(t);
+        if (st.send && who != 0 && ramps < 2) {
+          ramp_ent[ramps] = who;
+          ramp_level[ramps] = st.level;
+          ++ramps;
+        }
+      }
+      xSemaphoreGive(g_btn_mu);
+      for (int i = 0; i < ramps; ++i) {
+        CmdSrcScope src(core::CmdSource::Button);
+        std::uint16_t seq = 0;
+        disp.send(ramp_ent[i], hubproto::attr::kBrightness,
+                  hubproto::Value::make_u8(ramp_level[i]), t, seq);
+      }
+    }
+
     // Fire due timers.
     struct TimerFireContext {
       Dispatcher*   disp;
@@ -5655,6 +6639,16 @@ extern "C" void app_main(void) {
       std::uint8_t scene_id = 0;
       for (int n = 0; n < 4 && xQueueReceive(g_scene_q, &scene_id, 0) == pdTRUE; ++n) {
         run_scene(disp, reg, scene_id, t, "rule");
+      }
+    }
+
+    // Groups a remote's key asked for (queued in the UART task, for the same reason).
+    {
+      std::uint16_t word = 0;
+      for (int n = 0; n < 4 && xQueueReceive(g_group_q, &word, 0) == pdTRUE; ++n) {
+        CmdSrcScope src(core::CmdSource::Button);
+        run_group(disp, reg, static_cast<std::uint8_t>(word & 0xFF),
+                  static_cast<core::GroupOp>(word >> 8), t, "button");
       }
     }
 
@@ -6354,6 +7348,238 @@ extern "C" void app_main(void) {
         case REQ_INJECT:
           handle_inject(bus, r);
           break;
+        case REQ_BUTTON: {
+          // The console builds the same JSON the app sends and hands it to the same
+          // validators, so it cannot be laxer than the app — a remote set up from the
+          // console behaves exactly like one set up from a phone.
+          const int argc = r->argc;
+          char** argv = r->argv;
+          auto say = [&](const char* fmt, auto... a) { std::snprintf(r->out, r->out_cap, fmt, a...); };
+          if (g_buttons == nullptr) { say("no button table\n"); break; }
+          if (argc == 1) {  // list
+            std::size_t off = 0;
+            xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+            for (std::uint8_t i = 0; i < Buttons::kMaxButtons && off < r->out_cap; ++i) {
+              const auto* b = g_buttons->get(i);
+              if (b == nullptr) continue;
+              const char* nm = reg.name_of(b->entity_id);
+              off += static_cast<std::size_t>(std::snprintf(
+                  r->out + off, r->out_cap - off, "%s (0x%04x)",
+                  nm != nullptr ? nm : "?", static_cast<unsigned>(b->entity_id)));
+              if (b->bound_to != 0 && off < r->out_cap) {
+                off += static_cast<std::size_t>(std::snprintf(
+                    r->out + off, r->out_cap - off, " -> bound to 0x%04x%s",
+                    static_cast<unsigned>(b->bound_to),
+                    bind_is_pending(b->entity_id) ? " (waiting for a press)" : ""));
+              }
+              for (std::uint8_t g = 0; g < core::kGestures && off < r->out_cap; ++g) {
+                const auto& bind = b->gestures[g];
+                if (bind.op == core::Op::None) continue;
+                off += static_cast<std::size_t>(std::snprintf(
+                    r->out + off, r->out_cap - off, " %s=",
+                    core::gesture_name(static_cast<core::Gesture>(g))));
+                if (bind.op == core::Op::Scene) {
+                  const char* sn = snapshot_scene_name(bind.attr);
+                  off += static_cast<std::size_t>(std::snprintf(r->out + off, r->out_cap - off,
+                                                                "scene:%s", sn != nullptr ? sn : "?"));
+                } else {
+                  off += static_cast<std::size_t>(std::snprintf(
+                      r->out + off, r->out_cap - off, "%s:0x%04x",
+                      core::app::button_op_name(bind.op), static_cast<unsigned>(bind.entity)));
+                }
+              }
+              // The keys the hub has heard but has no function for yet. Zigbee does not say
+              // what keys a remote has, so this list IS how a person finds out — and how
+              // they tell one key from another: press it and watch which name appears.
+              for (std::uint8_t g = 0; g < core::kGestures && off < r->out_cap; ++g) {
+                const auto gs = static_cast<core::Gesture>(g);
+                if (b->gestures[g].op != core::Op::None) continue;
+                if ((b->seen & core::seen_bit(core::event_of(gs))) == 0) continue;
+                off += static_cast<std::size_t>(std::snprintf(
+                    r->out + off, r->out_cap - off, " %s=-", core::gesture_name(gs)));
+              }
+              if (off < r->out_cap) {
+                off += static_cast<std::size_t>(std::snprintf(r->out + off, r->out_cap - off, "\n"));
+              }
+            }
+            xSemaphoreGive(g_btn_mu);
+            if (off == 0) say("no remotes yet — press a key on one\n");
+            break;
+          }
+          std::uint16_t bid = 0;
+          if (!reg.resolve(argv[1], bid)) { say("no such device: %s\n", argv[1]); break; }
+          char json[192];
+          if (argc == 3 && std::strcmp(argv[2], "unbind") == 0) {
+            std::snprintf(json, sizeof(json), "{\"entity\":%u}", static_cast<unsigned>(bid));
+          } else if (argc == 4 && std::strcmp(argv[2], "bind") == 0) {
+            std::uint16_t tid = 0;
+            if (!reg.resolve(argv[3], tid)) { say("no such device: %s\n", argv[3]); break; }
+            std::snprintf(json, sizeof(json), "{\"entity\":%u,\"target\":%u}",
+                          static_cast<unsigned>(bid), static_cast<unsigned>(tid));
+          } else if (argc >= 4) {
+            // button <remote> <gesture> <function...>
+            const char* fn = argv[3];
+            std::uint16_t tid = 0;
+            if (std::strcmp(fn, "scene") == 0) {
+              if (argc != 5) { say("usage: button <id_or_name> <gesture> scene <name>\n"); break; }
+              std::snprintf(json, sizeof(json),
+                            "{\"entity\":%u,\"gesture\":\"%s\",\"op\":\"scene\",\"scene\":\"%s\"}",
+                            static_cast<unsigned>(bid), argv[2], argv[4]);
+            } else if (std::strcmp(fn, "none") == 0) {
+              std::snprintf(json, sizeof(json), "{\"entity\":%u,\"gesture\":\"%s\",\"op\":\"none\"}",
+                            static_cast<unsigned>(bid), argv[2]);
+            } else if (argc == 5 && !reg.resolve(argv[4], tid)) {
+              say("no such device: %s\n", argv[4]);
+              break;
+            } else if (argc == 5 && (std::strcmp(fn, "on") == 0 || std::strcmp(fn, "off") == 0)) {
+              std::snprintf(json, sizeof(json),
+                            "{\"entity\":%u,\"gesture\":\"%s\",\"op\":\"set\",\"target\":%u,\"value\":%s}",
+                            static_cast<unsigned>(bid), argv[2], static_cast<unsigned>(tid),
+                            std::strcmp(fn, "on") == 0 ? "true" : "false");
+            } else if (argc == 5) {
+              std::snprintf(json, sizeof(json),
+                            "{\"entity\":%u,\"gesture\":\"%s\",\"op\":\"%s\",\"target\":%u}",
+                            static_cast<unsigned>(bid), argv[2], fn, static_cast<unsigned>(tid));
+            } else {
+              say("usage: button <id_or_name> <gesture> <on|off|toggle|dim_up|dim_down> <target>\n");
+              break;
+            }
+          } else {
+            say("usage: button [<id_or_name> <gesture> ... | <id_or_name> bind <target> | "
+                "<id_or_name> unbind]\n");
+            break;
+          }
+
+          char frame[256];
+          std::snprintf(frame, sizeof(frame), "{\"type\":\"req\",\"id\":1,\"op\":\"x\",\"args\":%s}", json);
+          core::BasicJsonReader<192> jr;
+          const auto msg = core::app::decode_client(jr, frame, std::strlen(frame));
+          if (msg.kind != core::app::ClientMsg::Kind::Req) { say("bad arguments\n"); break; }
+          core::app::Outcome oc;
+          std::uint16_t target = 0;
+          const bool is_bind = argc == 4 && std::strcmp(argv[2], "bind") == 0;
+          const bool is_unbind = argc == 3 && std::strcmp(argv[2], "unbind") == 0;
+          std::uint16_t was_bound = 0;
+          xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+          {
+            const auto* was = g_buttons->find(bid);
+            was_bound = was != nullptr ? was->bound_to : 0;
+          }
+          if (is_unbind) {
+            target = was_bound;
+            oc = core::app::button_unbind(reg, *g_buttons, jr, msg.args);
+          } else if (is_bind) {
+            oc = core::app::button_bind(reg, *g_buttons, jr, msg.args);
+            const auto* now_b = g_buttons->find(bid);
+            target = now_b != nullptr ? now_b->bound_to : 0;
+          } else if (std::strcmp(argv[3], "none") == 0) {
+            oc = core::app::button_clear(reg, *g_buttons, jr, msg.args);
+            if (!oc.ok && oc.err == core::app::Err::NotFound) oc = core::app::Outcome::done();
+          } else {
+            oc = core::app::button_set(reg, *g_buttons, scene_store, *g_groups, jr, msg.args);
+          }
+          xSemaphoreGive(g_btn_mu);
+          if (!oc.ok) {
+            say("%s: %s\n", core::app::err_name(oc.err), oc.msg);
+            break;
+          }
+          persist_buttons(*g_buttons);
+          if (is_bind && was_bound != 0 && was_bound != target) send_bind(bus, bid, was_bound, false);
+          if ((is_bind || is_unbind) && target != 0) send_bind(bus, bid, target, is_bind);
+          say("ok\n");
+          break;
+        }
+        case REQ_GROUP: {
+          const int argc = r->argc;
+          char** argv = r->argv;
+          auto say = [&](const char* fmt, auto... a) { std::snprintf(r->out, r->out_cap, fmt, a...); };
+          // Only a group a person made is addressed by name here; one that belongs to a key has
+          // no name, and the console has no business switching it.
+          auto by_name = [&](const char* name) -> const Groups::Group* {
+            for (std::size_t i = 0; i < Groups::kMaxGroups; ++i) {
+              const auto* g = g_groups->get(i);
+              if (g != nullptr && g->visible && std::strcmp(g->name, name) == 0) return g;
+            }
+            return nullptr;
+          };
+          if (argc == 1) {
+            std::size_t off = 0;
+            for (std::size_t i = 0; i < Groups::kMaxGroups && off < r->out_cap; ++i) {
+              const auto* g = g_groups->get(i);
+              if (g == nullptr) continue;
+              off += static_cast<std::size_t>(std::snprintf(
+                  r->out + off, r->out_cap - off, "%s (%u):",
+                  g->visible ? g->name : "(a remote's own)", static_cast<unsigned>(g->id)));
+              for (std::size_t k = 0; k < g->count && off < r->out_cap; ++k) {
+                const char* en = reg.name_of(g->members[k]);
+                if (en != nullptr) {
+                  off += static_cast<std::size_t>(std::snprintf(r->out + off, r->out_cap - off, " %s", en));
+                } else {
+                  off += static_cast<std::size_t>(std::snprintf(r->out + off, r->out_cap - off, " 0x%04x",
+                                                                static_cast<unsigned>(g->members[k])));
+                }
+              }
+              if (off < r->out_cap) off += static_cast<std::size_t>(std::snprintf(r->out + off, r->out_cap - off, "\n"));
+            }
+            if (off == 0) say("no groups\n");
+          } else if (std::strcmp(argv[1], "add") == 0) {
+            if (argc < 4 || argc - 3 > static_cast<int>(Groups::kMaxMembers)) {
+              say("usage: group add <name> <id_or_name> [<id_or_name> ...] (up to %u devices)\n",
+                  static_cast<unsigned>(Groups::kMaxMembers));
+              break;
+            }
+            std::uint16_t members[Groups::kMaxMembers];
+            const std::size_t n = static_cast<std::size_t>(argc - 3);
+            bool good = true;
+            for (std::size_t k = 0; k < n && good; ++k) {
+              if (!reg.resolve(argv[3 + k], members[k]) ||
+                  !core::app::detail::switchable(reg, members[k])) {
+                say("%s: not a device with an on/off switch\n", argv[3 + k]);
+                good = false;
+              }
+            }
+            if (!good) break;
+            const auto* existing = by_name(argv[2]);
+            const int slot = g_groups->put(existing != nullptr ? existing->id : 0, argv[2], true, "",
+                                           members, n);
+            if (slot < 0) say("could not store that group (name, duplicate device, or no room)\n");
+            else {
+              persist_groups(*g_groups);
+              say("group %s: %u device(s), id %u\n", argv[2], static_cast<unsigned>(n),
+                  static_cast<unsigned>(g_groups->id_at(slot)));
+            }
+          } else if (std::strcmp(argv[1], "del") == 0) {
+            if (argc != 3) { say("usage: group del <name>\n"); break; }
+            const auto* g = by_name(argv[2]);
+            bool used = false;
+            if (g != nullptr && g_buttons != nullptr && g_btn_mu != nullptr) {
+              xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+              used = g_buttons->uses_group(g->id);
+              xSemaphoreGive(g_btn_mu);
+            }
+            if (g == nullptr) say("%s: no such group\n", argv[2]);
+            else if (used) say("%s is switched by a remote; clear that key first\n", argv[2]);
+            else {
+              g_groups->remove(g->id);
+              persist_groups(*g_groups);
+              say("deleted group %s\n", argv[2]);
+            }
+          } else if (argc == 3) {
+            const auto* g = by_name(argv[1]);
+            core::GroupOp op{};
+            if (g == nullptr) { say("%s: no such group\n", argv[1]); break; }
+            if (std::strcmp(argv[2], "on") == 0) op = core::GroupOp::On;
+            else if (std::strcmp(argv[2], "off") == 0) op = core::GroupOp::Off;
+            else if (std::strcmp(argv[2], "toggle") == 0) op = core::GroupOp::Toggle;
+            else { say("usage: group <name> on|off|toggle\n"); break; }
+            CmdSrcScope src(core::CmdSource::Console);
+            run_group(disp, reg, g->id, op, t, "console");
+            say("ok\n");
+          } else {
+            say("usage: group [<name> on|off|toggle | add <name> <id_or_name> ... | del <name>]\n");
+          }
+          break;
+        }
         case REQ_SCENE: {
           const int argc = r->argc;
           char** argv = r->argv;
@@ -6397,9 +7623,14 @@ extern "C" void app_main(void) {
                   const auto* ru = rules.rule_at(i);
                   used = used || (ru->action_entity == core::kSceneTarget && ru->action_attr == sc->id);
                 }
+                if (!used && g_buttons != nullptr && g_btn_mu != nullptr) {
+                  xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+                  used = g_buttons->uses_scene(sc->id);  // scene ids are reused
+                  xSemaphoreGive(g_btn_mu);
+                }
               }
               if (sc == nullptr) say("%s: no such scene\n", argv[2]);
-              else if (used) say("%s is used by a schedule, timer or rule; remove that first\n", argv[2]);
+              else if (used) say("%s is used by a schedule, timer, rule or button; remove that first\n", argv[2]);
               else { scene_store.remove(argv[2]); persist_scenes(scene_store); say("deleted scene %s\n", argv[2]); }
             }
           } else if (std::strcmp(argv[1], "add") == 0) {

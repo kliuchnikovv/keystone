@@ -21,6 +21,19 @@ setInterval(() => {
   hub.setValue(0x0102, 0x50, !cur);
 }, 11000);
 
+// A remote, so the setup screen can be driven by hand. It presses its own keys in a loop —
+// the top one, the bottom one, then the top one twice — which is what a person does while
+// setting it up, and it is the only way to see the rows appear and light up without a
+// remote on the desk.
+const REMOTE = 0x0104;
+hub.simulateJoin(REMOTE, 'remote1', 'button');
+const CODES = [5, 6, 2];
+let n = 0;
+setInterval(() => {
+  hub.press(REMOTE, CODES[n % CODES.length]!);
+  n += 1;
+}, 7000);
+
 process.on('SIGINT', () => {
   void hub.close().then(() => process.exit(0));
 });

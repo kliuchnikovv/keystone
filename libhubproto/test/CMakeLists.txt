@@ -14,6 +14,7 @@ add_executable(hubproto_tests
   test_payload_identify.cpp
   test_payload_chip_self.cpp
   test_payload_chip_meta.cpp
+  test_payload_bind.cpp
   test_units.cpp
   test_frame.cpp)
 

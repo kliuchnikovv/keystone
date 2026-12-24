@@ -1,18 +1,7 @@
 // What the client knows about the home, and the pure function that updates it from
 // hub messages. Immutable: every change returns a new object (cheap structural
 // sharing), so it plugs straight into React's useSyncExternalStore.
-import type {
-  Chip,
-  DeviceOtaSession,
-  Entity,
-  HubInfo,
-  MatterEvent,
-  Rule,
-  Scene,
-  Schedule,
-  ServerMessage,
-  Timer,
-} from './messages';
+import type { Button, Chip, DeviceOtaSession, Entity, Group, HubInfo, MatterEvent, Rule, Scene, Schedule, ServerMessage, Timer } from './messages';
 
 export type ConnectionStatus =
   | 'idle' // not started
@@ -40,6 +29,8 @@ export interface HomeState {
   schedules: Schedule[];
   timers: Timer[];
   scenes: Scene[];
+  groups: Group[];
+  buttons: Button[];
   deviceOta: Record<number, DeviceOtaSession>;
   matter: MatterEvent | null;
 }
@@ -56,6 +47,8 @@ export const initialState: HomeState = {
   schedules: [],
   timers: [],
   scenes: [],
+  groups: [],
+  buttons: [],
   deviceOta: {},
   matter: null,
 };
@@ -118,6 +111,8 @@ export function reduce(s: HomeState, m: ServerMessage): HomeState {
         schedules: [...base.schedules, ...(m.schedules ?? [])],
         timers: [...base.timers, ...(m.timers ?? [])],
         scenes: [...base.scenes, ...(m.scenes ?? [])],
+        groups: [...base.groups, ...(m.groups ?? [])],
+        buttons: [...base.buttons, ...(m.buttons ?? []).map(withoutZeroBinding)],
       };
       return (m.last ?? true) ? { ...next, status: 'ready', error: null } : next;
     }
@@ -186,6 +181,14 @@ function sameValue(a: unknown, b: unknown): boolean {
 export function findEntity(s: HomeState, id: number): Entity | undefined {
   return s.entities.find((e) => e.id === id);
 }
+/** The hub writes `bound_to` as an entity id and 0 for "bound to nothing"
+ *  (docs/app-protocol.md §5), while the app asks `bound_to !== null`. Translate at the
+ *  boundary: left as 0 a free remote reads as bound to entity 0, which is no device, so its
+ *  setup screen offers to disconnect it from nothing and never offers to bind it. */
+function withoutZeroBinding(b: Button): Button {
+  return b.bound_to === 0 ? { ...b, bound_to: null } : b;
+}
+
 export function attrValue(s: HomeState, entity: number, attr: number): Entity['attrs'][number]['value'] | undefined {
   return findEntity(s, entity)?.attrs.find((a) => a.id === attr)?.value;
 }
