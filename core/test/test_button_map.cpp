@@ -1,4 +1,6 @@
 // ButtonMap: what each press of a remote does.
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 #include "core/button_map.hpp"

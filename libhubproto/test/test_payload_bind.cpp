@@ -1,5 +1,7 @@
 // BIND (0x68): tell the coordinator to bind a remote straight to a device.
 #include "doctest/doctest.h"
+#include <cstdint>
+
 #include "hubproto/message.hpp"
 #include "hubproto/payload.hpp"
 

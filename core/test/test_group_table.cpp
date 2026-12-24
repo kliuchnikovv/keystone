@@ -1,5 +1,7 @@
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "core/group_table.hpp"

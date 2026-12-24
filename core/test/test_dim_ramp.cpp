@@ -1,4 +1,6 @@
 // DimRamp: brightness steps while a button is held.
+#include <cstdint>
+
 #include "core/dim_ramp.hpp"
 #include "doctest/doctest.h"
 

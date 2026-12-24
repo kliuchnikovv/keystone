@@ -1,5 +1,7 @@
 #include <doctest/doctest.h>
 
+#include <cstdint>
+
 #include "core/ble_confirm.hpp"
 
 using core::BleConfirm;

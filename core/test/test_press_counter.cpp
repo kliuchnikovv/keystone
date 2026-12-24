@@ -1,4 +1,8 @@
 // PressCounter: double and triple press, without slowing a single one down.
+#include <cstdint>
+#include <utility>
+#include <vector>
+
 #include "core/press_counter.hpp"
 #include "doctest/doctest.h"
 
