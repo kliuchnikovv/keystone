@@ -33,7 +33,7 @@
 
 ---
 
-### Задача 1: `core::GroupTable` — таблица групп
+### Task 1: `core::GroupTable` — таблица групп
 
 **Files:**
 - Create: `core/include/core/group_table.hpp`
@@ -95,7 +95,7 @@ git commit -m "feat(core): a table of device groups"
 
 ---
 
-### Задача 2: правило переключения группы
+### Task 2: правило переключения группы
 
 **Files:**
 - Modify: `core/include/core/group_table.hpp` (свободные функции под классом)
@@ -141,7 +141,7 @@ git commit -m "feat(core): which way a group toggles, and who gets the command"
 
 ---
 
-### Задача 3: операции протокола `group.*` и ссылка клавиши на группу
+### Task 3: операции протокола `group.*` и ссылка клавиши на группу
 
 **Files:**
 - Modify: `core/include/core/app_requests.hpp` (рядом со `scene_put`/`scene_del`/`scene_apply`, ~строки 800–880; и `button_set`, строка 360)
@@ -192,7 +192,7 @@ git commit -m "feat(core): group.put, group.del, group.apply, and a key that poi
 
 ---
 
-### Задача 4: группы в снимке и в описании протокола
+### Task 4: группы в снимке и в описании протокола
 
 **Files:**
 - Modify: `core/include/core/app_protocol.hpp` (enum `Section`, строки 1056–1071; `kSections`)
@@ -234,7 +234,7 @@ git commit -m "feat(core): groups in the snapshot, and the protocol written down
 
 ---
 
-### Задача 5: прошивка мозга
+### Task 5: прошивка мозга
 
 **Files:**
 - Modify: `firmware/brain-s3/main/main.cpp`
@@ -267,7 +267,7 @@ git commit -m "feat(brain): groups in the hub — storage, execution, requests, 
 
 ---
 
-### Задача 6: модель приложения и mock-хаб
+### Task 6: модель приложения и mock-хаб
 
 **Files:**
 - Modify: `app/src/protocol/messages.ts` (типы), `app/src/protocol/store.ts` (секция снимка), `app/src/protocol/cache.ts` (кэш состояния)
@@ -319,7 +319,7 @@ git commit -m "feat(app): groups in the client model"
 
 ---
 
-### Задача 7: экраны
+### Task 7: экраны
 
 **Files:**
 - Create: `app/src/ui/GroupSheet.tsx`, `app/src/ui/GroupWidget.tsx`
@@ -365,7 +365,7 @@ git commit -m "feat(app): a group is a tile in the room, and a key can point at 
 
 ---
 
-### Задача 8: записать состояние
+### Task 8: записать состояние
 
 **Files:**
 - Modify: `CLAUDE.md` (запись в § Status), `docs/superpowers/specs/2026-12-24-device-groups-design.md` (статус)
