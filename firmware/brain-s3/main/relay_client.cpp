@@ -44,7 +44,7 @@ constexpr std::uint32_t kHelloTimeoutMs = 5000;
 constexpr int kAuthFailLimit = 5;
 constexpr std::uint32_t kLockoutMs = 60000;
 constexpr const char* kNvs = "keystone";
-constexpr std::size_t kOutQueue = 16;   // frames waiting to go out
+constexpr std::size_t kOutQueue = 32;   // frames waiting to go out (room for 2-3 concurrent clients)
 constexpr int kMaxFlushPerTick = 8;
 constexpr std::uint8_t kMaxSendTries = 3;  // retries per frame before it is given up on
 
@@ -112,6 +112,14 @@ void clear_all() {
   for (auto& c : g_vclients) c = VClient{};
 }
 
+// A frame that could not go out (socket down, or the component refused it) is put back for
+// the next pass instead of vanishing: a dropped frame is a command or a snapshot part the
+// remote client never sees. Retries are bounded, the counter is one slot in the queue item.
+struct OutFrame {
+  char* text;
+  std::uint8_t tries;
+};
+
 // Hand a frame to the outbound queue. Never sends from the WebSocket event handler:
 // the main loop drains the queue in tick(), outside the component's internal lock.
 void tunnel_send(const char* msg, std::size_t len) {
@@ -120,20 +128,13 @@ void tunnel_send(const char* msg, std::size_t len) {
   if (copy == nullptr) return;
   std::memcpy(copy, msg, len);
   copy[len] = '\0';
-  if (xQueueSend(g_out_q, &copy, 0) != pdTRUE) {
+  OutFrame f{copy, 0};
+  if (xQueueSend(g_out_q, &f, 0) != pdTRUE) {
     std::free(copy);
     ++g_dropped;
     ESP_LOGW(kTag, "outbound queue full, dropped a %u B frame", static_cast<unsigned>(len));
   }
 }
-
-// A frame that could not go out (socket down, or the component refused it) is put back for
-// the next pass instead of vanishing: a dropped frame is a command or a snapshot part the
-// remote client never sees. Retries are bounded, the counter is one slot in the queue item.
-struct OutFrame {
-  char* text;
-  std::uint8_t tries;
-};
 
 void flush_out() {
   if (g_out_q == nullptr) return;
@@ -713,7 +714,7 @@ bool start(const char* token, HubInfoFn info) {
   }
 
   if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
-  if (g_in_q == nullptr) g_in_q = xQueueCreate(8, sizeof(Inbound));
+  if (g_in_q == nullptr) g_in_q = xQueueCreate(32, sizeof(Inbound));
   if (g_out_q == nullptr) g_out_q = xQueueCreate(kOutQueue, sizeof(OutFrame));
   if (g_mu == nullptr || g_in_q == nullptr || g_out_q == nullptr) return false;
   drop_out();
