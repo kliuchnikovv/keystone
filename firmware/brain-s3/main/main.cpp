@@ -1186,7 +1186,8 @@ enum ReqKind { REQ_HOME, REQ_GET, REQ_SETONOFF, REQ_TIMER, REQ_TIMERS, REQ_CANCE
                REQ_NAME_SET, REQ_NAME_CLEAR, REQ_NAMES_LIST,
                REQ_ROOM_SET, REQ_ROOM_CLEAR, REQ_ROOMS_LIST,
                REQ_ICON_SET, REQ_ICON_CLEAR, REQ_ICONS_LIST,
-               REQ_RULE, REQ_DESIRED, REQ_SCENE, REQ_INJECT, REQ_DEV_OTA,
+               REQ_RULE, REQ_AUTOS, REQ_AUTO_DEL, REQ_AUTO_ENABLE,
+               REQ_DESIRED, REQ_SCENE, REQ_INJECT, REQ_DEV_OTA,
                REQ_PLUGIN, REQ_BUTTON, REQ_GROUP };
 
 struct Req {
@@ -1418,6 +1419,56 @@ void restore_icons(core::EntityRegistry<>::Icons& icons) {
 // counter is picked up from each blob at load, so a number is never handed out twice
 // even after a reboot.
 core::IdSpace g_auto_ids;
+// True when at least one of the three tables came back from a blob written before
+// automations had numbers. The history gets one milestone for it: events older than
+// that line point at table slots, which have since moved.
+bool g_auto_renumbered = false;
+
+// The version byte of a stored table blob (header: magic u16 | version u8 | …).
+bool blob_is_older_than(const std::uint8_t* blob, std::size_t len, std::uint8_t version) {
+  return len >= 3 && blob[2] < version;
+}
+
+// A number from the one space the three tables share. The console makes automations
+// too, and one that took a number of its own could not be deleted, switched off or
+// shown next to the others.
+template <typename R, typename S, typename T>
+std::uint8_t take_automation_id(const R& rules, const S& sched, const T& timers) {
+  struct Probe { const R* rules; const S* sched; const T* timers; } probe{&rules, &sched, &timers};
+  return g_auto_ids.alloc(
+      [](void* ctx, std::uint8_t id) {
+        auto* p = static_cast<Probe*>(ctx);
+        return p->rules->find_by_id(id) != nullptr || p->sched->find_by_id(id) != nullptr ||
+               p->timers->has_owner(id);
+      },
+      &probe);
+}
+
+// Does any step of any automation switch this group? Group numbers are handed out
+// again, so a group deleted while an automation still points at it would leave that
+// step switching whatever is made next.
+template <typename R, typename S, typename T>
+bool group_used_by_automation(const R& rules, const S& sched, const T& timers, std::uint8_t id) {
+  const auto holds = [&](const core::ActionList& l) {
+    for (std::uint8_t k = 0; k < l.count; ++k) {
+      if (l.items[k].entity == core::kGroupTarget && l.items[k].attr == id) return true;
+    }
+    return false;
+  };
+  for (std::size_t i = 0; i < rules.rule_count(); ++i) {
+    if (holds(rules.rule_at(i)->actions)) return true;
+  }
+  for (std::size_t i = 0; i < S::capacity(); ++i) {
+    const auto* sd = sched.get(i);
+    if (sd != nullptr && holds(sd->actions)) return true;
+  }
+  for (std::size_t i = 0; i < T::capacity(); ++i) {
+    const auto* tm = timers.get(i);
+    if (tm != nullptr && tm->action.entity == core::kGroupTarget && tm->action.attr == id) return true;
+  }
+  return false;
+}
+
 
 EXT_RAM_BSS_ATTR std::uint8_t g_blob[Rules::kMaxSerializedSize];
 static_assert(sizeof(g_blob) >= Timers::kMaxSerializedSize, "the timer blob must fit too");
@@ -1446,6 +1497,7 @@ void restore_timers(Timers& timers, std::uint32_t now_ms, std::uint64_t now_epoc
   std::size_t sz = sizeof(g_blob);
   {
     if (nvs_get_blob(h, "timers", g_blob, &sz) == ESP_OK) {
+      if (blob_is_older_than(g_blob, sz, Timers::kVersion)) g_auto_renumbered = true;
       if (timers.load(g_blob, sz, now_ms, now_epoch_s)) {
         ESP_LOGI(kTag, "restored %u timer(s) from NVS",
                  static_cast<unsigned>(timers.active_count()));
@@ -1477,6 +1529,7 @@ void restore_schedules(Schedules& sched) {
   if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return;
   std::size_t sz = sizeof(g_blob);
   if (nvs_get_blob(h, "schedules", g_blob, &sz) == ESP_OK) {
+    if (blob_is_older_than(g_blob, sz, Schedules::kVersion)) g_auto_renumbered = true;
     if (sched.load(g_blob, sz, &g_auto_ids)) {
       ESP_LOGI(kTag, "restored %u schedule(s) from NVS",
                static_cast<unsigned>(sched.active_count()));
@@ -2177,6 +2230,7 @@ void restore_rules(Rules& rules) {
   if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return;
   std::size_t sz = sizeof(g_blob);
   if (nvs_get_blob(h, "rules", g_blob, &sz) == ESP_OK) {
+    if (blob_is_older_than(g_blob, sz, Rules::kVersion)) g_auto_renumbered = true;
     if (rules.load(g_blob, sz, &g_auto_ids)) {
       ESP_LOGI(kTag, "restored %u rule(s) from NVS", static_cast<unsigned>(rules.rule_count()));
     } else {
@@ -2430,7 +2484,8 @@ const char* kRuleUsage =
     "  e.g. rule add plug power_w > 1500 then plug on_off off\n"
     "       rule add hall occupied == on then lamp on_off on between 18:00-23:00 cooldown 300\n";
 
-void handle_rule(Req* r, const Registry& reg, Rules& rules) {
+void handle_rule(Req* r, const Registry& reg, Rules& rules, Schedules& sched, Timers& timers,
+                 std::uint32_t now) {
   const int argc = r->argc;
   char** argv = r->argv;
   char* out = r->out;
@@ -2459,8 +2514,28 @@ void handle_rule(Req* r, const Registry& reg, Rules& rules) {
         fmt_value(ov, sizeof(ov), ru->operand.type, ru->operand);
       }
       off += static_cast<std::size_t>(std::snprintf(
-          out + off, cap - off, ru->actions.first().entity == core::kSceneTarget ? "  #%u  %s %s %s  ->  %s%s" : "  #%u  %s %s %s  ->  %s = %s",
-          static_cast<unsigned>(i), t, op_str(ru->op), ov, a, av));
+          out + off, cap - off, ru->actions.first().entity == core::kSceneTarget ? "  #%u%s%s%s  %s %s %s  ->  %s%s" : "  #%u%s%s%s  %s %s %s  ->  %s = %s",
+          static_cast<unsigned>(ru->id), ru->name[0] != '\0' ? " " : "", ru->name,
+          ru->enabled ? "" : " (off)", t, op_str(ru->op), ov, a, av));
+      // Steps past the first, each with its own wait.
+      for (std::uint8_t k = 1; k < ru->actions.count && off < cap; ++k) {
+        const core::Action& step = ru->actions.items[k];
+        char st[48], sv[24];
+        if (step.entity == core::kSceneTarget) {
+          const char* sn = scene_name_for(step.entity, step.attr);
+          std::snprintf(st, sizeof(st), "scene %s", sn != nullptr ? sn : "?");
+          sv[0] = '\0';
+        } else {
+          fmt_target(st, sizeof(st), reg, step.entity, step.attr);
+          fmt_value(sv, sizeof(sv), step.value.type, step.value);
+        }
+        if (step.delay_s != 0) {
+          off += static_cast<std::size_t>(std::snprintf(out + off, cap - off, "  then after %us %s %s",
+                                                        static_cast<unsigned>(step.delay_s), st, sv));
+        } else {
+          off += static_cast<std::size_t>(std::snprintf(out + off, cap - off, "  then %s %s", st, sv));
+        }
+      }
       if (ru->window_start != core::kNoWindow && off < cap) {
         char w1[24], w2[24];
         core::format_time_point(ru->window_start, w1, sizeof(w1));
@@ -2486,11 +2561,15 @@ void handle_rule(Req* r, const Registry& reg, Rules& rules) {
   if (std::strcmp(argv[1], "del") == 0 && argc == 3) {
     char* end = nullptr;
     const long n = std::strtol(argv[2], &end, 10);
-    if (end == argv[2] || *end != '\0' || n < 0 || !rules.remove_rule(static_cast<std::size_t>(n))) {
+    if (end == argv[2] || *end != '\0' || n < 1 || n > 0xFF ||
+        !rules.remove_by_id(static_cast<std::uint8_t>(n))) {
       std::snprintf(out, cap, "no such rule: %s\n", argv[2]);
       return;
     }
+    // Its waiting steps go with it, or a deleted rule acts once more.
+    timers.cancel_owner(static_cast<std::uint8_t>(n));
     persist_rules(rules);
+    persist_timers(timers, now);
     std::snprintf(out, cap, "rule #%ld deleted\n", n);
     return;
   }
@@ -2601,12 +2680,13 @@ void handle_rule(Req* r, const Registry& reg, Rules& rules) {
         return;
       }
     }
-    if (!rules.add_rule(ru)) {
+    ru.id = take_automation_id(rules, sched, timers);
+    if (ru.id == 0 || !rules.add_rule(ru)) {
       std::snprintf(out, cap, "rule table full\n");
       return;
     }
     persist_rules(rules);
-    std::snprintf(out, cap, "rule #%u added\n", static_cast<unsigned>(rules.rule_count() - 1));
+    std::snprintf(out, cap, "rule #%u added\n", static_cast<unsigned>(ru.id));
     return;
   }
 
@@ -2855,6 +2935,11 @@ bool runner_send(void* /*ctx*/, const core::Action& a) {
     return true;
   }
   if (a.entity == core::kGroupTarget) {
+    if (g_groups == nullptr || g_groups->find_by_id(a.attr) == nullptr) {
+      ESP_LOGW(kTag, "%s #%u: group %u is gone", g_runner_what.kind,
+               static_cast<unsigned>(g_runner_what.ref), static_cast<unsigned>(a.attr));
+      return false;
+    }
     ev_attr(trigger, a.entity, a.attr, nullptr, 0, g_runner_what.ref);
     queue_group(a.attr, group_op_of(a.value));
     return true;
@@ -3228,7 +3313,7 @@ int cmd_schedules(int /*argc*/, char** /*argv*/) {
 }
 
 int cmd_unschedule(int argc, char** argv) {
-  if (argc < 2) { printf("usage: unschedule <n>\n"); return 1; }
+  if (argc < 2) { printf("usage: unschedule <id>\n"); return 1; }
   char buf[64];
   Req r{};
   r.kind = REQ_UNSCHEDULE;
@@ -3273,11 +3358,34 @@ int cmd_timers(int /*argc*/, char** /*argv*/) {
 }
 
 int cmd_cancel(int argc, char** argv) {
-  if (argc < 2) { printf("usage: cancel <n>\n"); return 1; }
+  if (argc < 2) { printf("usage: cancel <id>\n"); return 1; }
   char buf[64];
   Req r{};
   r.kind = REQ_CANCEL;
   r.idx = static_cast<int>(std::strtol(argv[1], nullptr, 10));
+  r.out = buf;
+  r.out_cap = sizeof(buf);
+  printf(submit(r) ? "%s" : "timeout\n", buf);
+  return 0;
+}
+
+int cmd_automation(int argc, char** argv) {
+  static EXT_RAM_BSS_ATTR char buf[2048];  // only the console task calls this
+  Req r{};
+  if (argc == 1 || std::strcmp(argv[1], "list") == 0) {
+    r.kind = REQ_AUTOS;
+  } else if (argc == 3 && std::strcmp(argv[1], "del") == 0) {
+    r.kind = REQ_AUTO_DEL;
+    r.idx = static_cast<int>(std::strtol(argv[2], nullptr, 10));
+  } else if (argc == 3 && (std::strcmp(argv[1], "on") == 0 || std::strcmp(argv[1], "off") == 0)) {
+    r.kind = REQ_AUTO_ENABLE;
+    r.idx = static_cast<int>(std::strtol(argv[2], nullptr, 10));
+    r.val = std::strcmp(argv[1], "on") == 0;
+  } else {
+    printf("usage: automation [list] | automation del <id> | automation on|off <id>\n"
+           "  new ones are made with `rule add ...`, `at ...` and `in ...`, or from the app\n");
+    return 1;
+  }
   r.out = buf;
   r.out_cap = sizeof(buf);
   printf(submit(r) ? "%s" : "timeout\n", buf);
@@ -4147,7 +4255,7 @@ void start_console() {
           "button [<id_or_name> <gesture> <on|off|toggle|dim_up|dim_down|scene <name>|none> | "
           "<id_or_name> bind <target> | <id_or_name> unbind] - what a remote's keys do",
           &cmd_button);
-  reg_cmd("cancel", "cancel <n> - cancel a pending timer", &cmd_cancel);
+  reg_cmd("cancel", "cancel <id> - cancel a pending timer by its automation number", &cmd_cancel);
   reg_cmd("at", "at [<YYYY-MM-DD>] <HH:MM> <on|off|toggle> <id> [daily|weekdays|weekends|mon,tue,..] - local-time action, recurring or once on a date", &cmd_at);
   reg_cmd("schedules", "list recurring time-of-day schedules", &cmd_schedules);
   reg_cmd("inject", "dev: pretend a device of a type exists (Matter chip only); inject <kind>|set|clear", &cmd_inject);
@@ -4159,7 +4267,7 @@ void start_console() {
 #endif
   reg_cmd("webtoken", "webtoken [<token>|clear] - app protocol secret (shows status without args)", &cmd_webtoken);
   reg_cmd("webplain", "webplain [on|off] - allow plain ws:// next to TLS (development only)", &cmd_webplain);
-  reg_cmd("unschedule", "unschedule <n> - delete a schedule", &cmd_unschedule);
+  reg_cmd("unschedule", "unschedule <id> - delete a schedule by its automation number", &cmd_unschedule);
   reg_cmd("chips", "list known co-processor chips + traffic", &cmd_chips);
   reg_cmd("chip_reset", "chip_reset <zigbee|thread|1|2> - pulse hardware EN/RST line of a C6", &cmd_chip_reset);
   reg_cmd("log", "log on|off - enable/disable verbose event log", &cmd_log);
@@ -4176,6 +4284,10 @@ void start_console() {
   reg_cmd("ota", "ota <zigbee|thread> <url> <sha256> | dev <id> <url> <sha256> | status | abort - update a C6 or a device", &cmd_ota);
   reg_cmd("desired", "desired [clear <id_or_name>|all] - what the hub last asked each attribute to be", &cmd_desired);
   reg_cmd("rule", "rule [add|del] ... - persistent if-then rules (see `rule help`)", &cmd_rule);
+  reg_cmd("automation",
+          "automation [list] | automation del <id> | automation on|off <id> - every rule, "
+          "schedule and timer, by number",
+          &cmd_automation);
   reg_cmd("name", "name [<id> <name> | clear <id_or_name>] - manage entity names", &cmd_name);
   reg_cmd("room", "room [<id> <room> | clear <id_or_name>] - where a device lives", &cmd_room);
   reg_cmd("icon", "icon [<id_or_name> <slug> | clear <id_or_name>] - what a device is for", &cmd_icon);
@@ -6662,6 +6774,12 @@ extern "C" void app_main(void) {
                static_cast<unsigned>(adopted));
       persist_timers(timer_table, now_ms(nullptr));
     }
+    if (g_auto_renumbered || adopted > 0) {
+      // One line in the history. Everything above it names an automation by number;
+      // everything below it named a table slot, and those have moved.
+      ev_plain(core::EventKind::Renumbered, 0, 0);
+      ESP_LOGI(kTag, "automations were renumbered: history older than now points at slots");
+    }
   }
 
   // Scenes: named groups of actions (`scene`), applied from the console or the app.
@@ -7079,7 +7197,8 @@ extern "C" void app_main(void) {
       bool armed = false;
       for (int n = 0; n < 4 && xQueueReceive(g_auto_q, &rule_id, 0) == pdTRUE; ++n) {
         const core::Rule* r = rules.find_by_id(rule_id);
-        if (r == nullptr) continue;  // deleted between firing and running
+        // Deleted or switched off between firing and running: the person's latest word wins.
+        if (r == nullptr || !r->enabled) continue;
         const bool waits = [&] {
           for (std::uint8_t k = 0; k < r->actions.count; ++k) {
             if (r->actions.items[k].delay_s != 0) return true;
@@ -7435,25 +7554,32 @@ extern "C" void app_main(void) {
           const hubproto::Value action =
               r->idx == 2 ? hubproto::Value::make_bool(true)
               : r->idx == 1 ? hubproto::Value::make_u8(2) : hubproto::Value::make_bool(r->val);
-          int slot = timer_table.schedule(id, tattr, action,
-                                          r->delay_ms, t,
-                                          static_cast<std::uint64_t>(cur_epoch));
+          core::Action step{};
+          step.entity = id;
+          step.attr = tattr;
+          step.value = action;
+          step.delay_s = (r->delay_ms + 999u) / 1000u;
+          const std::uint8_t auto_id = take_automation_id(rules, schedule_table, timer_table);
+          const int slot = auto_id == 0 ? -1
+                                        : timer_table.arm(auto_id, true, nullptr, step, t,
+                                                          static_cast<std::uint64_t>(cur_epoch));
           if (slot < 0) {
             std::snprintf(r->out, r->out_cap, "no free timer slot\n");
           } else {
+            const int id_shown = auto_id;
             persist_timers(timer_table, t);
             const char* name = reg.name_of(id);
             if (id == core::kSceneTarget) {
-              std::snprintf(r->out, r->out_cap, "timer #%d: scene %s in %us\n", slot, r->target,
+              std::snprintf(r->out, r->out_cap, "timer #%d: scene %s in %us\n", id_shown, r->target,
                             static_cast<unsigned>(r->delay_ms / 1000u));
             } else if (name != nullptr) {
               std::snprintf(r->out, r->out_cap,
-                            "timer #%d: 0x%04x (%s) -> %s in %us\n", slot,
+                            "timer #%d: 0x%04x (%s) -> %s in %us\n", id_shown,
                             static_cast<unsigned>(id), name, timer_action_text(action),
                             static_cast<unsigned>(r->delay_ms / 1000u));
             } else {
               std::snprintf(r->out, r->out_cap,
-                            "timer #%d: 0x%04x -> %s in %us\n", slot,
+                            "timer #%d: 0x%04x -> %s in %us\n", id_shown,
                             static_cast<unsigned>(id), timer_action_text(action),
                             static_cast<unsigned>(r->delay_ms / 1000u));
             }
@@ -7500,7 +7626,8 @@ extern "C" void app_main(void) {
           break;
         }
         case REQ_CANCEL: {
-          if (r->idx >= 0 && r->idx < 8 && timer_table.cancel(static_cast<std::size_t>(r->idx))) {
+          const auto id = static_cast<std::uint8_t>(r->idx);
+          if (r->idx > 0 && r->idx <= 0xFF && timer_table.cancel_owner(id) > 0) {
             persist_timers(timer_table, t);
             std::snprintf(r->out, r->out_cap, "cancelled timer #%d\n", r->idx);
           } else {
@@ -7527,7 +7654,12 @@ extern "C" void app_main(void) {
               r->idx == 2 ? hubproto::Value::make_bool(true)
               : r->idx == 1 ? hubproto::Value::make_u8(2) : hubproto::Value::make_bool(r->val);
           const auto point = static_cast<std::uint16_t>(r->delay_ms);
-          const int slot = schedule_table.add_point(id, sattr, action, point, static_cast<std::uint8_t>(r->id), r->argc);
+          const std::uint8_t auto_id = take_automation_id(rules, schedule_table, timer_table);
+          const int slot =
+              auto_id == 0
+                  ? -1
+                  : schedule_table.add_point(core::one_action(id, sattr, action), point,
+                                             static_cast<std::uint8_t>(r->id), r->argc, auto_id);
           if (slot < 0) {
             std::snprintf(r->out, r->out_cap, "no free schedule slot\n");
             break;
@@ -7545,10 +7677,10 @@ extern "C" void app_main(void) {
           const char* hint = s_time_synced ? "" : " (clock not synced yet — paused until it is)";
           if (core::is_solar_point(point) && !g_loc_set) hint = " (no location yet — set one with `loc <lat> <lon>`; it will not fire until then)";
           if (id == core::kSceneTarget) {
-            std::snprintf(r->out, r->out_cap, "schedule #%d: %s %s scene %s%s\n", slot, tbuf, dbuf, r->target, hint);
+            std::snprintf(r->out, r->out_cap, "schedule #%d: %s %s scene %s%s\n", auto_id, tbuf, dbuf, r->target, hint);
             break;
           }
-          std::snprintf(r->out, r->out_cap, "schedule #%d: %s %s 0x%04x -> %s%s\n", slot, tbuf, dbuf,
+          std::snprintf(r->out, r->out_cap, "schedule #%d: %s %s 0x%04x -> %s%s\n", auto_id, tbuf, dbuf,
                         static_cast<unsigned>(id), timer_action_text(action), hint);
           break;
         }
@@ -7586,8 +7718,13 @@ extern "C" void app_main(void) {
           break;
         }
         case REQ_UNSCHEDULE: {
-          if (r->idx >= 0 && schedule_table.remove(static_cast<std::size_t>(r->idx))) {
+          const auto id = static_cast<std::uint8_t>(r->idx);
+          // Its waiting steps go with it: a schedule whose later step is still parked
+          // would otherwise fire once more after it was deleted.
+          if (r->idx > 0 && r->idx <= 0xFF && schedule_table.remove_by_id(id)) {
+            timer_table.cancel_owner(id);
             persist_schedules(schedule_table);
+            persist_timers(timer_table, t);
             std::snprintf(r->out, r->out_cap, "deleted schedule #%d\n", r->idx);
           } else {
             std::snprintf(r->out, r->out_cap, "no schedule #%d\n", r->idx);
@@ -7823,8 +7960,126 @@ extern "C" void app_main(void) {
           break;
         }
         case REQ_RULE:
-          handle_rule(r, reg, rules);
+          handle_rule(r, reg, rules, schedule_table, timer_table, t);
           break;
+        case REQ_AUTOS: {
+          std::size_t off = 0;
+          std::size_t n = 0;
+          char step[64], val[24];
+          const auto one_step = [&](const core::Action& act) {
+            if (act.entity == core::kSceneTarget) {
+              const char* sn = scene_name_for(act.entity, act.attr);
+              std::snprintf(step, sizeof(step), "scene %s", sn != nullptr ? sn : "?");
+              val[0] = '\0';
+              return;
+            }
+            if (act.entity == core::kGroupTarget) {
+              std::snprintf(step, sizeof(step), "group %u", static_cast<unsigned>(act.attr));
+              std::snprintf(val, sizeof(val), "%s", timer_action_text(act.value));
+              return;
+            }
+            fmt_target(step, sizeof(step), reg, act.entity, act.attr);
+            fmt_value(val, sizeof(val), act.value.type, act.value);
+          };
+          const auto print_list = [&](const core::ActionList& l) {
+            for (std::uint8_t k = 0; k < l.count && off < r->out_cap; ++k) {
+              one_step(l.items[k]);
+              if (l.items[k].delay_s != 0) {
+                off += static_cast<std::size_t>(std::snprintf(r->out + off, r->out_cap - off,
+                                                              "      after %us: %s %s\n",
+                                                              static_cast<unsigned>(l.items[k].delay_s), step, val));
+              } else {
+                off += static_cast<std::size_t>(
+                    std::snprintf(r->out + off, r->out_cap - off, "      %s %s\n", step, val));
+              }
+            }
+          };
+          for (std::size_t i = 0; i < rules.rule_count() && off < r->out_cap; ++i) {
+            const auto* ru = rules.rule_at(i);
+            ++n;
+            char trig[48];
+            fmt_target(trig, sizeof(trig), reg, ru->trigger_entity, ru->trigger_attr);
+            off += static_cast<std::size_t>(std::snprintf(
+                r->out + off, r->out_cap - off, "#%u rule %s%s  when %s %s\n",
+                static_cast<unsigned>(ru->id), ru->name[0] != '\0' ? ru->name : "(unnamed)",
+                ru->enabled ? "" : " [off]", trig, op_str(ru->op)));
+            print_list(ru->actions);
+          }
+          for (std::size_t i = 0; i < Schedules::capacity() && off < r->out_cap; ++i) {
+            const auto* sc = schedule_table.get(i);
+            if (sc == nullptr) continue;
+            ++n;
+            char tbuf[24], dbuf[40];
+            core::format_time_point(sc->minute_of_day, tbuf, sizeof(tbuf));
+            off += static_cast<std::size_t>(std::snprintf(
+                r->out + off, r->out_cap - off, "#%u schedule %s%s  at %s %s\n",
+                static_cast<unsigned>(sc->id), sc->name[0] != '\0' ? sc->name : "(unnamed)",
+                sc->enabled ? "" : " [off]", tbuf, schedule_when(*sc, dbuf, sizeof(dbuf))));
+            print_list(sc->actions);
+          }
+          // A timer is its waiting rows; each owner is printed once.
+          std::uint8_t seen[Timers::capacity()] = {};
+          std::size_t n_seen = 0;
+          for (std::size_t i = 0; i < Timers::capacity() && off < r->out_cap; ++i) {
+            const auto* tm = timer_table.get(i);
+            if (tm == nullptr || !tm->visible) continue;
+            bool already = false;
+            for (std::size_t k = 0; k < n_seen; ++k) already = already || seen[k] == tm->owner;
+            if (already) continue;
+            seen[n_seen++] = tm->owner;
+            ++n;
+            off += static_cast<std::size_t>(std::snprintf(
+                r->out + off, r->out_cap - off, "#%u timer %s\n", static_cast<unsigned>(tm->owner),
+                tm->name[0] != '\0' ? tm->name : "(unnamed)"));
+            for (std::size_t k = 0; k < Timers::capacity() && off < r->out_cap; ++k) {
+              const auto* row = timer_table.get(k);
+              if (row == nullptr || row->owner != tm->owner) continue;
+              one_step(row->action);
+              off += static_cast<std::size_t>(std::snprintf(
+                  r->out + off, r->out_cap - off, "      in %us: %s %s\n",
+                  static_cast<unsigned>(app_timer_left_s(*row, t)), step, val));
+            }
+          }
+          if (n == 0) std::snprintf(r->out, r->out_cap, "no automations\n");
+          break;
+        }
+        case REQ_AUTO_DEL: {
+          const auto id = static_cast<std::uint8_t>(r->idx);
+          const bool gone = r->idx > 0 && r->idx <= 0xFF &&
+                            (rules.remove_by_id(id) | schedule_table.remove_by_id(id) |
+                             (timer_table.cancel_owner(id) > 0));
+          if (gone) {
+            timer_table.cancel_owner(id);  // the steps it was still waiting on
+            persist_rules(rules);
+            persist_schedules(schedule_table);
+            persist_timers(timer_table, t);
+            std::snprintf(r->out, r->out_cap, "automation #%d deleted\n", r->idx);
+          } else {
+            std::snprintf(r->out, r->out_cap, "no automation #%d\n", r->idx);
+          }
+          break;
+        }
+        case REQ_AUTO_ENABLE: {
+          const auto id = static_cast<std::uint8_t>(r->idx);
+          bool done = false;
+          if (r->idx > 0 && r->idx <= 0xFF) {
+            done = rules.enable(id, r->val) || schedule_table.enable(id, r->val);
+          }
+          if (!done) {
+            std::snprintf(r->out, r->out_cap,
+                          timer_table.has_owner(id) ? "a timer runs once: delete it instead\n"
+                                                    : "no automation #%d\n",
+                          r->idx);
+            break;
+          }
+          // Switching one off stops the steps it was already waiting on.
+          if (!r->val) timer_table.cancel_owner(id);
+          persist_rules(rules);
+          persist_schedules(schedule_table);
+          persist_timers(timer_table, t);
+          std::snprintf(r->out, r->out_cap, "automation #%d is %s\n", r->idx, r->val ? "on" : "off");
+          break;
+        }
         case REQ_INJECT:
           handle_inject(bus, r);
           break;

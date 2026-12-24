@@ -599,6 +599,7 @@ inline const char* event_kind_name(EventKind k) noexcept {
     case EventKind::State: return "state";
     case EventKind::Command: return "command";
     case EventKind::CmdFailed: return "command_failed";
+    case EventKind::Renumbered: return "renumbered";
     case EventKind::Rule: return "rule";
     case EventKind::Schedule: return "schedule";
     case EventKind::Timer: return "timer";
@@ -699,6 +700,7 @@ inline void write_event(JsonWriter& w, const Event& e, std::uint32_t now_s, Scen
       ref = true;
       break;
     case EventKind::Boot:
+    case EventKind::Renumbered:  // a line in the history, nothing to point at
       break;
   }
   if (entity) w.kv("entity", static_cast<std::int64_t>(e.entity));
