@@ -138,6 +138,24 @@ describe('the setup screen', () => {
     expect(screen.getByText(/does not count repeats/i)).toBeTruthy();
   });
 
+  // The rig refused this one: a bound remote's row still opened the picker, and every choice
+  // came back "invalid value: it is bound; unbind it first". The hub runs nothing for a bound
+  // remote, so the screen must not offer a function it cannot keep.
+  it('does not offer a function while the remote is bound', () => {
+    const request = vi.fn().mockResolvedValue({ ok: true });
+    show({ button: button({ seen: ['on', 'off'], bound_to: 0x0100 }), request });
+    fireEvent.click(screen.getByTestId('gesture-on'));
+    expect(screen.queryByText(/which device\?/i)).toBeNull();
+    expect(request.mock.calls.filter((c: unknown[]) => c[0] === 'button.set').length).toBe(0);
+  });
+
+  it('says what to do instead of giving a bound key a function', () => {
+    // Tapping a row does nothing while the remote is bound, so the screen has to say why
+    // and where the way out is — otherwise the row is just a dead tap.
+    show({ button: button({ seen: ['on', 'off'], bound_to: 0x0100 }) });
+    expect(screen.getByText(/disconnect it first/i)).toBeTruthy();
+  });
+
   it('says hold does nothing on a target that cannot dim', () => {
     show({ button: button({ seen: ['up'] }) });
     fireEvent.click(screen.getByTestId('gesture-up'));

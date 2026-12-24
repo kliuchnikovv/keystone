@@ -111,7 +111,9 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
         <Text style={[styles.hint, { color: t.muted }]}>
           {rows.length === 0
             ? 'Press a key on the remote. It will show up here, and you can say what it should do.'
-            : 'Press a key to see which row it is. Tap a row to change what it does.'}
+            : button.bound_to !== null
+              ? 'Press a key to see which row it is. To give a key its own function, disconnect it first.'
+              : 'Press a key to see which row it is. Tap a row to change what it does.'}
         </Text>
 
         {button.bind_pending ? (
@@ -133,7 +135,14 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
               // The flash is the only thing that identifies a key, so a screen reader has to
               // be told too — in the name itself, which every platform reads out.
               accessibilityLabel={pressed ? `${gestureText(g)}, just pressed` : gestureText(g)}
-              onPress={() => setOpen(open === g ? null : g)}
+              // A bound remote acts on its device by itself and the hub runs nothing for it, so
+              // there is no function to give a key: the hub refuses button.set outright. The row
+              // stays — pressing a key still lights it up, which is how a key is identified —
+              // but it does not open a picker whose every choice would be turned down.
+              onPress={() => {
+                if (button.bound_to !== null) return;
+                setOpen(open === g ? null : g);
+              }}
               style={[
                 styles.row,
                 {
