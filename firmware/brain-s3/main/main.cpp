@@ -1779,7 +1779,8 @@ void persist_groups(const Groups& groups) {
     ESP_LOGE(kTag, "cannot save the groups");
     return;
   }
-  std::uint8_t buf[kGroupBlobMax];
+  // static PSRAM: see restore_groups. This runs in the request-drain path of the main task.
+  static EXT_RAM_BSS_ATTR std::uint8_t buf[kGroupBlobMax];
   const std::size_t written = groups.save(buf, sizeof(buf));
   esp_err_t err = ESP_OK;
   // An empty table is written too, not erased: its six-byte header carries the id counter, and
@@ -1804,7 +1805,9 @@ void restore_groups(Groups& groups) {
     g_groups_known = open_err == ESP_ERR_NVS_NOT_FOUND;  // a blank device has nothing to lose
     return;
   }
-  std::uint8_t buf[kGroupBlobMax];
+  // static PSRAM, like the names and rooms: a group's entry is wide enough that the blob is
+  // no longer a sensible local in a task with an 8 KB stack.
+  static EXT_RAM_BSS_ATTR std::uint8_t buf[kGroupBlobMax];
   std::size_t sz = sizeof(buf);
   const esp_err_t err = nvs_get_blob(h, "groups", buf, &sz);
   if (err == ESP_OK) {
@@ -2620,19 +2623,14 @@ bool forget_device_in_groups(std::uint16_t entity) {
 
 // A group that belongs to a key (invisible) and that no key points at any more is litter: the
 // app makes one, then asks the hub to put it on a key, and that second request can be refused.
-// Nobody can see it, so nobody can delete it — the hub does. True when something changed.
-bool sweep_orphan_groups() {
+// Nobody can see it, so nobody can delete it — the hub does. `keep` is the group a request has
+// just made, which no key can point at yet. True when something changed. (The rule itself is
+// core::sweep_orphan_groups; here it only gets the button table under its mutex.)
+bool sweep_orphan_groups(std::uint8_t keep = 0) {
   if (g_groups == nullptr || g_buttons == nullptr || g_btn_mu == nullptr) return false;
-  bool changed = false;
   xSemaphoreTake(g_btn_mu, portMAX_DELAY);
-  for (std::size_t i = 0; i < Groups::kMaxGroups; ++i) {
-    const auto* g = g_groups->get(i);
-    if (g == nullptr || g->visible) continue;
-    if (!g_buttons->uses_group(g->id)) {
-      g_groups->remove(g->id);
-      changed = true;
-    }
-  }
+  const bool changed = core::sweep_orphan_groups(
+      *g_groups, [](std::uint8_t id) { return g_buttons->uses_group(id); }, keep);
   xSemaphoreGive(g_btn_mu);
   return changed;
 }
@@ -4784,8 +4782,10 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
     o = core::app::group_put(reg, *g_groups, reader, m.args, gid);
     if (o.ok) persist_groups(*g_groups);
     // The app makes an invisible group and then asks for it to be put on a key; if that second
-    // request is refused, nothing can ever see or delete the group it left behind.
-    if (sweep_orphan_groups()) persist_groups(*g_groups);
+    // request is refused, nothing can ever see or delete the group it left behind. The group
+    // this request has just made is spared: no key points at it yet, and sweeping it here would
+    // delete it before the app could even read its id.
+    if (sweep_orphan_groups(o.ok ? gid : 0)) persist_groups(*g_groups);
   } else if (!std::strcmp(op, "group.del")) {
     o = core::app::group_del(*g_groups, reader, m.args, [&](std::uint8_t id) {
       if (g_buttons == nullptr || g_btn_mu == nullptr) return false;
@@ -6145,6 +6145,15 @@ extern "C" void app_main(void) {
   g_btn_q = xQueueCreate(8, sizeof(ButtonFire));
   restore_buttons(button_map);
   g_buttons = &button_map;
+  // The two blobs can part company: groups lost or corrupt while the keys pointing at them
+  // survive. Without a floor the next group takes id 1 and that key starts switching a group
+  // its owner never chose, so no id a key still references is handed out again.
+  for (unsigned id = 255; id >= 1; --id) {
+    if (button_map.uses_group(static_cast<std::uint8_t>(id))) {
+      group_store.bump_last_id(static_cast<std::uint8_t>(id));
+      break;
+    }
+  }
   rules.set_action_hook(&rule_action_hook, nullptr);
   rules.set_fire_hook(&rule_fire_hook, nullptr);
   rules.set_sun(&sun_cb, nullptr);

@@ -53,6 +53,14 @@ describe('which groups a room shows', () => {
     expect(groupsIn('Office', all).map((g) => g.id)).toEqual([3]);
     expect(groupsIn(null, all).map((g) => g.id)).toEqual([]);
   });
+
+  it('treats a group with no room as unassigned, not as a room called nothing', () => {
+    // A hub that writes an unset room as "" (and a cache written by an older build) must not
+    // make the group vanish: no room bucket is called "", so it would be drawn nowhere while
+    // its members are already gone from the grid.
+    const g: Group = { id: 3, name: 'Lamps', room: '' as unknown as null, visible: true, members: [1] };
+    expect(groupsIn(null, [g]).map((x) => x.id)).toEqual([3]);
+  });
 });
 
 describe('a device that is inside a group', () => {

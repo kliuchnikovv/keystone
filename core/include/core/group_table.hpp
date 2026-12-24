@@ -32,8 +32,11 @@ class GroupTable {
   static constexpr std::uint16_t kMagic = 0x4752;  // 'GR'
   static constexpr std::uint8_t kVersion = 1;
   static constexpr std::size_t kHeaderSize = 6;  // magic u16, version u8, last id u8, count u16
-  static constexpr std::size_t kNameCap = 24;    // NUL-padded on the wire
-  static constexpr std::size_t kRoomCap = 24;
+  // 31 = the 30 bytes a name a person types may take (15 code points, which in Cyrillic is 30
+  // bytes) plus the NUL. app_requests' valid_entity_name is the rule; a smaller cap here would
+  // refuse a name the hub tells the person it allows.
+  static constexpr std::size_t kNameCap = 31;    // NUL-padded on the wire
+  static constexpr std::size_t kRoomCap = 31;
   static constexpr std::size_t kMaxGroups = MaxGroups;
   static constexpr std::size_t kMaxMembers = MaxMembers;
   // id u8, visible u8, name, room, count u8, members u16 LE — fixed width, so a truncated blob
@@ -122,6 +125,14 @@ class GroupTable {
     return (slot < MaxGroups && items_[slot].active) ? &items_[slot] : nullptr;
   }
 
+  /** Never hand out an id at or below this one again. The groups blob can be lost (corrupt, or
+   *  erased) while the keys that point at those groups live in a blob of their own and survive;
+   *  without a floor the next group takes id 1 and a key starts switching a group its owner
+   *  never chose. Raises the floor only — a lower value is ignored. */
+  void bump_last_id(std::uint8_t id) noexcept {
+    if (id > last_id_) last_id_ = id;
+  }
+
   std::size_t active_count() const noexcept {
     std::size_t n = 0;
     for (const auto& g : items_) {
@@ -197,38 +208,45 @@ class GroupTable {
     const std::size_t n = detail::get_u16_le(p + 4);
     if (n > MaxGroups || len < kHeaderSize + n * kEntryWire) return false;
 
-    Group loaded[MaxGroups];
-    std::size_t off = kHeaderSize;
-    for (std::size_t i = 0; i < n; ++i, off += kEntryWire) {
-      Group& g = loaded[i];
-      g.id = p[off];
-      if (g.id == 0) return false;
+    // Two passes over the buffer, not one pass into a staging array: all-or-nothing means
+    // nothing may be written until the whole blob has been judged, and a table of this width
+    // would be ~1.3 KB of stack in a task whose own stack is 8 KB.
+    for (std::size_t i = 0, off = kHeaderSize; i < n; ++i, off += kEntryWire) {
+      const std::uint8_t id = p[off];
+      if (id == 0) return false;
       for (std::size_t k = 0; k < i; ++k) {
-        if (loaded[k].id == g.id) return false;
+        if (p[kHeaderSize + k * kEntryWire] == id) return false;
       }
       if (p[off + 1] > 1) return false;
-      g.visible = p[off + 1] != 0;
       if (p[off + 2 + kNameCap - 1] != 0 || p[off + 2 + kNameCap + kRoomCap - 1] != 0) {
         return false;  // not NUL-terminated within its field
       }
-      std::memcpy(g.name, p + off + 2, kNameCap);
-      std::memcpy(g.room, p + off + 2 + kNameCap, kRoomCap);
-      if (g.visible && g.name[0] == '\0') return false;
+      if (p[off + 1] != 0 && p[off + 2] == '\0') return false;  // a visible group needs a name
       const std::size_t count = p[off + 2 + kNameCap + kRoomCap];
       if (count == 0 || count > MaxMembers) return false;
-      g.count = static_cast<std::uint8_t>(count);
       for (std::size_t m = 0; m < count; ++m) {
-        g.members[m] = detail::get_u16_le(p + off + 3 + kNameCap + kRoomCap + m * 2);
-        if (g.members[m] == 0) return false;
+        const std::uint16_t member = detail::get_u16_le(p + off + 3 + kNameCap + kRoomCap + m * 2);
+        if (member == 0) return false;
         for (std::size_t k = 0; k < m; ++k) {
-          if (g.members[k] == g.members[m]) return false;
+          if (detail::get_u16_le(p + off + 3 + kNameCap + kRoomCap + k * 2) == member) return false;
         }
       }
-      g.active = true;
     }
 
     clear();
-    for (std::size_t i = 0; i < n; ++i) items_[i] = loaded[i];
+    for (std::size_t i = 0, off = kHeaderSize; i < n; ++i, off += kEntryWire) {
+      Group& g = items_[i];
+      g = Group{};
+      g.active = true;
+      g.id = p[off];
+      g.visible = p[off + 1] != 0;
+      std::memcpy(g.name, p + off + 2, kNameCap);
+      std::memcpy(g.room, p + off + 2 + kNameCap, kRoomCap);
+      g.count = p[off + 2 + kNameCap + kRoomCap];
+      for (std::size_t m = 0; m < g.count; ++m) {
+        g.members[m] = detail::get_u16_le(p + off + 3 + kNameCap + kRoomCap + m * 2);
+      }
+    }
     last_id_ = p[3];
     for (const auto& g : items_) {  // a blob written before this field, or a damaged one
       if (g.active && g.id > last_id_) last_id_ = g.id;
@@ -294,6 +312,26 @@ std::size_t apply_group(const Group& g, bool target, Known&& known, Send&& send)
     if (send(g.members[i])) ++sent;
   }
   return sent;
+}
+
+/** Delete every group that belongs to a key (invisible) and that no key points at any more:
+ *  the app makes one, then asks for it to be put on a key, and that second request can be
+ *  refused — nobody can see what it left behind, so nobody can delete it. `keep` is the group a
+ *  request has just made: between the two requests no key points at it yet, and sweeping it
+ *  would mean a key could never be given anything. `used(id)` answers whether a key uses it.
+ *  True when something was removed. */
+template <typename Groups, typename Used>
+bool sweep_orphan_groups(Groups& groups, Used&& used, std::uint8_t keep = 0) {
+  bool changed = false;
+  for (std::size_t i = 0; i < Groups::kMaxGroups; ++i) {
+    const auto* g = groups.get(i);
+    if (g == nullptr || g->visible || g->id == keep) continue;
+    if (!used(g->id)) {
+      groups.remove(g->id);
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 }  // namespace core

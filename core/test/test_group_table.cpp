@@ -360,3 +360,62 @@ TEST_CASE("apply_group skips a member the hub no longer knows") {
   CHECK(n == 2);
   CHECK(tried.size() == 3);
 }
+
+TEST_CASE("GroupTable takes a name of thirty bytes") {
+  // The hub's rule for a name a person types is 15 code points and 30 bytes — the same rule
+  // name.set uses. Fifteen Cyrillic letters are 30 bytes, and a Russian home names its
+  // groups in Russian, so a table that stops short of the rule rejects an ordinary name.
+  Table t;
+  const std::uint16_t m[] = {0x0100};
+  CHECK(t.put(0, "Лампы в спальне", true, "", m, 1) >= 0);
+}
+
+TEST_CASE("GroupTable takes a room of thirty bytes") {
+  Table t;
+  const std::uint16_t m[] = {0x0100};
+  CHECK(t.put(0, "Lamps", true, "Лампы в спальне", m, 1) >= 0);
+}
+
+TEST_CASE("GroupTable::bump_last_id stops a referenced id being handed out again") {
+  // A corrupt groups blob is ignored, but the keys that point at those groups are in a blob of
+  // their own and survive. Without a floor the next group takes id 1 and a key starts switching
+  // a group its owner never chose.
+  Table t;
+  t.bump_last_id(7);
+  const std::uint16_t m[] = {0x0100};
+  const int slot = t.put(0, "Lamps", true, "", m, 1);
+  REQUIRE(slot >= 0);
+  CHECK(t.id_at(static_cast<std::size_t>(slot)) == 8);
+}
+
+TEST_CASE("sweep_orphan_groups spares the group a request has just made") {
+  // The app makes an invisible group and then asks for it to be put on a key. Between those two
+  // requests no key points at it — a sweep that does not know this deletes it at once and the
+  // key can never be given anything.
+  Table t;
+  const std::uint16_t m[] = {0x0100};
+  const int fresh = t.put(0, "", false, "", m, 1);
+  REQUIRE(fresh >= 0);
+  const std::uint8_t id = t.id_at(static_cast<std::size_t>(fresh));
+  const auto used_by_nobody = [](std::uint8_t) { return false; };
+
+  CHECK_FALSE(core::sweep_orphan_groups(t, used_by_nobody, id));
+  CHECK(t.find_by_id(id) != nullptr);
+
+  // Once the second request has had its chance, the same group is litter nobody can see.
+  CHECK(core::sweep_orphan_groups(t, used_by_nobody, 0));
+  CHECK(t.find_by_id(id) == nullptr);
+}
+
+TEST_CASE("sweep_orphan_groups leaves a group a key points at, and one a person can see") {
+  Table t;
+  const std::uint16_t m[] = {0x0100};
+  const int keyed = t.put(0, "", false, "", m, 1);
+  const int seen = t.put(0, "Lamps", true, "", m, 1);
+  REQUIRE(keyed >= 0);
+  REQUIRE(seen >= 0);
+  const std::uint8_t keyed_id = t.id_at(static_cast<std::size_t>(keyed));
+  CHECK_FALSE(core::sweep_orphan_groups(t, [&](std::uint8_t i) { return i == keyed_id; }, 0));
+  CHECK(t.find_by_id(keyed_id) != nullptr);
+  CHECK(t.find_by_id(t.id_at(static_cast<std::size_t>(seen))) != nullptr);
+}

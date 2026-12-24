@@ -777,7 +777,9 @@ export class MockHub {
         if (at >= 0) this.groups[at] = g;
         else this.groups.push(g);
         this.resync();
-        return ok({ id });
+        // Every create-and-return op answers with `index`, and the hub's group.put is no
+        // exception; a mock that says `id` lets the app read a key the hub never sends.
+        return ok({ index: id });
       }
       case 'group.del': {
         const i = this.groups.findIndex((g) => g.id === args.id);

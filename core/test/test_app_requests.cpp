@@ -1599,3 +1599,58 @@ TEST_CASE("button.set refuses a group that does not exist") {
   CHECK(o.err == Err::NotFound);
   CHECK(std::string(o.msg).find("group") != std::string::npos);
 }
+
+TEST_CASE("group.put takes a fifteen-character Cyrillic name") {
+  // 15 code points, 30 bytes: exactly what the hub tells the person it allows, and what the
+  // app's own field lets them type.
+  Home h;
+  const auto o = h.group_put(
+      "{\"name\":\"\xD0\x9B\xD0\xB0\xD0\xBC\xD0\xBF\xD1\x8B \xD0\xB2 \xD1\x81\xD0\xBF\xD0\xB0\xD0"
+      "\xBB\xD1\x8C\xD0\xBD\xD0\xB5\",\"visible\":true,\"members\":[256,257]}");
+  REQUIRE(o.ok);
+  const auto* g = h.groups.find_by_id(h.put_id);
+  REQUIRE(g != nullptr);
+  CHECK(std::string(g->name) == "Лампы в спальне");
+}
+
+TEST_CASE("group.put puts a group in the room its members share") {
+  // The group stands in the grid for the devices it hides, so it belongs where they were. The
+  // app does not have to say so: the hub already knows where each device lives.
+  Home h;
+  REQUIRE(h.reg.set_room(0x0100, "Office"));
+  REQUIRE(h.reg.set_room(0x0101, "Office"));
+  const auto o = h.group_put(R"({"name":"Lamps","visible":true,"members":[256,257]})");
+  REQUIRE(o.ok);
+  const auto* g = h.groups.find_by_id(h.put_id);
+  REQUIRE(g != nullptr);
+  CHECK(std::string(g->room) == "Office");
+}
+
+TEST_CASE("group.put leaves the room empty when the members live apart") {
+  Home h;
+  REQUIRE(h.reg.set_room(0x0100, "Office"));
+  REQUIRE(h.reg.set_room(0x0101, "Kitchen"));
+  const auto o = h.group_put(R"({"name":"Lamps","visible":true,"members":[256,257]})");
+  REQUIRE(o.ok);
+  const auto* g = h.groups.find_by_id(h.put_id);
+  REQUIRE(g != nullptr);
+  CHECK(std::string(g->room).empty());
+}
+
+TEST_CASE("group.put keeps the room the request names") {
+  Home h;
+  REQUIRE(h.reg.set_room(0x0100, "Office"));
+  REQUIRE(h.reg.set_room(0x0101, "Office"));
+  const auto o = h.group_put(R"({"name":"Lamps","visible":true,"room":"Hall","members":[256,257]})");
+  REQUIRE(o.ok);
+  CHECK(std::string(h.groups.find_by_id(h.put_id)->room) == "Hall");
+}
+
+TEST_CASE("a group that belongs to a key is given no room") {
+  Home h;
+  REQUIRE(h.reg.set_room(0x0100, "Office"));
+  REQUIRE(h.reg.set_room(0x0101, "Office"));
+  const auto o = h.group_put(R"({"visible":false,"members":[256,257]})");
+  REQUIRE(o.ok);
+  CHECK(std::string(h.groups.find_by_id(h.put_id)->room).empty());
+}

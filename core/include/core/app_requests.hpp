@@ -956,7 +956,9 @@ Outcome group_put(const Reg& reg, Groups& groups, const Reader& r, int args, std
   const int vis = r.find(args, "visible");
   if (vis >= 0 && !r.get_bool(vis, visible)) return Outcome::fail(Err::BadArgs, "visible");
 
-  char name[kMaxNameChars + 2] = {};
+  // Sized by the rule below, not by the scene-name cap: 15 Cyrillic letters are 30 bytes, and a
+  // short buffer would refuse a name with the very message that says it is allowed.
+  char name[kMaxEntityNameBytes + 2] = {};
   const int nm = r.find(args, "name");
   if (nm >= 0 && !r.get_string(nm, name, sizeof(name))) return Outcome::fail(Err::BadArgs, "name");
   if (visible || name[0] != '\0') {
@@ -992,6 +994,20 @@ Outcome group_put(const Reg& reg, Groups& groups, const Reader& r, int args, std
     }
     for (std::size_t k = 0; k < i; ++k) {
       if (members[k] == members[i]) return Outcome::fail(Err::BadArgs, "the same device twice");
+    }
+  }
+
+  // Where the group lives, when the request did not say: the room its members share. The group
+  // takes their place in the grid, so it belongs beside what it replaced; members that live
+  // apart (or a group nobody sees) get no room at all.
+  if (rm < 0 && visible) {
+    const char* shared = reg.room_of(members[0]);
+    for (std::size_t i = 1; i < n && shared != nullptr; ++i) {
+      const char* other = reg.room_of(members[i]);
+      if (other == nullptr || std::strcmp(shared, other) != 0) shared = nullptr;
+    }
+    if (shared != nullptr && std::strlen(shared) < sizeof(room)) {
+      std::memcpy(room, shared, std::strlen(shared));
     }
   }
 

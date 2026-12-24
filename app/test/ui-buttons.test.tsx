@@ -275,8 +275,10 @@ describe('a key that switches several devices', () => {
     // The group belongs to the key: nobody can see it, so it carries no name.
     // The screen also keeps `button.learn` going while it is open, so the calls that
     // matter are picked out by their op, not by their order.
+    // The hub answers a create with `result: {index}` — the same shape as rule.add and
+    // schedule.add, and what docs/app-protocol.md promises.
     const request = vi.fn().mockImplementation((op: string) =>
-      Promise.resolve(op === 'group.put' ? { id: 7 } : { ok: true }));
+      Promise.resolve(op === 'group.put' ? { index: 7 } : { ok: true }));
     show({ button: button({ seen: ['on'] }), request });
     fireEvent.click(screen.getByLabelText('the top button'));
     fireEvent.click(await screen.findByText(/several devices/i));
@@ -302,6 +304,30 @@ describe('a key that switches several devices', () => {
     // The key must not be left pointing at a group that was never made.
     await waitFor(() => expect(screen.getByText(/could not make that group/i)).toBeTruthy());
     expect(request.mock.calls.some(([op]) => op === 'button.set')).toBe(false);
+  });
+
+  it('says which group a key switches', () => {
+    // The hub stores a key's group as an id; only the group list turns it into a name. Without
+    // it the one screen the feature exists for says the group is gone.
+    show({
+      button: button({ seen: ['on'], gestures: [{ gesture: 'on', op: 'toggle', group: 7 }] }),
+      groups: [{ id: 7, name: '', room: null, visible: false, members: [0x0100, 0x0101] }],
+    });
+    expect(screen.getByText(/switches 2 devices/i)).toBeTruthy();
+  });
+
+  it('offers a device on another chip for a group', () => {
+    // A group is run by the hub, not by the radio: it sends every command itself, so a Zigbee
+    // remote can perfectly well switch a Matter lamp through one. Only a direct binding, which
+    // the radio carries, is confined to the remote's own chip.
+    const matterPlug: Entity = {
+      id: 0x0300, name: 'Hall', room: null, chip: 3, device: 'switch',
+      attrs: [{ id: 0x01, name: 'on_off', vt: 'bool', flags: ['r', 'w'], value: false }],
+    };
+    show({ button: button({ seen: ['on'] }), entities: [remoteEntity, plug, matterPlug] });
+    fireEvent.click(screen.getByLabelText('the top button'));
+    fireEvent.click(screen.getByText(/several devices/i));
+    expect(screen.getByLabelText('Add Hall to the group')).toBeTruthy();
   });
 
   it('does not offer several devices to a bound remote', () => {

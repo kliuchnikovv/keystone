@@ -39,7 +39,10 @@ export function visibleGroups(groups: Group[]): Group[] {
 }
 
 export function groupsIn(room: string | null, groups: Group[]): Group[] {
-  return visibleGroups(groups).filter((g) => (g.room ?? null) === room);
+  // An unset room reaches us as null from the hub and as "" from an older build or a cache
+  // written by one. No room bucket is called "", so a group with that value would be drawn
+  // nowhere at all while its members are already gone from the grid.
+  return visibleGroups(groups).filter((g) => (g.room === '' ? null : (g.room ?? null)) === room);
 }
 
 /** Devices that a visible group already stands for: the grid leaves them out, or the same

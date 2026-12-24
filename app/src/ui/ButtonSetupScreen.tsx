@@ -13,7 +13,7 @@ import {
   type ButtonFunction, type GestureName,
 } from '../model/buttons';
 import { deviceTitle } from '../model/devices';
-import type { Button as ButtonRow, Entity, Scene } from '../protocol/messages';
+import type { Button as ButtonRow, Entity, Group, Scene } from '../protocol/messages';
 import { Button } from './controls';
 import { HeaderButton, ScreenHeader } from './ScreenHeader';
 import { NewGroupSheet } from './NewGroupSheet';
@@ -35,6 +35,8 @@ export interface ButtonSetupScreenProps {
   /** Every device, for the target picker and for wording a function. */
   entities: Entity[];
   scenes: Scene[];
+  /** The hub's groups, so a key that switches one can say which. */
+  groups?: Group[];
   /** When this remote was last pressed (client clock), and which key it was. */
   pressedAt?: number | null;
   lastGesture?: GestureName | null;
@@ -44,6 +46,7 @@ export interface ButtonSetupScreenProps {
 
 export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
   const { entity, button, entities, scenes, pressedAt, lastGesture, request, onClose } = props;
+  const groups = props.groups ?? [];
   const t = useTheme();
   const [open, setOpen] = useState<GestureName | null>(null);
   const [target, setTarget] = useState<number | null>(null);
@@ -91,9 +94,10 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
   );
   // A radio binding reaches only what that radio owns, so only the remote's own chip is
   // offered: a Zigbee remote bound to a Matter device would be bound to nothing at all.
-  const bindable = devices.filter(
-    (e) => e.chip === entity.chip && e.attrs.some((a) => a.name === 'on_off' && a.flags.includes('w')),
+  const switchable = devices.filter(
+    (e) => e.attrs.some((a) => a.name === 'on_off' && a.flags.includes('w')),
   );
+  const bindable = switchable.filter((e) => e.chip === entity.chip);
   const boundTo = entities.find((e) => e.id === button.bound_to) ?? null;
   const targetEntity = entities.find((e) => e.id === target) ?? null;
 
@@ -103,7 +107,9 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
   async function chooseGroup(g: GestureName, members: number[]) {
     setGroupError(null);
     const made = await request('group.put', groupPutRequest({ visible: false, members }));
-    const id = made !== null && typeof made === 'object' ? (made as { id?: unknown }).id : undefined;
+    // The hub answers a create with `result: {index}` — see docs/app-protocol.md §5.
+    const id =
+      made !== null && typeof made === 'object' ? (made as { index?: unknown }).index : undefined;
     if (made === null || typeof id !== 'number') {
       setGroupError('The hub could not make that group. It may have no room for another one.');
       return;
@@ -123,7 +129,7 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
   }
 
   function functionOf(g: GestureName): string {
-    return rowText(button, g, entities, scenes);
+    return rowText(button, g, entities, scenes, groups);
   }
 
   return (
@@ -193,7 +199,7 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
                     <Text style={[styles.optionText, { color: t.text }]}>{deviceTitle(e)}</Text>
                   </Pressable>
                 ))}
-                {bindable.length > 1 && button.bound_to === null && (
+                {switchable.length > 1 && button.bound_to === null && (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="Several devices"
@@ -282,7 +288,7 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
 
       {picking !== null && (
         <NewGroupSheet
-          entities={bindable}
+          entities={switchable}
           visible={picking !== null}
           nameless
           onClose={() => setPicking(null)}

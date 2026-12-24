@@ -765,8 +765,9 @@ TEST_CASE("a group is written with its members") {
   CHECK(j.find("\"visible\":true") != std::string::npos);
   CHECK(j.find("\"members\":[256,257]") != std::string::npos);
 
-  // A group that belongs to a key has no name and no room; the keys are still there, empty,
-  // so a client never has to tell "absent" from "not set".
+  // A group that belongs to a key has no name and no room. Both keys are still there — a
+  // client never has to tell "absent" from "not set" — and an unset room is null, the same
+  // way a device's unset room is, so one test in the app covers both.
   const std::uint16_t one[] = {0x0100};
   const int hidden = t.put(0, "", false, "", one, 1);
   REQUIRE(hidden >= 0);
@@ -775,7 +776,7 @@ TEST_CASE("a group is written with its members") {
   const std::string h(w2.c_str(), w2.size());
   CHECK(h.find("\"visible\":false") != std::string::npos);
   CHECK(h.find("\"name\":\"\"") != std::string::npos);
-  CHECK(h.find("\"room\":\"\"") != std::string::npos);
+  CHECK(h.find("\"room\":null") != std::string::npos);
 }
 
 TEST_CASE("the snapshot carries the groups") {

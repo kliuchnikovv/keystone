@@ -971,16 +971,20 @@ void write_scene(JsonWriter& w, const S& s) noexcept {
   w.end_array().end_object();
 }
 
-/** `G` is GroupTable<..>::Group. A group that belongs to a key has an empty name and room; the
- *  keys are written all the same, so a client never has to tell "absent" from "not set". The
- *  group's state is not written: the client has its members' values and counts them itself. */
+/** `G` is GroupTable<..>::Group. A group that belongs to a key has an empty name; the keys are
+ *  written all the same, so a client never has to tell "absent" from "not set". A room nobody
+ *  set is null, the way a device's is — a client that compares it with a device's room must get
+ *  the same shape, or a group lands in no room at all. The group's state is not written: the
+ *  client has its members' values and counts them itself. */
 template <typename G>
 void write_group(JsonWriter& w, const G& g) noexcept {
   w.begin_object()
       .kv("id", static_cast<std::int64_t>(g.id))
       .kv("name", g.name)
-      .kv("room", g.room)
-      .kv("visible", g.visible)
+      .key("room");
+  if (g.room[0] != '\0') w.str(g.room);
+  else w.null();
+  w.kv("visible", g.visible)
       .key("members")
       .begin_array();
   for (std::size_t i = 0; i < g.count; ++i) w.i64(static_cast<std::int64_t>(g.members[i]));

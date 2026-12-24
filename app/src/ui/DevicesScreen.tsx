@@ -90,6 +90,7 @@ export function DevicesScreen({
         button={row}
         entities={all}
         scenes={home.scenes}
+        groups={home.groups}
         pressedAt={activity.pressedAt.get(setupEntity.id) ?? null}
         lastGesture={code === undefined ? null : gestureOfEvent(code)}
         request={(op, args) => commands.request(op, args)}
