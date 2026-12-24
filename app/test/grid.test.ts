@@ -1,7 +1,7 @@
 // The device grid: a shape per device and a layout that gives every button its place.
 import { describe, expect, it } from 'vitest';
-import { GRID_COLUMNS, GRID_GAP, GRID_ROW_HEIGHT, deviceShape, gridColumn, gridLayout } from '../src/model/grid';
-import type { Entity } from '../src/protocol/messages';
+import { GRID_COLUMNS, GRID_GAP, GRID_ROW_HEIGHT, deviceShape, gridColumn, gridItems, gridLayout } from '../src/model/grid';
+import type { Button, Entity } from '../src/protocol/messages';
 
 function device(id: number, kind: 'switch' | 'sensor' | 'climate', name: string | null = null): Entity {
   if (kind === 'switch') {
@@ -97,5 +97,43 @@ describe('the grid', () => {
 
   it('an empty grid is empty', () => {
     expect(gridLayout([], width)).toEqual({ boxes: [], height: 0 });
+  });
+});
+
+describe('a remote in the grid', () => {
+  const remote = (over: Partial<Button> = {}): Button => ({
+    entity: 0x0102, seen: ['on'], bound_to: null, bind_pending: false, gestures: [], ...over,
+  });
+  const remoteEntity: Entity = {
+    id: 0x0102, chip: 1, device: 'button', name: 'Remote', room: null,
+    attrs: [{ id: 0x60, name: 'event', vt: 'u8', flags: ['r'], value: 0 }],
+  };
+
+  it('is not a device of its own once it is bound to one', () => {
+    // A bound remote switches that device by itself; it belongs in that device's
+    // sheet under "Controlled by", not as a second tile beside it.
+    const items = gridItems([device(0x0100, 'switch'), remoteEntity],
+                            [remote({ bound_to: 0x0100 })]);
+    expect(items.map((i) => i.id)).toEqual([0x0100]);
+  });
+
+  it('is not a device of its own while the bind is still on its way', () => {
+    // The coordinator confirms a bind only when the remote next wakes up. Until then
+    // the hub says bind_pending, and a tile that appears and vanishes again reads as
+    // a device coming and going.
+    const items = gridItems([device(0x0100, 'switch'), remoteEntity],
+                            [remote({ bound_to: 0x0100, bind_pending: true })]);
+    expect(items.map((i) => i.id)).toEqual([0x0100]);
+  });
+
+  it('keeps its own tile when it drives nothing yet', () => {
+    const items = gridItems([device(0x0100, 'switch'), remoteEntity], [remote()]);
+    expect(items.map((i) => i.id)).toEqual([0x0100, 0x0102]);
+  });
+
+  it('keeps its own tile when the device it is bound to is gone', () => {
+    // Hiding it would leave no way to reach its setup at all.
+    const items = gridItems([remoteEntity], [remote({ bound_to: 0x0100 })]);
+    expect(items.map((i) => i.id)).toEqual([0x0102]);
   });
 });
