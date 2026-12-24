@@ -6,7 +6,7 @@ import type { ReactNode } from 'react';
 export type GlyphName =
   | 'light' | 'switch' | 'sensor' | 'occupancy' | 'contact' | 'cover' | 'lock' | 'climate' | 'button'
   | 'phone'
-  | 'home' | 'automation' | 'hub' | 'history' | 'plus' | 'pencil' | 'chevron' | 'back' | 'play' | 'check'
+  | 'home' | 'automation' | 'hub' | 'history' | 'plus' | 'group' | 'pencil' | 'chevron' | 'back' | 'play' | 'check'
   | 'bolt' | 'chip' | 'signal' | 'eye' | 'eyeOff' | 'battery' | 'humidity' | 'plug'
   | 'settings' | 'chevronRight' | 'trash' | 'wifi' | 'timer' | 'schedule' | 'rule' | 'scene' | 'room' | 'qr';
 
@@ -132,6 +132,15 @@ function icon(name: GlyphName, c: Stroke, on: Solid): ReactNode {
       );
 
     /* ---- tab bar ---- */
+    case 'group':
+      // Several things stacked: a group is more than one device, acting as one.
+      return (
+        <>
+          <Path d="M12 2l9 5-9 5-9-5z" {...on} />
+          <Path d="M3 12l9 5 9-5" {...c} />
+          <Path d="M3 17l9 5 9-5" {...c} />
+        </>
+      );
     case 'home':
       return (
         <>

@@ -16,6 +16,8 @@ import { deviceTitle } from '../model/devices';
 import type { Button as ButtonRow, Entity, Scene } from '../protocol/messages';
 import { Button } from './controls';
 import { HeaderButton, ScreenHeader } from './ScreenHeader';
+import { NewGroupSheet } from './NewGroupSheet';
+import { groupPutRequest } from '../model/groups';
 import { Glyph } from './Glyph';
 import { useTheme } from './theme';
 
@@ -45,6 +47,10 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
   const t = useTheme();
   const [open, setOpen] = useState<GestureName | null>(null);
   const [target, setTarget] = useState<number | null>(null);
+  // Picking several devices for one key: the group is made first and the key is pointed
+  // at it second, so there are two ways this can go wrong and the person sees either.
+  const [picking, setPicking] = useState<GestureName | null>(null);
+  const [groupError, setGroupError] = useState<string | null>(null);
   const [binding, setBinding] = useState(false);
   const [lit, setLit] = useState(false);
 
@@ -90,6 +96,25 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
   );
   const boundTo = entities.find((e) => e.id === button.bound_to) ?? null;
   const targetEntity = entities.find((e) => e.id === target) ?? null;
+
+  // Several devices under one key: make a group nobody can see, then give the key that
+  // group. If the hub refuses the group, the key is left alone — pointing it at a group
+  // that was never made would be a key that says it does something and does nothing.
+  async function chooseGroup(g: GestureName, members: number[]) {
+    setGroupError(null);
+    const made = await request('group.put', groupPutRequest({ visible: false, members }));
+    const id = made !== null && typeof made === 'object' ? (made as { id?: unknown }).id : undefined;
+    if (made === null || typeof id !== 'number') {
+      setGroupError('The hub could not make that group. It may have no room for another one.');
+      return;
+    }
+    setPicking(null);
+    setOpen(null);
+    setTarget(null);
+    // The hub collects a key's group that no key ended up using, so a refusal of the
+    // second request leaves nothing behind.
+    await request('button.set', buttonRequest(button, g, { op: 'toggle', group: id }));
+  }
 
   async function choose(g: GestureName, f: ButtonFunction) {
     setOpen(null);
@@ -168,6 +193,16 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
                     <Text style={[styles.optionText, { color: t.text }]}>{deviceTitle(e)}</Text>
                   </Pressable>
                 ))}
+                {bindable.length > 1 && button.bound_to === null && (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Several devices"
+                    onPress={() => setPicking(open)}
+                    style={styles.option}
+                  >
+                    <Text style={[styles.optionText, { color: t.text }]}>Several devices</Text>
+                  </Pressable>
+                )}
                 {functionsFor(null, open, scenes).map((f, i) => (
                   <Pressable key={`s${i}`} accessibilityRole="button" onPress={() => void choose(open, f)} style={styles.option}>
                     <Text style={[styles.optionText, { color: t.text }]}>{functionText(f, entities, scenes)}</Text>
@@ -186,6 +221,10 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
             )}
           </View>
         ) : null}
+
+        {groupError !== null && (
+          <Text style={[styles.foot, { color: t.bad }]}>{groupError}</Text>
+        )}
 
         {button.bound_to === null ? (
           <Text style={[styles.foot, { color: t.muted }]}>
@@ -240,6 +279,19 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
           />
         ) : null}
       </ScrollView>
+
+      {picking !== null && (
+        <NewGroupSheet
+          entities={bindable}
+          visible={picking !== null}
+          nameless
+          onClose={() => setPicking(null)}
+          onSave={(_name, members) => {
+            const g = picking;
+            if (g !== null) void chooseGroup(g, members);
+          }}
+        />
+      )}
     </View>
   );
 }

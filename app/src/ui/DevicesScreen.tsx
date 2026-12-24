@@ -4,6 +4,7 @@ import { Platform } from 'react-native';
 import { attrOf, canIdentifyDevice, canRemoveDevice, canUpdateFirmware, deviceStatus, isReachable, primarySwitch, sortedDevices, agoText, roomSummary, summaryText, type DeviceStatus } from '../model/devices';
 import { groupByRoom, roomChoices, roomCount } from '../model/rooms';
 import { gridItems } from '../model/grid';
+import { groupPutRequest, groupsIn, hiddenByGroups, visibleGroups } from '../model/groups';
 import { buttonsFor, gestureOfEvent } from '../model/buttons';
 import { ButtonSetupScreen } from './ButtonSetupScreen';
 import { useEntityActivity } from '../hooks/useEntityActivity';
@@ -14,6 +15,9 @@ import type { HomeState } from '../protocol/store';
 import { DeviceSheet } from './DeviceSheet';
 import { DeviceWidget } from './DeviceWidget';
 import { EmptyArt } from './EmptyArt';
+import { GroupSheet } from './GroupSheet';
+import { GroupWidget } from './GroupWidget';
+import { NewGroupSheet } from './NewGroupSheet';
 import { Glyph } from './Glyph';
 import { ScenesBar } from './ScenesBar';
 import { radius, useTheme } from './theme';
@@ -50,8 +54,10 @@ export function DevicesScreen({
   // it is an input, not a device the person adds or controls.  It has its own
   // card on the Hub screen (PresenceCard).
   const all = home.entities.filter((e) => e.device !== 'phone');
+  // A device a group stands for is drawn inside that group's tile, not twice.
+  const inGroups = hiddenByGroups(home.groups);
   // A remote that drives exactly one device lives in that device's sheet, not in the room.
-  const shown = new Set(gridItems(all, home.buttons).map((i) => i.id));
+  const shown = new Set(gridItems(all, home.buttons, inGroups).map((i) => i.id));
   const visible = all.filter((e) => shown.has(e.id));
   const allRooms = groupByRoom(sortedDevices(visible));
   // The rooms at the top as chips; null means all of them.
@@ -59,6 +65,14 @@ export function DevicesScreen({
   const rooms = activeRoom === null ? allRooms : allRooms.filter((r) => r.room === activeRoom);
   const roomNames = allRooms.map((r) => r.room).filter((r): r is string => r !== null);
   const [openId, setOpenId] = useState<number | null>(null);
+  const [openGroup, setOpenGroup] = useState<number | null>(null);
+  const [newGroup, setNewGroup] = useState(false);
+  const group = visibleGroups(home.groups).find((g) => g.id === openGroup) ?? null;
+  // Switching a group is one request to the hub, not a command per device: the hub
+  // decides which way a toggle goes and which members actually need telling.
+  const applyGroup = (id: number) => {
+    void commands.request('group.apply', { id, op: 'toggle' });
+  };
   const now = useNow(1000);
   // The activity of every device, not only the shown ones: a remote tucked inside a
   // device's sheet still has to light up when it is pressed.
@@ -115,6 +129,21 @@ export function DevicesScreen({
 
               {/* sensor widgets now carry the readings; climate tiles removed as duplicate */}
 
+              {groupsIn(room.room, home.groups).length > 0 && (
+                <View style={styles.cards}>
+                  {groupsIn(room.room, home.groups).map((g) => (
+                    <GroupWidget
+                      key={g.id}
+                      group={g}
+                      entities={all}
+                      onToggle={() => applyGroup(g.id)}
+                      onOpen={() => setOpenGroup(g.id)}
+                      cardStyle={styles.cardHalf}
+                    />
+                  ))}
+                </View>
+              )}
+
               <DeviceList
                 devices={room.devices}
                 statusOf={(e) => deviceStatus(home, e)}
@@ -150,7 +179,68 @@ export function DevicesScreen({
           </View>
         )}
 
+        {home.status === 'ready' && all.some((e) => primarySwitch(e) !== undefined) && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="New group"
+            onPress={() => setNewGroup(true)}
+            style={[styles.newGroup, { borderColor: t.border }]}
+          >
+            <Glyph name="plus" size={14} color={t.muted} />
+            <Text style={[styles.newGroupText, { color: t.muted }]}>New group</Text>
+          </Pressable>
+        )}
+
       </ScrollView>
+
+      {newGroup && (
+        <NewGroupSheet
+          entities={all}
+          visible={newGroup}
+          onClose={() => setNewGroup(false)}
+          onSave={(name, members) => {
+            void (async () => {
+              const ok = (await commands.request('group.put', groupPutRequest({ name, members }))) !== null;
+              if (ok) {
+                setNewGroup(false);
+                commands.notify(`Group ${name} saved`);
+              }
+            })();
+          }}
+        />
+      )}
+
+      {group && (
+        <GroupSheet
+          group={group}
+          entities={all}
+          visible={openGroup !== null}
+          onClose={() => setOpenGroup(null)}
+          onToggleMember={(e, on) => {
+            const sw = primarySwitch(e);
+            if (sw) commands.send(e.id, sw.id, on);
+          }}
+          onRename={(name) => {
+            void (async () => {
+              // The id goes along, so the hub changes this group instead of making another.
+              const args = groupPutRequest({ id: group.id, name, room: group.room, members: group.members });
+              const ok = (await commands.request('group.put', args)) !== null;
+              if (ok) commands.notify('Group renamed');
+            })();
+          }}
+          onDelete={() => {
+            void (async () => {
+              // A refusal is the hub's to explain (a remote may switch this group); the
+              // sheet stays open and the group stays on screen when it says no.
+              const ok = (await commands.request('group.del', { id: group.id })) !== null;
+              if (ok) {
+                setOpenGroup(null);
+                commands.notify('Group deleted');
+              }
+            })();
+          }}
+        />
+      )}
 
       {open && (
         <DeviceSheet
@@ -403,7 +493,9 @@ const styles = StyleSheet.create({
   tileValue: { fontSize: 20, fontWeight: '700', letterSpacing: -0.5 },
   tileLabel: { fontSize: 10, fontWeight: '500', marginTop: 4 },
 
-empty: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 40, gap: 6 },
+newGroup: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderWidth: 1, borderRadius: 14, paddingVertical: 11, marginTop: 4 },
+  newGroupText: { fontSize: 13, fontWeight: '600' },
+  empty: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 40, gap: 6 },
   emptyTitle: { fontSize: 18, fontWeight: '600', marginTop: 10 },
   emptyText: { fontSize: 14, textAlign: 'center' },
 });

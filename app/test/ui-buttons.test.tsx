@@ -269,3 +269,44 @@ describe('binding a remote straight to a device', () => {
     expect(request).toHaveBeenCalledWith('button.unbind', { entity: 0x0102, target: 0x0100 });
   });
 });
+
+describe('a key that switches several devices', () => {
+  it('makes an invisible group first, then points the key at it', async () => {
+    // The group belongs to the key: nobody can see it, so it carries no name.
+    // The screen also keeps `button.learn` going while it is open, so the calls that
+    // matter are picked out by their op, not by their order.
+    const request = vi.fn().mockImplementation((op: string) =>
+      Promise.resolve(op === 'group.put' ? { id: 7 } : { ok: true }));
+    show({ button: button({ seen: ['on'] }), request });
+    fireEvent.click(screen.getByLabelText('the top button'));
+    fireEvent.click(await screen.findByText(/several devices/i));
+    fireEvent.click(await screen.findByLabelText('Add Table to the group'));
+    fireEvent.click(screen.getByLabelText('Add Lamp to the group'));
+    fireEvent.click(screen.getByLabelText('Save group'));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith('group.put', { visible: false, members: [0x0100, 0x0101] }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith('button.set',
+        expect.objectContaining({ gesture: 'on', op: 'toggle', group: 7 })));
+  });
+
+  it('says so when the hub has no room for another group', async () => {
+    const request = vi.fn().mockImplementation((op: string) =>
+      Promise.resolve(op === 'group.put' ? null : { ok: true }));
+    show({ button: button({ seen: ['on'] }), request });
+    fireEvent.click(screen.getByLabelText('the top button'));
+    fireEvent.click(await screen.findByText(/several devices/i));
+    fireEvent.click(await screen.findByLabelText('Add Table to the group'));
+    fireEvent.click(screen.getByLabelText('Add Lamp to the group'));
+    fireEvent.click(screen.getByLabelText('Save group'));
+    // The key must not be left pointing at a group that was never made.
+    await waitFor(() => expect(screen.getByText(/could not make that group/i)).toBeTruthy());
+    expect(request.mock.calls.some(([op]) => op === 'button.set')).toBe(false);
+  });
+
+  it('does not offer several devices to a bound remote', () => {
+    show({ button: button({ seen: ['on'], bound_to: 0x0100 }) });
+    fireEvent.click(screen.getByLabelText('the top button'));
+    expect(screen.queryByText(/several devices/i)).toBeNull();
+  });
+});

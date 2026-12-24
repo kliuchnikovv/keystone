@@ -141,6 +141,9 @@ export function buttonRequest(b: Button, g: GestureName, f: ButtonFunction): Req
   if (f.target !== undefined) args.target = f.target;
   if (f.value !== undefined) args.value = f.value;
   if (f.scene !== undefined) args.scene = f.scene;
+  // A key that switches a group names the group instead of a device: one field or the
+  // other, never both, because the hub stores one target per key.
+  if (f.group !== undefined) args.group = f.group;
   return args;
 }
 
