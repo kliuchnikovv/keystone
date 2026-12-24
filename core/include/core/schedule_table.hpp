@@ -48,6 +48,8 @@ class ScheduleTable {
   static constexpr std::size_t   kEntryWireSizeV2 = 20;
   // Everything up to and including the action count; the actions follow it.
   static constexpr std::size_t   kEntryFixedV3 = 45;
+  static constexpr std::size_t   kMaxSerializedSize =
+      kHeaderSize + MaxSchedules * (kEntryFixedV3 + kMaxActions * kActionWireSize);
   static constexpr int           kDefaultMaxLateMin = 10;
   static constexpr std::int32_t  kNeverFired = -1;
 

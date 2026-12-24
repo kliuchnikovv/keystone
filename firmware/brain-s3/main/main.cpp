@@ -69,6 +69,8 @@
 #include "core/command_dispatcher.hpp"
 #include "core/reconciler.hpp"
 #include "core/ota_verifier.hpp"
+#include "core/action_runner.hpp"
+#include "core/automation_id.hpp"
 #include "core/rule_engine.hpp"
 #include "core/timer_table.hpp"
 #include "core/schedule_table.hpp"
@@ -439,6 +441,9 @@ Registry* g_reg = nullptr;
 core::RadioCoordinator<Registry>* g_coord = nullptr;  // set in app_main
 using Dispatcher = core::CommandDispatcher<Registry>;
 using Rules = core::RuleEngine<Dispatcher>;
+// The pending-action table. Sixteen rows, not eight: a single automation can leave
+// up to eight steps waiting, so eight rows was one automation's worth for the whole home.
+using Timers = core::TimerTable<16>;
 using Reconciler = core::Reconciler<Dispatcher>;
 
 // Multi-UART glue: presents itself to the core as a single core::Bus, routes
@@ -1406,30 +1411,42 @@ void restore_icons(core::EntityRegistry<>::Icons& icons) {
   nvs_close(h);
 }
 
-void persist_timers(const core::TimerTable<8>& timers,
-                    std::uint32_t now_monotonic_ms) {
+// The automation blobs are too big for the main loop's 8 KB stack (a full rule table
+// is ~2.6 KB), and only the main loop ever writes them, so they share one PSRAM buffer.
+// One space of automation numbers for all three tables: a rule, a schedule and a timer
+// are one kind of thing outside the hub, and two of them must never share a number. The
+// counter is picked up from each blob at load, so a number is never handed out twice
+// even after a reboot.
+core::IdSpace g_auto_ids;
+
+EXT_RAM_BSS_ATTR std::uint8_t g_blob[Rules::kMaxSerializedSize];
+static_assert(sizeof(g_blob) >= Timers::kMaxSerializedSize, "the timer blob must fit too");
+static_assert(sizeof(g_blob) >= core::ScheduleTable<8>::kMaxSerializedSize, "and the schedules");
+
+void persist_timers(const Timers& timers, std::uint32_t now_monotonic_ms) {
   nvs_handle_t h;
   if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return;
-  std::uint8_t buf[256];
-  std::size_t written = timers.save(buf, sizeof(buf), now_monotonic_ms);
+  const std::size_t written = timers.save(g_blob, sizeof(g_blob), now_monotonic_ms);
   if (written > 0) {
-    nvs_set_blob(h, "timers", buf, written);
-    nvs_commit(h);
-  } else {
+    nvs_set_blob(h, "timers", g_blob, written);
+  } else if (timers.active_count() == 0) {
     nvs_erase_key(h, "timers");
-    nvs_commit(h);
+  } else {
+    // Nothing is written and rows exist: the stored blob is left alone rather than
+    // erased, so a bug here costs the person nothing.
+    ESP_LOGE(kTag, "pending actions could not be written — keeping the stored ones");
   }
+  nvs_commit(h);
   nvs_close(h);
 }
 
-void restore_timers(core::TimerTable<8>& timers, std::uint32_t now_ms, std::uint64_t now_epoch_s) {
+void restore_timers(Timers& timers, std::uint32_t now_ms, std::uint64_t now_epoch_s) {
   nvs_handle_t h;
   if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return;
-  std::size_t sz = 0;
-  if (nvs_get_blob(h, "timers", nullptr, &sz) == ESP_OK && sz <= 256) {
-    std::uint8_t buf[256];
-    if (nvs_get_blob(h, "timers", buf, &sz) == ESP_OK) {
-      if (timers.load(buf, sz, now_ms, now_epoch_s)) {
+  std::size_t sz = sizeof(g_blob);
+  {
+    if (nvs_get_blob(h, "timers", g_blob, &sz) == ESP_OK) {
+      if (timers.load(g_blob, sz, now_ms, now_epoch_s)) {
         ESP_LOGI(kTag, "restored %u timer(s) from NVS",
                  static_cast<unsigned>(timers.active_count()));
       }
@@ -1443,12 +1460,13 @@ using Schedules = core::ScheduleTable<8>;
 void persist_schedules(const Schedules& sched) {
   nvs_handle_t h;
   if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return;
-  std::uint8_t buf[Schedules::kHeaderSize + 8 * Schedules::kEntryWireSize];
-  const std::size_t written = sched.save(buf, sizeof(buf));
-  if (sched.active_count() > 0 && written > 0) {
-    nvs_set_blob(h, "schedules", buf, written);
-  } else {
+  const std::size_t written = sched.save(g_blob, sizeof(g_blob));
+  if (written > 0) {
+    nvs_set_blob(h, "schedules", g_blob, written);
+  } else if (sched.active_count() == 0) {
     nvs_erase_key(h, "schedules");
+  } else {
+    ESP_LOGE(kTag, "schedules could not be written — keeping the stored ones");
   }
   nvs_commit(h);
   nvs_close(h);
@@ -1457,10 +1475,9 @@ void persist_schedules(const Schedules& sched) {
 void restore_schedules(Schedules& sched) {
   nvs_handle_t h;
   if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return;
-  std::uint8_t buf[Schedules::kHeaderSize + 8 * Schedules::kEntryWireSize];
-  std::size_t sz = sizeof(buf);
-  if (nvs_get_blob(h, "schedules", buf, &sz) == ESP_OK) {
-    if (sched.load(buf, sz)) {
+  std::size_t sz = sizeof(g_blob);
+  if (nvs_get_blob(h, "schedules", g_blob, &sz) == ESP_OK) {
+    if (sched.load(g_blob, sz, &g_auto_ids)) {
       ESP_LOGI(kTag, "restored %u schedule(s) from NVS",
                static_cast<unsigned>(sched.active_count()));
     } else {
@@ -1745,18 +1762,23 @@ QueueHandle_t g_scene_q = nullptr;
 // only queues the group and the main loop switches it. One word: id in the low byte, op above.
 QueueHandle_t g_group_q = nullptr;
 
-void rule_fire_hook(void* /*ctx*/, std::size_t slot, const core::Rule& r) {
-  if (r.action_entity != core::kSceneTarget) t_cmd_src = core::CmdSource::Rule;  // the engine sends right after
-  ev_attr(core::EventKind::Rule, r.action_entity, r.action_attr, &r.action_value, 0, static_cast<std::uint16_t>(slot));
-}
+// The numbers of rules that fired and whose steps the main loop still has to run.
+QueueHandle_t g_auto_q = nullptr;
 
-bool rule_action_hook(void* /*ctx*/, std::uint16_t entity, std::uint8_t attr, const hubproto::Value& /*v*/,
-                      std::uint32_t /*now*/) {
-  if (entity != core::kSceneTarget) return false;
-  if (g_scene_q == nullptr || xQueueSend(g_scene_q, &attr, 0) != pdTRUE) {
-    ESP_LOGW(kTag, "rule: scene queue full, scene %u not applied", static_cast<unsigned>(attr));
+void rule_fire_hook(void* /*ctx*/, std::size_t /*slot*/, const core::Rule& /*r*/) {}
+
+// Rules are evaluated on the UART task, which must not touch the registry, the
+// dispatcher or the flash. So the hook does one thing: it puts the rule's number in a
+// queue, and the main loop looks the rule up and runs its steps. Looking it up again
+// is deliberate — a rule edited in the moment between firing and running runs as the
+// person last wrote it, not as it was.
+void rule_actions_hook(void* /*ctx*/, const core::Rule& r, const core::ActionList& /*actions*/,
+                       std::uint32_t /*now*/) {
+  const std::uint8_t id = r.id;
+  if (g_auto_q == nullptr || xQueueSend(g_auto_q, &id, 0) != pdTRUE) {
+    ESP_LOGW(kTag, "rule #%u fired but the queue is full — its steps were dropped",
+             static_cast<unsigned>(id));
   }
-  return true;  // handled either way: it is not a command for an entity
 }
 
 // The name of the scene an action points at, or nullptr (not a scene action / scene gone).
@@ -1764,6 +1786,31 @@ const char* scene_name_for(std::uint16_t entity, std::uint8_t attr) {
   if (entity != core::kSceneTarget || g_scenes == nullptr) return nullptr;
   const auto* sc = g_scenes->find_by_id(attr);
   return sc != nullptr ? sc->name : nullptr;
+}
+
+// Does any step of any automation apply this scene? Every step is looked at, not just
+// the first: a scene used by the third step of a rule is still in use, and deleting it
+// would leave that step pointing at nothing.
+template <typename R, typename S, typename T>
+bool scene_used_by_automation(const R& rules, const S& sched, const T& timers, std::uint8_t id) {
+  const auto holds = [&](const core::ActionList& l) {
+    for (std::uint8_t k = 0; k < l.count; ++k) {
+      if (l.items[k].entity == core::kSceneTarget && l.items[k].attr == id) return true;
+    }
+    return false;
+  };
+  for (std::size_t i = 0; i < rules.rule_count(); ++i) {
+    if (holds(rules.rule_at(i)->actions)) return true;
+  }
+  for (std::size_t i = 0; i < S::capacity(); ++i) {
+    const auto* sd = sched.get(i);
+    if (sd != nullptr && holds(sd->actions)) return true;
+  }
+  for (std::size_t i = 0; i < T::capacity(); ++i) {
+    const auto* tm = timers.get(i);
+    if (tm != nullptr && tm->action.entity == core::kSceneTarget && tm->action.attr == id) return true;
+  }
+  return false;
 }
 
 // Ask the coordinator to bind (or unbind) a remote straight to a device. The remote may be
@@ -2113,12 +2160,13 @@ void restore_desired(Reconciler& rec) {
 void persist_rules(const Rules& rules) {
   nvs_handle_t h;
   if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return;
-  std::uint8_t buf[Rules::kHeaderSize + 16 * Rules::kEntryWireSize];
-  const std::size_t n = rules.stored_count() == 0 ? 0 : rules.save(buf, sizeof(buf));
+  const std::size_t n = rules.stored_count() == 0 ? 0 : rules.save(g_blob, sizeof(g_blob));
   if (n > 0) {
-    nvs_set_blob(h, "rules", buf, n);
-  } else {
+    nvs_set_blob(h, "rules", g_blob, n);
+  } else if (rules.stored_count() == 0) {
     nvs_erase_key(h, "rules");
+  } else {
+    ESP_LOGE(kTag, "rules could not be written — keeping the stored ones");
   }
   nvs_commit(h);
   nvs_close(h);
@@ -2127,10 +2175,9 @@ void persist_rules(const Rules& rules) {
 void restore_rules(Rules& rules) {
   nvs_handle_t h;
   if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return;
-  std::uint8_t buf[Rules::kHeaderSize + 16 * Rules::kEntryWireSize];
-  std::size_t sz = sizeof(buf);
-  if (nvs_get_blob(h, "rules", buf, &sz) == ESP_OK) {
-    if (rules.load(buf, sz)) {
+  std::size_t sz = sizeof(g_blob);
+  if (nvs_get_blob(h, "rules", g_blob, &sz) == ESP_OK) {
+    if (rules.load(g_blob, sz, &g_auto_ids)) {
       ESP_LOGI(kTag, "restored %u rule(s) from NVS", static_cast<unsigned>(rules.rule_count()));
     } else {
       ESP_LOGW(kTag, "stored rules are corrupt — ignored");
@@ -2396,13 +2443,13 @@ void handle_rule(Req* r, const Registry& reg, Rules& rules) {
       const core::Rule* ru = rules.rule_at(i);
       char t[48], a[48], ov[24], av[24];
       fmt_target(t, sizeof(t), reg, ru->trigger_entity, ru->trigger_attr);
-      if (ru->action_entity == core::kSceneTarget) {
-        const char* sn = scene_name_for(ru->action_entity, ru->action_attr);
+      if (ru->actions.first().entity == core::kSceneTarget) {
+        const char* sn = scene_name_for(ru->actions.first().entity, ru->actions.first().attr);
         std::snprintf(a, sizeof(a), "scene %s", sn != nullptr ? sn : "?");
         av[0] = '\0';
       } else {
-        fmt_target(a, sizeof(a), reg, ru->action_entity, ru->action_attr);
-        fmt_value(av, sizeof(av), ru->action_value.type, ru->action_value);
+        fmt_target(a, sizeof(a), reg, ru->actions.first().entity, ru->actions.first().attr);
+        fmt_value(av, sizeof(av), ru->actions.first().value.type, ru->actions.first().value);
       }
       if (ru->match != nullptr) {
         std::snprintf(ov, sizeof(ov), "<builtin>");
@@ -2412,7 +2459,7 @@ void handle_rule(Req* r, const Registry& reg, Rules& rules) {
         fmt_value(ov, sizeof(ov), ru->operand.type, ru->operand);
       }
       off += static_cast<std::size_t>(std::snprintf(
-          out + off, cap - off, ru->action_entity == core::kSceneTarget ? "  #%u  %s %s %s  ->  %s%s" : "  #%u  %s %s %s  ->  %s = %s",
+          out + off, cap - off, ru->actions.first().entity == core::kSceneTarget ? "  #%u  %s %s %s  ->  %s%s" : "  #%u  %s %s %s  ->  %s = %s",
           static_cast<unsigned>(i), t, op_str(ru->op), ov, a, av));
       if (ru->window_start != core::kNoWindow && off < cap) {
         char w1[24], w2[24];
@@ -2487,21 +2534,21 @@ void handle_rule(Req* r, const Registry& reg, Rules& rules) {
         std::snprintf(out, cap, "%s: no such scene\n", argv[base + 2]);
         return;
       }
-      ru.action_entity = core::kSceneTarget;
-      ru.action_attr = sc->id;
-      ru.action_value = hubproto::Value::make_bool(true);
+      ru.actions.first().entity = core::kSceneTarget;
+      ru.actions.first().attr = sc->id;
+      ru.actions.first().value = hubproto::Value::make_bool(true);
       tail_from = base + 3;
     } else {
       if (!reg.resolve(argv[base + 1], aid) || reg.find(aid) == nullptr) {
         std::snprintf(out, cap, "%s: action entity not found\n", argv[base + 1]);
         return;
       }
-      if (!parse_attr(argv[base + 2], ru.action_attr) || !reg.value_type_of(aid, ru.action_attr, avt)) {
+      if (!parse_attr(argv[base + 2], ru.actions.first().attr) || !reg.value_type_of(aid, ru.actions.first().attr, avt)) {
         std::snprintf(out, cap, "%s: action attribute unknown for that entity\n", argv[base + 2]);
         return;
       }
-      ru.action_entity = aid;
-      if (!parse_value(argv[base + 3], avt, ru.action_value)) {
+      ru.actions.first().entity = aid;
+      if (!parse_value(argv[base + 3], avt, ru.actions.first().value)) {
         std::snprintf(out, cap, "%s: bad value for that attribute\n", argv[base + 3]);
         return;
       }
@@ -2679,34 +2726,6 @@ void run_scene(Dispatcher& disp, Registry& reg, std::uint8_t scene_id, std::uint
            static_cast<unsigned>(res.sent), static_cast<unsigned>(res.skipped));
 }
 
-void run_action(Dispatcher& disp, Registry& reg, std::uint32_t now, const char* kind,
-                std::size_t slot, std::uint16_t entity_id, std::uint8_t attr_id,
-                const hubproto::Value& val) {
-  const core::EventKind trigger = std::strcmp(kind, "timer") == 0 ? core::EventKind::Timer : core::EventKind::Schedule;
-  if (entity_id == core::kSceneTarget) {
-    ev_attr(trigger, entity_id, attr_id, nullptr, 0, static_cast<std::uint16_t>(slot));
-    run_scene(disp, reg, attr_id, now, kind);
-    return;
-  }
-  hubproto::Value v = val;
-  if (is_toggle(val)) {
-    hubproto::Value cur{};
-    if (!reg.get_value(entity_id, attr_id, cur) || cur.type != hubproto::ValueType::Bool) {
-      ESP_LOGW(kTag, "%s #%u: toggle skipped, state of 0x%04x unknown", kind,
-               static_cast<unsigned>(slot), static_cast<unsigned>(entity_id));
-      return;
-    }
-    v = hubproto::Value::make_bool(!cur.as_bool());
-  }
-  ev_attr(trigger, entity_id, attr_id, &v, 0, static_cast<std::uint16_t>(slot));
-  CmdSrcScope src(cmd_src_of(kind));
-  std::uint16_t seq = 0;
-  disp.send(entity_id, attr_id, v, now, seq);
-  ESP_LOGI(kTag, "%s #%u fired: entity 0x%04x attr 0x%02x (seq=%u)", kind,
-           static_cast<unsigned>(slot), static_cast<unsigned>(entity_id),
-           static_cast<unsigned>(attr_id), static_cast<unsigned>(seq));
-}
-
 // True while the hub is re-publishing a gesture it counted itself, so the press handler does
 // not count its own echo. inject_inbound fans out on the calling task, so a flag is enough.
 bool g_btn_injecting = false;
@@ -2784,12 +2803,104 @@ bool sweep_orphan_groups(std::uint8_t keep = 0) {
   return changed;
 }
 
+void queue_scene(std::uint8_t scene_id) {
+  if (g_scene_q == nullptr || xQueueSend(g_scene_q, &scene_id, 0) != pdTRUE) {
+    ESP_LOGW(kTag, "scene queue full, scene %u not applied", static_cast<unsigned>(scene_id));
+  }
+}
+
 void queue_group(std::uint8_t group_id, core::GroupOp op) {
   const std::uint16_t word =
       static_cast<std::uint16_t>(group_id) | static_cast<std::uint16_t>(static_cast<std::uint8_t>(op) << 8);
   if (g_group_q == nullptr || xQueueSend(g_group_q, &word, 0) != pdTRUE) {
     ESP_LOGW(kTag, "button: group queue full, group %u not switched", static_cast<unsigned>(group_id));
   }
+}
+
+// ---- automations: one runner for all three kinds -------------------------------------
+//
+// A rule, a schedule and a timer all end in the same thing: a list of steps, some for
+// now and some for later. core::ActionRunner decides which is which; the brain gives it
+// a way to send one step and a table to park the rest in. Everything here runs on the
+// main loop — rules fire on the UART task and only queue their number (see
+// rule_actions_hook), because that task must not touch the registry, the dispatcher or
+// the flash.
+Timers* g_timers = nullptr;
+Dispatcher* g_disp = nullptr;
+Registry* g_runner_reg = nullptr;
+core::ActionRunner<Timers>* g_runner = nullptr;
+
+// What the step being sent belongs to, for the event log and the command's source tag.
+struct RunnerWhat {
+  const char* kind = "automation";
+  std::uint16_t ref = 0;      // the automation's number, for the log and the history
+  std::uint32_t now = 0;      // the monotonic clock the dispatcher counts retries from
+};
+RunnerWhat g_runner_what;
+
+core::GroupOp group_op_of(const hubproto::Value& v) {
+  if (is_toggle(v)) return core::GroupOp::Toggle;
+  return v.as_bool() ? core::GroupOp::On : core::GroupOp::Off;
+}
+
+bool runner_send(void* /*ctx*/, const core::Action& a) {
+  const core::EventKind trigger = std::strcmp(g_runner_what.kind, "timer") == 0
+                                      ? core::EventKind::Timer
+                                      : (std::strcmp(g_runner_what.kind, "schedule") == 0
+                                             ? core::EventKind::Schedule
+                                             : core::EventKind::Rule);
+  if (a.entity == core::kSceneTarget) {
+    ev_attr(trigger, a.entity, a.attr, nullptr, 0, g_runner_what.ref);
+    queue_scene(a.attr);
+    return true;
+  }
+  if (a.entity == core::kGroupTarget) {
+    ev_attr(trigger, a.entity, a.attr, nullptr, 0, g_runner_what.ref);
+    queue_group(a.attr, group_op_of(a.value));
+    return true;
+  }
+  if (g_disp == nullptr || g_runner_reg == nullptr) return false;
+  hubproto::Value v = a.value;
+  if (is_toggle(a.value)) {
+    hubproto::Value cur{};
+    if (!g_runner_reg->get_value(a.entity, a.attr, cur) || cur.type != hubproto::ValueType::Bool) {
+      ESP_LOGW(kTag, "%s: toggle skipped, state of 0x%04x unknown", g_runner_what.kind,
+               static_cast<unsigned>(a.entity));
+      return false;
+    }
+    v = hubproto::Value::make_bool(!cur.as_bool());
+  }
+  ev_attr(trigger, a.entity, a.attr, &v, 0, g_runner_what.ref);
+  CmdSrcScope src(cmd_src_of(g_runner_what.kind));
+  std::uint16_t seq = 0;
+  g_disp->send(a.entity, a.attr, v, g_runner_what.now, seq);
+  ESP_LOGI(kTag, "%s #%u: entity 0x%04x attr 0x%02x (seq=%u)", g_runner_what.kind,
+           static_cast<unsigned>(g_runner_what.ref), static_cast<unsigned>(a.entity),
+           static_cast<unsigned>(a.attr), static_cast<unsigned>(seq));
+  return true;
+}
+
+void runner_failed(void* /*ctx*/, const core::Action& a, core::ActionFail why) {
+  ESP_LOGW(kTag, "automation #%u: step for 0x%04x %s", static_cast<unsigned>(g_runner_what.ref),
+           static_cast<unsigned>(a.entity),
+           why == core::ActionFail::NoRoom ? "has nowhere to wait" : "has nowhere to go");
+}
+
+// Run one automation's list: its immediate steps go out, its later ones are parked.
+// `visible` says whether the parked rows are a timer the person made (shown as the
+// automation itself) or the tail of a rule or a schedule.
+void run_automation(std::uint8_t id, bool visible, const char* name, const char* kind,
+                    const core::ActionList& list, std::uint32_t now, std::uint64_t epoch) {
+  if (g_runner == nullptr) return;
+  g_runner_what = RunnerWhat{kind, id, now};
+  g_runner->run(id, visible, name, list, now, epoch);
+}
+
+// One step whose wait is over.
+void fire_pending(const core::PendingAction& row, std::uint32_t now) {
+  if (g_runner == nullptr) return;
+  g_runner_what = RunnerWhat{row.visible ? "timer" : "automation", row.owner, now};
+  g_runner->fire(row.action);
 }
 
 void run_gesture(ChipRouter& bus, Dispatcher& disp, Registry& reg, std::uint32_t now,
@@ -4233,7 +4344,7 @@ core::app::ChipView app_chip_view(std::uint8_t id, const Registry& reg,
   return v;
 }
 
-std::uint32_t app_timer_left_s(const core::TimerTable<8>::Timer& tm, std::uint32_t now) {
+std::uint32_t app_timer_left_s(const Timers::Timer& tm, std::uint32_t now) {
   if (tm.has_wall_deadline && s_time_synced) {
     const time_t cur = time(nullptr);
     return static_cast<std::uint64_t>(cur) < tm.deadline_epoch_s
@@ -4244,12 +4355,100 @@ std::uint32_t app_timer_left_s(const core::TimerTable<8>::Timer& tm, std::uint32
   return rem > 0 ? static_cast<std::uint32_t>(rem / 1000) : 0;
 }
 
+// ---- one automation, as a client sees it --------------------------------------------
+//
+// Steps are copied into a caller-owned buffer because a scene step goes out by name and
+// the name lives in the scene table, not in the step.
+void fill_actions(const core::ActionList& list, core::app::ActionView* out) {
+  for (std::uint8_t i = 0; i < list.count; ++i) {
+    const core::Action& a = list.items[i];
+    out[i] = core::app::ActionView{};
+    out[i].entity = a.entity;
+    out[i].attr = a.attr;
+    out[i].value = a.value;
+    out[i].after = a.delay_s;
+    out[i].scene = scene_name_for(a.entity, a.attr);
+  }
+}
+
+core::app::AutomationView rule_view(const core::Rule& r, core::app::ActionView* acts) {
+  fill_actions(r.actions, acts);
+  core::app::AutomationView v;
+  v.id = r.id;
+  v.kind = "rule";
+  v.name = r.name;
+  v.enabled = r.enabled;
+  v.actions = acts;
+  v.action_count = r.actions.count;
+  v.has_when = true;
+  v.when_entity = r.trigger_entity;
+  v.when_attr = r.trigger_attr;
+  v.when_op = r.match != nullptr ? "any" : core::app::cmp_name(r.op);
+  v.when_has_value = r.match == nullptr && r.op != core::CmpOp::Always;
+  v.when_value = r.operand;
+  v.window_start = r.window_start;
+  v.window_end = r.window_end;
+  v.has_cond = r.has_cond;
+  v.cond_entity = r.cond_entity;
+  v.cond_attr = r.cond_attr;
+  v.cond_op = core::app::cmp_name(r.cond_op);
+  v.cond_value = r.cond_operand;
+  v.cooldown_s = r.cooldown_s;
+  return v;
+}
+
+core::app::AutomationView schedule_view(const Schedules::Schedule& sc, core::app::ActionView* acts) {
+  fill_actions(sc.actions, acts);
+  core::app::AutomationView v;
+  v.id = sc.id;
+  v.kind = "schedule";
+  v.name = sc.name;
+  v.enabled = sc.enabled;
+  v.actions = acts;
+  v.action_count = sc.actions.count;
+  v.has_time = true;
+  v.minute_of_day = sc.minute_of_day;
+  v.weekdays = sc.weekdays;
+  v.once_day = sc.once_day;
+  return v;
+}
+
+// A timer automation is its waiting rows: one entry, one step per row, and the countdown
+// of the soonest of them.
+core::app::AutomationView timer_view(const Timers& timers, std::uint8_t owner, std::uint32_t now,
+                                     core::app::ActionView* acts, const char*& name_out) {
+  core::app::AutomationView v;
+  v.id = owner;
+  v.kind = "timer";
+  v.actions = acts;
+  v.has_left = true;
+  v.left_s = 0;
+  bool first = true;
+  for (std::size_t i = 0; i < Timers::capacity() && v.action_count < core::kMaxActions; ++i) {
+    const auto* row = timers.get(i);
+    if (row == nullptr || row->owner != owner) continue;
+    auto& a = acts[v.action_count++];
+    a = core::app::ActionView{};
+    a.entity = row->action.entity;
+    a.attr = row->action.attr;
+    a.value = row->action.value;
+    a.after = row->action.delay_s;
+    a.scene = scene_name_for(row->action.entity, row->action.attr);
+    const auto left = static_cast<std::int64_t>(app_timer_left_s(*row, now));
+    if (first || left < v.left_s) v.left_s = left;
+    if (first) name_out = row->name;
+    first = false;
+  }
+  v.name = name_out;
+  return v;
+}
+
 // The snapshot's view of the home, adapted to core::app::encode_snapshot_part.
 struct AppSource {
   const Registry& reg;
   const Rules& rules;
   const Schedules& sched;
-  const core::TimerTable<8>& timers;
+  const Timers& timers;
   const Scenes& scenes;
   const core::RadioCoordinator<Registry>& coord;
   std::uint32_t now;
@@ -4259,7 +4458,9 @@ struct AppSource {
   std::size_t n_chips = 0;
   std::uint8_t sched_slots[8] = {};
   std::size_t n_sched = 0;
-  std::uint8_t timer_slots[8] = {};
+  // A timer automation is one entry however many rows it holds, so the snapshot
+  // collects owners, not slots.
+  std::uint8_t timer_owners[Timers::capacity()] = {};
   std::size_t n_timers = 0;
   std::uint8_t scene_slots[8] = {};
   std::size_t n_scenes = 0;
@@ -4279,7 +4480,7 @@ struct AppSource {
   std::uint8_t group_slots[Groups::kMaxGroups] = {};
   std::size_t n_groups = 0;
 
-  AppSource(const Registry& r, const Rules& ru, const Schedules& sc, const core::TimerTable<8>& tm,
+  AppSource(const Registry& r, const Rules& ru, const Schedules& sc, const Timers& tm,
             const Scenes& scn, const core::RadioCoordinator<Registry>& co, std::uint32_t t)
       : reg(r), rules(ru), sched(sc), timers(tm), scenes(scn), coord(co), now(t) {
     for (std::size_t i = 0; i < reg.size() && n_ents < 64; ++i) {
@@ -4291,7 +4492,13 @@ struct AppSource {
       if (g_monitor->info(id) != nullptr || coord.chip_known(id)) chips[n_chips++] = id;
     }
     for (std::uint8_t i = 0; i < 8; ++i) if (sched.get(i) != nullptr) sched_slots[n_sched++] = i;
-    for (std::uint8_t i = 0; i < 8; ++i) if (timers.get(i) != nullptr) timer_slots[n_timers++] = i;
+    for (std::size_t i = 0; i < Timers::capacity(); ++i) {
+      const auto* row = timers.get(i);
+      if (row == nullptr || !row->visible) continue;
+      bool seen = false;
+      for (std::size_t k = 0; k < n_timers; ++k) seen = seen || timer_owners[k] == row->owner;
+      if (!seen) timer_owners[n_timers++] = row->owner;
+    }
     for (std::uint8_t i = 0; i < 8; ++i) if (scenes.get(i) != nullptr) scene_slots[n_scenes++] = i;
     if (g_groups != nullptr) {
       for (std::size_t i = 0; i < Groups::kMaxGroups; ++i) {
@@ -4308,13 +4515,23 @@ struct AppSource {
     }
   }
 
+  // The i-th automation: the rules first, then the schedules, then the timers. One
+  // order, used by both the snapshot and the fingerprint, so an entry never moves
+  // between them.
+  core::app::AutomationView automation_at(std::size_t i, core::app::ActionView* acts) const {
+    if (i < rules.rule_count()) return rule_view(*rules.rule_at(i), acts);
+    i -= rules.rule_count();
+    if (i < n_sched) return schedule_view(*sched.get(sched_slots[i]), acts);
+    i -= n_sched;
+    const char* name = nullptr;
+    return timer_view(timers, timer_owners[i], now, acts, name);
+  }
+
   std::size_t count(core::app::Section s) const {
     switch (s) {
       case core::app::Section::Entities: return n_ents;
       case core::app::Section::Chips: return n_chips;
-      case core::app::Section::Rules: return rules.rule_count();
-      case core::app::Section::Schedules: return n_sched;
-      case core::app::Section::Timers: return n_timers;
+      case core::app::Section::Automations: return rules.rule_count() + n_sched + n_timers;
       case core::app::Section::Scenes: return n_scenes;
       case core::app::Section::Buttons: return n_buttons;
       case core::app::Section::Groups: return n_groups;
@@ -4331,21 +4548,9 @@ struct AppSource {
       case core::app::Section::Chips:
         core::app::write_chip(w, app_chip_view(chips[i], reg, coord));
         break;
-      case core::app::Section::Rules: {
-        const auto* ru = rules.rule_at(i);
-        core::app::write_rule(w, i, *ru, scene_name_for(ru->action_entity, ru->action_attr));
-        break;
-      }
-      case core::app::Section::Schedules: {
-        const auto* sc = sched.get(sched_slots[i]);
-        core::app::write_schedule(w, sched_slots[i], *sc, scene_name_for(sc->entity_id, sc->attr_id));
-        break;
-      }
-      case core::app::Section::Timers: {
-        const auto* tm = timers.get(timer_slots[i]);
-        core::app::write_timer(w, core::app::TimerView{timer_slots[i], tm->entity_id, tm->attr_id, tm->value,
-                                                       app_timer_left_s(*tm, now),
-                                                       scene_name_for(tm->entity_id, tm->attr_id)});
+      case core::app::Section::Automations: {
+        core::app::ActionView acts[core::kMaxActions]{};
+        core::app::write_automation(w, automation_at(i, acts));
         break;
       }
       case core::app::Section::Scenes:
@@ -4389,16 +4594,19 @@ struct AppSource {
       const char* icon = reg.icon_of(e.entity_id);
       if (icon != nullptr) mix(icon, std::strlen(icon) + 1);
     }
-    char tmp[512];
-    for (std::size_t i = 0; i < rules.rule_count(); ++i) {
+    // Everything a client draws of an automation — its number, its name, its switch and
+    // every step with its own delay — is mixed in by writing the very JSON the client
+    // gets. A field left out of write_automation is a field the clients are never told
+    // about: it is stored, the snapshot never goes out, and the app shows it until the
+    // next reconnect takes it away. (A group's picture was lost exactly that way.)
+    char tmp[1024];
+    const std::size_t n_autos = rules.rule_count() + n_sched + n_timers;
+    for (std::size_t i = 0; i < n_autos; ++i) {
       core::JsonWriter w(tmp, sizeof(tmp));
-      core::app::write_rule(w, i, *rules.rule_at(i), scene_name_for(rules.rule_at(i)->action_entity, rules.rule_at(i)->action_attr));
-      mix(tmp, w.size());
-    }
-    for (std::size_t i = 0; i < n_sched; ++i) {
-      core::JsonWriter w(tmp, sizeof(tmp));
-      core::app::write_schedule(w, sched_slots[i], *sched.get(sched_slots[i]),
-                                scene_name_for(sched.get(sched_slots[i])->entity_id, sched.get(sched_slots[i])->attr_id));
+      core::app::ActionView acts[core::kMaxActions]{};
+      auto v = automation_at(i, acts);
+      v.has_left = false;  // a countdown changes every second: it is not structure
+      core::app::write_automation(w, v);
       mix(tmp, w.size());
     }
     char big[1024];
@@ -4426,12 +4634,6 @@ struct AppSource {
       const std::uint8_t vis = g->visible ? 1u : 0u;
       mix(&vis, 1);
       mix(g->members, sizeof(g->members[0]) * g->count);
-    }
-    for (std::size_t i = 0; i < n_timers; ++i) {  // no left_s: it changes every second
-      const auto* tm = timers.get(timer_slots[i]);
-      mix(&tm->entity_id, sizeof(tm->entity_id));
-      mix(&tm->attr_id, 1);
-      mix(tm->value.raw, 4);
     }
     return h;
   }
@@ -4675,7 +4877,7 @@ void hub_action_request(HubAction kind, std::uint32_t now, std::uint32_t delay_m
 }
 
 void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp, Registry& reg, Rules& rules,
-                    Schedules& sched, core::TimerTable<8>& timers, Scenes& scenes, std::uint32_t now) {
+                    Schedules& sched, Timers& timers, Scenes& scenes, std::uint32_t now) {
   using namespace core::app;
   core::JsonReader reader;
   const ClientMsg m = decode_client(reader, in.text, in.len);
@@ -4800,26 +5002,29 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
         }
       }
     }
-  } else if (!std::strcmp(op, "rule.add")) {
-    o = rule_add(reg, scenes, rules, reader, m.args);
-    if (o.ok) persist_rules(rules);
-  } else if (!std::strcmp(op, "rule.del")) {
-    o = rule_del(rules, reader, m.args);
-    if (o.ok) persist_rules(rules);
-  } else if (!std::strcmp(op, "schedule.add")) {
-    o = schedule_add(reg, scenes, sched, reader, m.args, local_today());
-    if (o.ok) persist_schedules(sched);
-  } else if (!std::strcmp(op, "schedule.del")) {
-    o = schedule_del(sched, reader, m.args);
-    if (o.ok) persist_schedules(sched);
-  } else if (!std::strcmp(op, "timer.add")) {
+  } else if (!std::strcmp(op, "automation.add") || !std::strcmp(op, "automation.set") ||
+             !std::strcmp(op, "automation.del") || !std::strcmp(op, "automation.enable")) {
     time_t epoch = 0;
     if (s_time_synced) time(&epoch);
-    o = timer_add(reg, scenes, timers, reader, m.args, now, static_cast<std::uint64_t>(epoch));
-    if (o.ok) persist_timers(timers, now);
-  } else if (!std::strcmp(op, "timer.cancel")) {
-    o = timer_cancel(timers, reader, m.args);
-    if (o.ok) persist_timers(timers, now);
+    const auto wall = static_cast<std::uint64_t>(epoch);
+    if (!std::strcmp(op, "automation.add")) {
+      o = automation_add(reg, scenes, *g_groups, rules, sched, timers, g_auto_ids, reader, m.args,
+                         now, wall, local_today());
+    } else if (!std::strcmp(op, "automation.set")) {
+      o = automation_set(reg, scenes, *g_groups, rules, sched, timers, g_auto_ids, reader, m.args,
+                         now, wall, local_today());
+    } else if (!std::strcmp(op, "automation.del")) {
+      o = automation_del(rules, sched, timers, reader, m.args);
+    } else {
+      o = automation_enable(rules, sched, timers, reader, m.args);
+    }
+    // Which table changed is not worth working out: all three are small, and an edit a
+    // reboot forgets is worse than three writes nobody notices.
+    if (o.ok) {
+      persist_rules(rules);
+      persist_schedules(sched);
+      persist_timers(timers, now);
+    }
   } else if (!std::strcmp(op, "wifi.set")) {
     char ssid[core::kMaxSsidLen + 2], pass[core::kMaxPasswordLen + 4];
     o = wifi_parse(reader, m.args, ssid, sizeof(ssid), pass, sizeof(pass));
@@ -5103,16 +5308,7 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
     if (o.ok) persist_scenes(scenes);
   } else if (!std::strcmp(op, "scene.del")) {
     o = scene_del(scenes, reader, m.args, [&](std::uint8_t id) {
-      for (std::size_t i = 0; i < 8; ++i) {
-        const auto* s = sched.get(i);
-        if (s != nullptr && s->entity_id == core::kSceneTarget && s->attr_id == id) return true;
-        const auto* t = timers.get(i);
-        if (t != nullptr && t->entity_id == core::kSceneTarget && t->attr_id == id) return true;
-      }
-      for (std::size_t i = 0; i < rules.rule_count(); ++i) {
-        const auto* ru = rules.rule_at(i);
-        if (ru->action_entity == core::kSceneTarget && ru->action_attr == id) return true;
-      }
+      if (scene_used_by_automation(rules, sched, timers, id)) return true;
       if (g_buttons != nullptr && g_btn_mu != nullptr) {
         xSemaphoreTake(g_btn_mu, portMAX_DELAY);
         const bool on_a_button = g_buttons->uses_scene(id);
@@ -6425,15 +6621,48 @@ extern "C" void app_main(void) {
 
   // Persistent timers table (survives reboots via NVS). PSRAM-backed storage
   // (EXT_RAM_BSS_ATTR) to keep internal-DRAM BSS small for Matter+BLE on S3.
-  static EXT_RAM_BSS_ATTR core::TimerTable<8> timer_table;
+  static EXT_RAM_BSS_ATTR Timers timer_table;
   time_t boot_now = 0;
   if (s_time_synced) time(&boot_now);
   restore_timers(timer_table, now_ms(nullptr), static_cast<std::uint64_t>(boot_now));
+  g_timers = &timer_table;
+  g_disp = &disp;
+  g_runner_reg = &reg;
+  static EXT_RAM_BSS_ATTR core::ActionRunner<Timers> runner(timer_table, &runner_send, nullptr);
+  runner.set_fail_hook(&runner_failed, nullptr);
+  g_runner = &runner;
+  g_auto_q = xQueueCreate(8, sizeof(std::uint8_t));
 
   // Recurring time-of-day actions (`at HH:MM …`); they only run once the clock is
   // synced, in local time (see `tz`).
   static EXT_RAM_BSS_ATTR Schedules schedule_table;
   restore_schedules(schedule_table);
+
+  // A blob written before automations had numbers leaves its rows without one. Every
+  // table has been read by now, so the counter is at its high-water mark: hand a number
+  // to each unnumbered pending action, in the order rules, schedules, timers.
+  {
+    struct Probe { const Rules* rules; const Schedules* sched; const Timers* timers; } probe{
+        &rules, &schedule_table, &timer_table};
+    const auto taken = [](void* ctx, std::uint8_t id) {
+      auto* p = static_cast<Probe*>(ctx);
+      return p->rules->find_by_id(id) != nullptr || p->sched->find_by_id(id) != nullptr ||
+             p->timers->has_owner(id);
+    };
+    struct Next { core::IdSpace* ids; bool (*taken)(void*, std::uint8_t); void* ctx; } next{
+        &g_auto_ids, taken, &probe};
+    const std::size_t adopted = timer_table.adopt_unowned(
+        [](void* c) {
+          auto* n = static_cast<Next*>(c);
+          return n->ids->alloc(n->taken, n->ctx);
+        },
+        &next);
+    if (adopted > 0) {
+      ESP_LOGI(kTag, "gave a number to %u pending action(s) stored before automations had one",
+               static_cast<unsigned>(adopted));
+      persist_timers(timer_table, now_ms(nullptr));
+    }
+  }
 
   // Scenes: named groups of actions (`scene`), applied from the console or the app.
   static EXT_RAM_BSS_ATTR Scenes scene_store;
@@ -6460,7 +6689,7 @@ extern "C" void app_main(void) {
       break;
     }
   }
-  rules.set_action_hook(&rule_action_hook, nullptr);
+  rules.set_actions_hook(&rule_actions_hook, nullptr);
   rules.set_fire_hook(&rule_fire_hook, nullptr);
   rules.set_sun(&sun_cb, nullptr);
   restore_location();
@@ -6807,19 +7036,15 @@ extern "C" void app_main(void) {
 
     // Fire due timers.
     struct TimerFireContext {
-      Dispatcher*   disp;
-      Registry*     reg;
       std::uint32_t now_ms;
       bool          fired;
     };
-    TimerFireContext fc{&disp, &reg, t, false};
+    TimerFireContext fc{t, false};
     timer_table.poll(t, s_time_synced ? static_cast<std::uint64_t>(time(nullptr)) : 0,
-                     [](void* ctx, std::size_t slot, std::uint16_t entity_id,
-                        std::uint8_t attr_id, const hubproto::Value& val) {
+                     [](void* ctx, std::size_t /*slot*/, const core::PendingAction& row) {
                        auto* c = static_cast<TimerFireContext*>(ctx);
                        c->fired = true;
-                       run_action(*c->disp, *c->reg, c->now_ms, "timer", slot, entity_id,
-                                  attr_id, val);
+                       fire_pending(row, c->now_ms);
                      }, &fc);
     if (fc.fired) {
       persist_timers(timer_table, t);
@@ -6836,14 +7061,37 @@ extern "C" void app_main(void) {
       const bool have_sun = sun_today(sun);
       const std::size_t n = schedule_table.poll(
           local,
-          [](void* ctx, std::size_t slot, const Schedules::Schedule& s) {
+          [](void* ctx, std::size_t /*slot*/, const Schedules::Schedule& s) {
             auto* c = static_cast<TimerFireContext*>(ctx);
-            run_action(*c->disp, *c->reg, c->now_ms, "schedule", slot, s.entity_id,
-                       s.attr_id, s.value);
+            run_automation(s.id, false, s.name, "schedule", s.actions, c->now_ms,
+                           s_time_synced ? static_cast<std::uint64_t>(time(nullptr)) : 0);
           },
           &fc, core::ScheduleTable<8>::kDefaultMaxLateMin, have_sun ? &sun : nullptr);
       // Saved after a fire (keeps last_fired_day across reboots, drops a finished one-off) and after an expired one-off was dropped.
       if (schedule_table.take_pruned() || n > 0) persist_schedules(schedule_table);
+    }
+
+    // The steps of rules that fired (their numbers were queued on the UART task). The
+    // rule is looked up again here: it may have been edited in between, and the person's
+    // latest wording is the one that should run.
+    {
+      std::uint8_t rule_id = 0;
+      bool armed = false;
+      for (int n = 0; n < 4 && xQueueReceive(g_auto_q, &rule_id, 0) == pdTRUE; ++n) {
+        const core::Rule* r = rules.find_by_id(rule_id);
+        if (r == nullptr) continue;  // deleted between firing and running
+        const bool waits = [&] {
+          for (std::uint8_t k = 0; k < r->actions.count; ++k) {
+            if (r->actions.items[k].delay_s != 0) return true;
+          }
+          return false;
+        }();
+        run_automation(rule_id, false, r->name, "rule", r->actions, t,
+                       s_time_synced ? static_cast<std::uint64_t>(time(nullptr)) : 0);
+        armed = armed || waits;
+      }
+      // A step that waits is a row in the table: it has to survive a reboot, like a timer.
+      if (armed) persist_timers(timer_table, t);
     }
 
     // Scenes that rules asked for (queued by the rule hook in the UART task).
@@ -7229,22 +7477,22 @@ extern "C" void app_main(void) {
               std::int32_t rem = static_cast<std::int32_t>(tm->when_monotonic_ms - t);
               left = rem > 0 ? static_cast<std::uint32_t>(rem / 1000) : 0;
             }
-            const char* name = reg.name_of(tm->entity_id);
-            if (tm->entity_id == core::kSceneTarget) {
-              const char* sn = scene_name_for(tm->entity_id, tm->attr_id);
+            const char* name = reg.name_of(tm->action.entity);
+            if (tm->action.entity == core::kSceneTarget) {
+              const char* sn = scene_name_for(tm->action.entity, tm->action.attr);
               off += static_cast<std::size_t>(std::snprintf(
                   r->out + off, r->out_cap - off, "#%u: scene %s in %us\n", static_cast<unsigned>(i),
                   sn != nullptr ? sn : "?", static_cast<unsigned>(left)));
             } else if (name != nullptr) {
               off += static_cast<std::size_t>(std::snprintf(
                   r->out + off, r->out_cap - off, "#%u: 0x%04x (%s) -> %s in %us\n",
-                  static_cast<unsigned>(i), static_cast<unsigned>(tm->entity_id), name,
-                  timer_action_text(tm->value), static_cast<unsigned>(left)));
+                  static_cast<unsigned>(i), static_cast<unsigned>(tm->action.entity), name,
+                  timer_action_text(tm->action.value), static_cast<unsigned>(left)));
             } else {
               off += static_cast<std::size_t>(std::snprintf(
                   r->out + off, r->out_cap - off, "#%u: 0x%04x -> %s in %us\n",
-                  static_cast<unsigned>(i), static_cast<unsigned>(tm->entity_id),
-                  timer_action_text(tm->value), static_cast<unsigned>(left)));
+                  static_cast<unsigned>(i), static_cast<unsigned>(tm->action.entity),
+                  timer_action_text(tm->action.value), static_cast<unsigned>(left)));
             }
             if (off >= r->out_cap) break;
           }
@@ -7313,21 +7561,21 @@ extern "C" void app_main(void) {
             any = true;
             char dbuf[40], tbuf[24];
             core::format_time_point(s->minute_of_day, tbuf, sizeof(tbuf));
-            if (s->entity_id == core::kSceneTarget) {
-              const char* sn = scene_name_for(s->entity_id, s->attr_id);
+            if (s->actions.first().entity == core::kSceneTarget) {
+              const char* sn = scene_name_for(s->actions.first().entity, s->actions.first().attr);
               off += static_cast<std::size_t>(std::snprintf(
                   r->out + off, r->out_cap - off, "#%u: %s %s  scene %s\n", static_cast<unsigned>(i), tbuf,
                   schedule_when(*s, dbuf, sizeof(dbuf)), sn != nullptr ? sn : "?"));
               continue;
             }
-            const char* name = reg.name_of(s->entity_id);
+            const char* name = reg.name_of(s->actions.first().entity);
             off += static_cast<std::size_t>(std::snprintf(
                 r->out + off, r->out_cap - off, "#%u: %s %s  0x%04x%s%s%s -> %s\n",
                 static_cast<unsigned>(i), tbuf,
                 schedule_when(*s, dbuf, sizeof(dbuf)),
-                static_cast<unsigned>(s->entity_id), name != nullptr ? " (" : "",
+                static_cast<unsigned>(s->actions.first().entity), name != nullptr ? " (" : "",
                 name != nullptr ? name : "", name != nullptr ? ")" : "",
-                timer_action_text(s->value)));
+                timer_action_text(s->actions.first().value)));
           }
           if (!any) {
             std::snprintf(r->out, r->out_cap, "no schedules\n");
@@ -7875,16 +8123,7 @@ extern "C" void app_main(void) {
               const auto* sc = scene_store.find(argv[2]);
               bool used = false;
               if (sc != nullptr) {
-                for (std::size_t i = 0; i < 8; ++i) {
-                  const auto* sd = schedule_table.get(i);
-                  const auto* tm = timer_table.get(i);
-                  used = used || (sd != nullptr && sd->entity_id == core::kSceneTarget && sd->attr_id == sc->id) ||
-                         (tm != nullptr && tm->entity_id == core::kSceneTarget && tm->attr_id == sc->id);
-                }
-                for (std::size_t i = 0; i < rules.rule_count(); ++i) {
-                  const auto* ru = rules.rule_at(i);
-                  used = used || (ru->action_entity == core::kSceneTarget && ru->action_attr == sc->id);
-                }
+                used = scene_used_by_automation(rules, schedule_table, timer_table, sc->id);
                 if (!used && g_buttons != nullptr && g_btn_mu != nullptr) {
                   xSemaphoreTake(g_btn_mu, portMAX_DELAY);
                   used = g_buttons->uses_scene(sc->id);  // scene ids are reused

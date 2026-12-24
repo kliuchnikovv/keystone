@@ -256,6 +256,11 @@ class RuleEngine {
   static constexpr std::size_t   kEntryWireSizeV2 = 36;
   // Everything up to and including the action count; the actions follow it.
   static constexpr std::size_t   kEntryFixedV3 = 61;
+  // The biggest a saved blob can be: every slot used, every slot holding a full
+  // action list. A caller sizes its buffer from this — one too small makes save()
+  // return 0, and a caller that reads that as "nothing to store" erases the key.
+  static constexpr std::size_t   kMaxSerializedSize =
+      kHeaderSize + MaxRules * (kEntryFixedV3 + kMaxActions * kActionWireSize);
 
   // The id counter travels in the blob header, so numbers are not reused after
   // a reboot either.

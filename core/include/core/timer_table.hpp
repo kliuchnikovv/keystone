@@ -54,6 +54,7 @@ class TimerTable {
   static constexpr std::size_t   kHeaderSize = 6;
   static constexpr std::size_t   kEntryWireSizeV2 = 22;
   static constexpr std::size_t   kEntryWireSize = 59;
+  static constexpr std::size_t   kMaxSerializedSize = kHeaderSize + MaxTimers * kEntryWireSize;
 
   // Maximum age (in seconds) of an expired timer on boot that we still apply.
   // Beyond this threshold, an overdue timer is considered stale and dropped.
@@ -154,6 +155,21 @@ class TimerTable {
 
   // Number of active timers.
   static constexpr std::size_t capacity() noexcept { return MaxTimers; }
+
+  // A blob written before automations had numbers leaves its rows with no owner.
+  // Such a row can be neither shown as an automation nor cancelled, so each one is
+  // given a number of its own at load. Returns how many were adopted.
+  std::size_t adopt_unowned(std::uint8_t (*next)(void*), void* ctx) noexcept {
+    if (next == nullptr) return 0;
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < MaxTimers; ++i) {
+      if (!timers_[i].active || timers_[i].owner != 0) continue;
+      timers_[i].owner = next(ctx);
+      timers_[i].visible = true;
+      ++n;
+    }
+    return n;
+  }
 
   // How many rows this automation still holds. An edit needs to know before it
   // takes anything away: a replacement that cannot fit must leave the old one alone.

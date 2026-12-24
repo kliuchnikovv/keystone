@@ -347,3 +347,25 @@ TEST_CASE("an overdue row older than kDefaultMaxOverdueSeconds is dropped on res
   REQUIRE(in_time.load(buf, n, 0, 1700000060 + 5));
   CHECK(in_time.active_count() == 1);
 }
+
+TEST_CASE("rows left without an owner are given one, so they can be shown and cancelled") {
+  core::TimerTable<4> t;
+  core::Action a{};
+  a.entity = 0x0100;
+  a.attr = 1;
+  a.value = hubproto::Value::make_bool(false);
+  a.delay_s = 60;
+  REQUIRE(t.arm(0, true, nullptr, a, 1000) >= 0);  // a row from a v2 blob: no owner
+  REQUIRE(t.arm(0, true, nullptr, a, 1000) >= 0);
+  REQUIRE(t.arm(7, true, "Heater", a, 1000) >= 0);  // one that already has one
+
+  std::uint8_t next = 10;
+  const std::size_t given = t.adopt_unowned([](void* ctx) { return (*static_cast<std::uint8_t*>(ctx))++; }, &next);
+  CHECK(given == 2);
+  CHECK(next == 12);
+  CHECK(t.get(0)->owner == 10);
+  CHECK(t.get(1)->owner == 11);
+  CHECK(t.get(2)->owner == 7);  // untouched
+  CHECK(t.cancel_owner(10) == 1);
+  CHECK(t.cancel_owner(11) == 1);
+}
