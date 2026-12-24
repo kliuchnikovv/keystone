@@ -197,6 +197,123 @@ func TestRelayServer(t *testing.T) {
 		}
 	})
 
+	t.Run("two remote clients talk to the hub at the same time", func(t *testing.T) {
+		readOpen := func() int64 {
+			for {
+				_, data, err := tunnel.Read(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s := string(data)
+				if strings.HasPrefix(s, "!open:") {
+					return parseCID(strings.TrimPrefix(s, "!open:"))
+				}
+				if !strings.HasPrefix(s, "!close:") {
+					t.Fatalf("want !open:<cid>, got %q", s)
+				}
+			}
+		}
+
+		c1, _, err := websocket.Dial(ctx, wsBase+"/client/home", nil)
+		if err != nil {
+			t.Fatalf("client 1 dial: %v", err)
+		}
+		defer c1.Close(websocket.StatusNormalClosure, "")
+		cid1 := readOpen()
+		if err := tunnel.Write(ctx, websocket.MessageText, []byte(fmt.Sprintf("!ready:%d", cid1))); err != nil {
+			t.Fatal(err)
+		}
+
+		c2, _, err := websocket.Dial(ctx, wsBase+"/client/home", nil)
+		if err != nil {
+			t.Fatalf("client 2 dial: %v", err)
+		}
+		defer c2.Close(websocket.StatusNormalClosure, "")
+		cid2 := readOpen()
+		if cid2 == cid1 {
+			t.Fatalf("expected distinct cids, both got %d", cid1)
+		}
+		if err := tunnel.Write(ctx, websocket.MessageText, []byte(fmt.Sprintf("!ready:%d", cid2))); err != nil {
+			t.Fatal(err)
+		}
+
+		// Both clients send to the hub and both receive their own replies.
+		if err := c1.Write(ctx, websocket.MessageText, []byte(`{"from":1}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := c2.Write(ctx, websocket.MessageText, []byte(`{"from":2}`)); err != nil {
+			t.Fatal(err)
+		}
+		seen := map[string]bool{}
+		for len(seen) < 2 {
+			_, data, err := tunnel.Read(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen[string(data)] = true
+		}
+		if !seen[fmt.Sprintf(`%d:{"from":1}`, cid1)] || !seen[fmt.Sprintf(`%d:{"from":2}`, cid2)] {
+			t.Fatalf("unexpected tunnel frames: %v", seen)
+		}
+
+		if err := tunnel.Write(ctx, websocket.MessageText, []byte(fmt.Sprintf(`%d:{"to":1}`, cid1))); err != nil {
+			t.Fatal(err)
+		}
+		if err := tunnel.Write(ctx, websocket.MessageText, []byte(fmt.Sprintf(`%d:{"to":2}`, cid2))); err != nil {
+			t.Fatal(err)
+		}
+		_, d1, err := c1.Read(ctx)
+		if err != nil {
+			t.Fatalf("client 1 read: %v", err)
+		}
+		_, d2, err := c2.Read(ctx)
+		if err != nil {
+			t.Fatalf("client 2 read: %v", err)
+		}
+		if string(d1) != `{"to":1}` || string(d2) != `{"to":2}` {
+			t.Fatalf("got c1=%q c2=%q", d1, d2)
+		}
+	})
+
+	t.Run("an abrupt client disconnect still sends !close to the tunnel", func(t *testing.T) {
+		c, _, err := websocket.Dial(ctx, wsBase+"/client/home", nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		var cid int64
+		for {
+			_, data, err := tunnel.Read(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := string(data)
+			if strings.HasPrefix(s, "!open:") {
+				cid = parseCID(strings.TrimPrefix(s, "!open:"))
+				break
+			}
+			if !strings.HasPrefix(s, "!close:") {
+				t.Fatalf("want !open:<cid>, got %q", s)
+			}
+		}
+		if err := tunnel.Write(ctx, websocket.MessageText, []byte(fmt.Sprintf("!ready:%d", cid))); err != nil {
+			t.Fatal(err)
+		}
+		// CloseNow tears down the TCP socket without a WebSocket close frame,
+		// canceling req.Context() on the relay before handleClient writes !close.
+		_ = c.CloseNow()
+
+		wantClose := fmt.Sprintf("!close:%d", cid)
+		for {
+			_, data, err := tunnel.Read(ctx)
+			if err != nil {
+				t.Fatalf("waiting for %s: %v", wantClose, err)
+			}
+			if string(data) == wantClose {
+				break
+			}
+		}
+	})
+
 	t.Run("a hub with a secret of its own uses it", func(t *testing.T) {
 		soloCtx, soloCancel := context.WithCancel(ctx)
 		defer soloCancel()

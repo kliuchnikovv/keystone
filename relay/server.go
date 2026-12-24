@@ -41,10 +41,18 @@ type conn struct {
 	mu sync.Mutex
 }
 
+const writeTimeout = 5 * time.Second
+
 func (c *conn) write(ctx context.Context, msg string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.c.Write(ctx, websocket.MessageText, []byte(msg))
+}
+
+func (c *conn) writeTimeout(parent context.Context, msg string) error {
+	wctx, cancel := context.WithTimeout(parent, writeTimeout)
+	defer cancel()
+	return c.write(wctx, msg)
 }
 
 func (c *conn) close(status websocket.StatusCode, reason string) {
@@ -479,7 +487,13 @@ func (r *relay) handleTunnel(w http.ResponseWriter, req *http.Request, hubID, ip
 				cid := parseCID(msg[:idx])
 				payload := msg[idx+1:]
 				if cws := h.getClient(cid); cws != nil {
-					_ = cws.write(ctx, payload)
+					if err := cws.writeTimeout(ctx, payload); err != nil {
+						if dropped := h.takeClient(cid); dropped != nil {
+							r.log("client", fmt.Sprintf("%s#%d write failed — dropping", hubID, cid))
+							dropped.close(websocket.StatusGoingAway, "write failed")
+							_ = conn.writeTimeout(ctx, fmt.Sprintf("!close:%d", cid))
+						}
+					}
 				}
 			}
 		}
@@ -514,7 +528,7 @@ func (r *relay) handleClient(w http.ResponseWriter, req *http.Request, hubID str
 		conn.close(websocket.StatusTryAgainLater, "too many clients")
 		return
 	}
-	_ = tunnel.write(ctx, fmt.Sprintf("!open:%d", cid))
+	_ = tunnel.writeTimeout(ctx, fmt.Sprintf("!open:%d", cid))
 	r.log("client", fmt.Sprintf("%s#%d connected", hubID, cid))
 
 	for {
@@ -530,17 +544,21 @@ func (r *relay) handleClient(w http.ResponseWriter, req *http.Request, hubID str
 		if over {
 			r.log("client", fmt.Sprintf("%s#%d sent too much before the hub was ready — dropping", hubID, cid))
 			conn.close(websocket.StatusMessageTooBig, "too much buffered")
-			h.takeClient(cid)
-			_ = tunnel.write(ctx, fmt.Sprintf("!close:%d", cid))
+			if h.takeClient(cid) != nil {
+				_ = tunnel.writeTimeout(context.Background(), fmt.Sprintf("!close:%d", cid))
+			}
 			return
 		}
 		if forward {
-			_ = tunnel.write(ctx, fmt.Sprintf("%d:%s", cid, msg))
+			_ = tunnel.writeTimeout(ctx, fmt.Sprintf("%d:%s", cid, msg))
 		}
 	}
 
-	h.takeClient(cid)
-	_ = tunnel.write(ctx, fmt.Sprintf("!close:%d", cid))
+	// Use a fresh context: req.Context() is already canceled when the client drops TCP,
+	// so writing with ctx would fail with context.Canceled and leak the client slot on the hub.
+	if h.takeClient(cid) != nil {
+		_ = tunnel.writeTimeout(context.Background(), fmt.Sprintf("!close:%d", cid))
+	}
 	r.log("client", fmt.Sprintf("%s#%d disconnected", hubID, cid))
 }
 
