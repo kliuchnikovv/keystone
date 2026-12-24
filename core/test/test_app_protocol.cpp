@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/app_protocol.hpp"
+#include "core/group_table.hpp"
 #include "core/entity_registry.hpp"
 
 using namespace core;
@@ -730,6 +731,51 @@ TEST_CASE("the snapshot splits parts with buttons in them") {
   CHECK(out.ok);
   CHECK(out.items[static_cast<int>(Section::Buttons)] == 12);
   CHECK(out.frames > 1);
+}
+
+TEST_CASE("a key that switches a group is written as a group, not as a device") {
+  // The group rides in the binding as a reserved entity id. Printed as `target` it would read
+  // as a device 65533 that the app would then fail to find.
+  ButtonMap4 m;
+  m.note_seen(0x0104, hubproto::attr::ButtonEvent::On);
+  ButtonMap4::Binding g;
+  g.op = core::Op::Toggle;
+  g.entity = core::kGroupTarget;
+  g.attr = 7;
+  REQUIRE(m.set(0x0104, core::Gesture::On, g) == ButtonMap4::Err::Ok);
+
+  const std::string j = button_json(*m.find(0x0104), false);
+  CHECK(j.find("{\"gesture\":\"on\",\"op\":\"toggle\",\"group\":7}") != std::string::npos);
+  CHECK(j.find("\"target\"") == std::string::npos);
+}
+
+TEST_CASE("a group is written with its members") {
+  core::GroupTable<4, 4> t;
+  const std::uint16_t members[] = {0x0100, 0x0101};
+  const int slot = t.put(0, "Lamps", true, "Office", members, 2);
+  REQUIRE(slot >= 0);
+
+  char buf[512];
+  JsonWriter w(buf, sizeof(buf));
+  core::app::write_group(w, *t.get(static_cast<std::size_t>(slot)));
+  const std::string j(w.c_str(), w.size());
+  CHECK(j.find("\"id\":1") != std::string::npos);
+  CHECK(j.find("\"name\":\"Lamps\"") != std::string::npos);
+  CHECK(j.find("\"room\":\"Office\"") != std::string::npos);
+  CHECK(j.find("\"visible\":true") != std::string::npos);
+  CHECK(j.find("\"members\":[256,257]") != std::string::npos);
+
+  // A group that belongs to a key has no name and no room; the keys are still there, empty,
+  // so a client never has to tell "absent" from "not set".
+  const std::uint16_t one[] = {0x0100};
+  const int hidden = t.put(0, "", false, "", one, 1);
+  REQUIRE(hidden >= 0);
+  JsonWriter w2(buf, sizeof(buf));
+  core::app::write_group(w2, *t.get(static_cast<std::size_t>(hidden)));
+  const std::string h(w2.c_str(), w2.size());
+  CHECK(h.find("\"visible\":false") != std::string::npos);
+  CHECK(h.find("\"name\":\"\"") != std::string::npos);
+  CHECK(h.find("\"room\":\"\"") != std::string::npos);
 }
 
 TEST_CASE("the snapshot carries the groups") {

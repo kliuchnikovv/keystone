@@ -232,6 +232,21 @@ class ButtonMap {
     return false;
   }
 
+  /** A group is gone for good: every key that switched it stops doing anything. Group ids are
+   *  handed out again, so a key left pointing at a dead id would switch the next group made. */
+  bool forget_group(std::uint8_t group_id) noexcept {
+    bool changed = false;
+    for (Button& e : items_) {
+      if (!e.active) continue;
+      for (Binding& b : e.gestures) {
+        if (b.entity != kGroupTarget || b.attr != group_id || b.op == Op::None) continue;
+        b = Binding{};
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   /** Does any key switch this group? A group a key points at must not be deleted: the key
    *  stores the id, and the next group made would inherit it. */
   bool uses_group(std::uint8_t group_id) const noexcept {

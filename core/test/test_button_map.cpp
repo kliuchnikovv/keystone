@@ -340,3 +340,29 @@ TEST_CASE("ButtonMap says whether a remote is bound straight to a device") {
   m.unbind(0x0104);
   CHECK(m.is_bound(0x0104) == false);
 }
+
+TEST_CASE("ButtonMap forgets the keys that switched a group that is gone") {
+  // Group ids are handed out again. A key still pointing at a dead id would switch whatever
+  // group is made next — a light in another room, as far as its owner is concerned.
+  Map m;
+  m.note_seen(0x0100, hubproto::attr::ButtonEvent::On);
+  m.note_seen(0x0100, hubproto::attr::ButtonEvent::Off);
+  Map::Binding g;
+  g.op = core::Op::Toggle;
+  g.entity = core::kGroupTarget;
+  g.attr = 5;
+  REQUIRE(m.set(0x0100, core::Gesture::On, g) == Map::Err::Ok);
+  Map::Binding other;
+  other.op = core::Op::Toggle;
+  other.entity = 0x0101;
+  REQUIRE(m.set(0x0100, core::Gesture::Off, other) == Map::Err::Ok);
+
+  CHECK(m.forget_group(5));
+  CHECK_FALSE(m.forget_group(5));  // nothing left to forget
+  CHECK_FALSE(m.uses_group(5));
+  const auto* b = m.find(0x0100);
+  REQUIRE(b != nullptr);
+  CHECK(b->gestures[static_cast<std::size_t>(core::Gesture::On)].op == core::Op::None);
+  // The key that switches a device is untouched.
+  CHECK(b->gestures[static_cast<std::size_t>(core::Gesture::Off)].op == core::Op::Toggle);
+}
