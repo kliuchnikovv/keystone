@@ -717,7 +717,9 @@ TEST_CASE("a bound button carries bound_to and no gesture functions") {
 
 TEST_CASE("the snapshot has a buttons section") {
   CHECK(std::string(section_key(Section::Buttons)) == "buttons");
-  CHECK(kSections == 7);
+  CHECK(std::string(section_key(Section::Groups)) == "groups");
+  // Every section has to be written: a count that drifts from the enum silently drops one.
+  CHECK(kSections == static_cast<int>(Section::Groups) + 1);
 }
 
 TEST_CASE("the snapshot splits parts with buttons in them") {
