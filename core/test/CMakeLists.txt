@@ -4,6 +4,7 @@ add_executable(core_tests
   test_smoke.cpp
   test_action_list.cpp
   test_automation_id.cpp
+  test_action_runner.cpp
   test_uart_transport.cpp
   test_entity_registry.cpp
   test_radio_coordinator.cpp
