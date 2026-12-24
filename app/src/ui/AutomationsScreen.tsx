@@ -135,7 +135,9 @@ export function AutomationsScreen({ home, commands }: { home: HomeState; command
           <>
             {adding?.section === 'automations' ? (
               <NewAutomation
+                home={home}
                 entities={home.entities}
+                groups={home.groups}
                 scenes={home.scenes}
                 hasLocation={!!home.hub?.location}
                 busy={commands.busy}

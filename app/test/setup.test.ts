@@ -112,14 +112,14 @@ describe('first-time setup against a hub in setup mode', () => {
     await until(() => msgs.some((m) => m.type === 'welcome'), 'welcome');
     expect(msgs.find((m) => m.type === 'welcome')).toMatchObject({ setup: true });
     ws.send(JSON.stringify({ type: 'cmd', id: 1, entity: 0x0100, attr: 1, value: true }));
-    for (const [id, op] of [[2, 'rule.add'], [3, 'name.set'], [4, 'scene.apply'], [5, 'wifi.set'], [6, 'pair'], [7, 'location.set']] as const) {
+    for (const [id, op] of [[2, 'automation.add'], [3, 'name.set'], [4, 'scene.apply'], [5, 'wifi.set'], [6, 'pair'], [7, 'location.set']] as const) {
       ws.send(JSON.stringify({ type: 'req', id, op, args: {} }));
     }
     await until(() => msgs.filter((m) => m.type === 'res' || m.type === 'error').length === 7, 'seven refusals');
     expect(msgs.find((m) => m.type === 'error' && m.id === 1)).toMatchObject({ code: 'unsupported' });
     for (const id of [2, 3, 4, 5, 6, 7]) expect(msgs.find((m) => m.type === 'res' && m.id === id)).toMatchObject({ ok: false, code: 'unsupported' });
     expect(msgs.some((m) => m.type === 'snapshot' || m.type === 'state')).toBe(false);
-    expect(hub.rules).toEqual([]);
+    expect(hub.automations).toEqual([]);
     ws.close();
   });
 

@@ -160,7 +160,7 @@ describe('the cache', () => {
   it('drops a group that makes no sense instead of losing the rest', async () => {
     const { decodeCache } = await import('../src/protocol/cache');
     const raw = JSON.stringify({
-      v: 1, savedAt: 1000, url: 'wss://hub/ws',
+      v: 2, savedAt: 1000, url: 'wss://hub/ws',
       groups: [{ id: 'three' }, { id: 3, name: 'Lamps', room: null, visible: true, members: [1] }],
     });
     const back = decodeCache(raw);

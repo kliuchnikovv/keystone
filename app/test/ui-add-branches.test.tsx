@@ -55,27 +55,29 @@ describe('the add menu', () => {
     await openApp();
     openAddMenu();
     fireEvent.click(screen.getByLabelText('Automation'));
-    await screen.findByText('What should trigger it?');
-    expect(screen.getByLabelText('Schedule')).toBeTruthy();
-    expect(screen.getByLabelText('Timer')).toBeTruthy();
-    expect(screen.getByLabelText('Rule')).toBeTruthy();
+    // One editor now: the recipes this home can run, and the way to build one by hand.
+    await screen.findByText('What should happen?');
+    expect(screen.getByLabelText('Build it yourself')).toBeTruthy();
+    expect(screen.queryByLabelText('Schedule')).toBeNull();
+    expect(screen.queryByLabelText('Timer')).toBeNull();
+    expect(screen.queryByLabelText('Rule')).toBeNull();
   });
 
-  it('Automation leads to the rule editor', async () => {
+  it('Automation leads to the editor', async () => {
     await openApp();
     openAddMenu();
     fireEvent.click(screen.getByLabelText('Automation'));
-    await screen.findByText('What should trigger it?');
-    fireEvent.click(screen.getByLabelText('Rule'));
-    // The rule editor: the WHEN block.
-    await waitFor(() => expect(screen.getByText('WHEN')).toBeTruthy());
+    await screen.findByText('What should happen?');
+    fireEvent.click(screen.getByLabelText('Build it yourself'));
+    // The editor: the WHEN block.
+    await waitFor(() => expect(screen.getByText('What starts it?')).toBeTruthy());
   });
 
   it('the dock is hidden while a branch is open', async () => {
     await openApp();
     openAddMenu();
     fireEvent.click(screen.getByLabelText('Automation'));
-    await screen.findByText('What should trigger it?');
+    await screen.findByText('What should happen?');
     expect(screen.queryByLabelText('Settings')).toBeNull();
   });
 });

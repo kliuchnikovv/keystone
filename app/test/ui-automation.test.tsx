@@ -10,10 +10,11 @@ import { Home } from '../src/ui/Home';
 import type { Entity } from '../src/protocol/messages';
 import { AutomationBuilder, type AutomationBuilderProps } from '../src/ui/AutomationBuilder';
 import { NewAutomation, type NewAutomationProps } from '../src/ui/NewAutomation';
-import { attrOptions, emptyAutomationDraft, PRESET_AUTOMATIONS, type ActionDraft, type AutomationDraft } from '../src/model/automation';
+import { attrOptions, emptyAutomationDraft, type ActionDraft, type AutomationDraft } from '../src/model/automation';
 import { AutomationTimeline } from '../src/ui/AutomationTimeline';
 import { useState } from 'react';
 import { MockHub, defaultEntities } from '../tools/mock-hub/hub';
+import { initialState } from '../src/protocol/store';
 
 const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLike;
 vi.mock('../src/native/position', () => ({ locatePhone: vi.fn() }));
@@ -315,7 +316,7 @@ describe('Automations that apply a scene', () => {
 
   it('a scene that something uses cannot be deleted, and the hub says why', async () => {
     hub.scenes.push(night);
-    hub.schedules.push({ index: 0, time: '22:00', days: 'daily', scene: 'night' });
+    hub.automations.push({ id: 1, kind: 'schedule', name: null, enabled: true, time: '22:00', days: 'daily', then: [{ scene: 'night' }] });
     await openApp();
     click('Automations');
     click('Scenes');
@@ -522,11 +523,13 @@ describe('The automation builder', () => {
     );
   });
 
-  it('an example that still needs a device says so instead of sending anything', async () => {
-    const preset = PRESET_AUTOMATIONS.find((p) => p.id === 'off-after-delay')!.make();
-    const { onSubmit } = renderBuilder({ ...preset, minutes: '5' });
+  it('a step with no device says so instead of sending anything', async () => {
+    const { onSubmit } = renderBuilder({
+      ...emptyAutomationDraft('delay'),
+      actions: [{ option: null, value: '', scene: null, after: 300 }],
+    });
     click('Save automation');
-    expect(await screen.findByText('Pick a device')).toBeTruthy();
+    expect(await screen.findByText(/Then: Pick a device/)).toBeTruthy();
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
@@ -548,14 +551,15 @@ describe('The automation builder', () => {
 
 // ---- the way in: examples first, then the builder -----------------------------------------
 
-describe('The examples screen', () => {
+describe('The recipes screen', () => {
   const entities = defaultEntities();
 
-  const renderExamples = (over: Partial<NewAutomationProps> = {}) => {
+  const renderRecipes = (over: Partial<NewAutomationProps> = {}) => {
     const onSubmit = vi.fn(async () => true);
     const onCancel = vi.fn();
     render(
       <NewAutomation
+        home={{ ...initialState, entities }}
         entities={entities}
         scenes={[]}
         hasLocation={false}
@@ -568,135 +572,85 @@ describe('The examples screen', () => {
     return { onSubmit, onCancel };
   };
 
-  it('lists every example, plus a way to start from scratch', () => {
-    // with a scene in the hub, the scene example belongs to the list
-    renderExamples({ scenes: [{ name: 'night', actions: [{ entity: 0x0101, attr: 1, value: true }] }] });
-    for (const p of PRESET_AUTOMATIONS) expect(screen.getByLabelText(p.label)).toBeTruthy();
-    expect(screen.getByLabelText('From scratch')).toBeTruthy();
+  it('lists the recipes this home can run, plus the way to build one by hand', () => {
+    renderRecipes();
+    // the mock home has a plug, a lamp and a motion sensor
+    expect(screen.getByLabelText('Turn something off a while after it goes on')).toBeTruthy();
+    expect(screen.getByLabelText('Switch everything off at night')).toBeTruthy();
+    expect(screen.getByLabelText('Turn the light on when there is motion')).toBeTruthy();
+    expect(screen.getByLabelText('Build it yourself')).toBeTruthy();
+    // no phone in this home: the two arriving-and-leaving recipes are not offered
+    expect(screen.queryByLabelText('Turn the light on when I get home')).toBeNull();
   });
 
-  it('an example opens the builder with its fields filled in', () => {
-    renderExamples();
-    click('Turn something off at night');
+  it('a recipe opens the editor filled in, and says what it is built from', () => {
+    renderRecipes();
+    expect(screen.getByText(/devices that say when they are switched on/)).toBeTruthy();
+    click('Switch everything off at night');
     expect((screen.getByLabelText('Time') as HTMLInputElement).value).toBe('23:00');
     expect(screen.getByLabelText('Save automation')).toBeTruthy();
   });
 
-  it('"from scratch" asks what starts it, then opens an empty builder', () => {
-    renderExamples();
-    click('From scratch');
+  it('"build it yourself" asks what starts it, then opens an empty editor', () => {
+    renderRecipes();
+    click('Build it yourself');
     click('When: what starts it');
     click('Choose A time of day');
     expect((screen.getByLabelText('Time') as HTMLInputElement).value).toBe('');
   });
 
-  it('the builder saves what the person built', async () => {
-    const { onSubmit } = renderExamples();
-    click('Turn something off at night');
-    click('Then: what to set');
-    click('Choose lamp · Power');
+  it('a recipe that cannot choose for the person asks, recommended first', async () => {
+    renderRecipes();
+    click('Turn something off a while after it goes on');
+    // the mock home has more than one switchable device, so the choice is real
+    expect(await screen.findByLabelText('Use plug1 · Power')).toBeTruthy();
+    click('Use lamp · Power');
+    expect(screen.getByText(/turn lamp off/)).toBeTruthy();
+  });
+
+  it('the editor saves what the recipe built', async () => {
+    const { onSubmit } = renderRecipes();
+    click('Switch everything off at night');
     click('Save automation');
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('schedule.add', { time: '23:00', days: 'daily', entity: 257, action: 'off' }));
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith('automation.add', {
+        name: 'All off at night',
+        time: '23:00',
+        days: 'daily',
+        then: [
+          { entity: 256, attr: 1, value: false },
+          { entity: 257, attr: 1, value: false },
+        ],
+      }),
+    );
   });
 
   it('cancelling goes back out', () => {
-    const { onCancel } = renderExamples();
+    const { onCancel } = renderRecipes();
     click('Cancel');
     expect(onCancel).toHaveBeenCalled();
-  });
-});
-
-// ---- one list for every automation ---------------------------------------------------------
-
-describe('One list for every automation', () => {
-  const hubRequest = async (op: string, args: Record<string, unknown>) => {
-    const ws = new NodeWebSocket(hub.url);
-    await new Promise<void>((r) => ws.on('open', () => r()));
-    ws.send(JSON.stringify({ type: 'hello', v: 1, token: hub.token }));
-    await new Promise((r) => setTimeout(r, 100));
-    ws.send(JSON.stringify({ type: 'req', id: 1, op, args }));
-    await new Promise((r) => setTimeout(r, 100));
-    ws.close();
-  };
-
-  const seed = async () => {
-    hub.rules.push({ index: 0, when: { entity: 258, attr: 0x50, op: '==', value: true }, then: { entity: 257, attr: 1, value: true } });
-    hub.schedules.push({ index: 0, time: '22:00', days: 'daily', entity: 256, attr: 1, action: 'off' });
-    await hubRequest('timer.add', { entity: 257, action: 'on', delay_s: 600 });
-  };
-
-  it('rules, schedules and timers stand in one list, not in three tabs', async () => {
-    await seed();
-    await openApp();
-    await gotoAutomations();
-    expect(screen.getByLabelText('All automations').textContent).toContain('(3)');
-    expect(screen.getByLabelText('rule 1')).toBeTruthy();
-    expect(screen.getByLabelText('schedule 22:00 · Off plug1')).toBeTruthy();
-    expect(screen.getByLabelText('timer On lamp')).toBeTruthy();
-    // the old tabs are gone
-    expect(screen.queryByLabelText('Schedules')).toBeNull();
-    expect(screen.queryByLabelText('Timers')).toBeNull();
-    expect(screen.queryByLabelText('Rules')).toBeNull();
-  });
-
-  it('each row is deleted with the call of its own kind', async () => {
-    await seed();
-    await openApp();
-    await gotoAutomations();
-    click('Delete schedule 22:00 · Off plug1');
-    fireEvent.click(screen.getByText('Confirm'));
-    await waitFor(() => expect(hub.schedules).toHaveLength(0));
-    click('Delete timer On lamp');
-    fireEvent.click(screen.getByText('Confirm'));
-    await waitFor(() => expect(hub.timersCount()).toBe(0));
-    click('Delete rule 1');
-    fireEvent.click(screen.getByText('Confirm'));
-    await waitFor(() => expect(hub.rules).toHaveLength(0));
-  });
-
-  it('scenes stay in their own section', async () => {
-    hub.scenes.push({ name: 'evening', actions: [{ entity: 0x0101, attr: 1, value: true }] });
-    await openApp();
-    await gotoAutomations();
-    // the list of automations is what the screen opens on
-    expect(screen.queryByLabelText('scene evening')).toBeNull();
-    click('Scenes');
-    await screen.findByLabelText('scene evening');
-    expect(screen.getByLabelText('Add scene')).toBeTruthy();
-  });
-
-  it('"create automation" opens the examples', async () => {
-    hub.scenes.push({ name: 'night', actions: [{ entity: 0x0101, attr: 1, value: true }] });
-    await openApp();
-    await gotoAutomations();
-    click('Create automation');
-    expect(await screen.findByText('What should happen?')).toBeTruthy();
-    for (const p of PRESET_AUTOMATIONS) expect(screen.getByLabelText(p.label)).toBeTruthy();
   });
 });
 
 // ---- the corners the review found -----------------------------------------------------------
 
 describe('The corners', () => {
-  const scenePreset = () => PRESET_AUTOMATIONS.find((p) => p.id === 'scene-on-time')!.make();
-
-  it('the scene example is not offered when the hub has no scenes', () => {
-    render(<NewAutomation entities={defaultEntities()} scenes={[]} hasLocation={false} busy={false}
+  it('a home with nothing in it offers no recipe, only the way to build one', () => {
+    render(<NewAutomation entities={[]} scenes={[]} hasLocation={false} busy={false}
       onSubmit={async () => true} onCancel={() => {}} />);
-    expect(screen.queryByLabelText('Apply a scene at a time')).toBeNull();
+    expect(screen.getByLabelText('Build it yourself')).toBeTruthy();
+    expect(screen.queryByLabelText('Turn the light on when I get home')).toBeNull();
   });
 
-  it('a scene example in a home without scenes is not a dead end', async () => {
+  it('a scene step whose scene is gone is dropped instead of being sent', async () => {
     const onSubmit = vi.fn(async () => true);
-    render(<AutomationBuilder entities={defaultEntities()} scenes={[]} hasLocation={false} initial={scenePreset()}
+    render(<AutomationBuilder entities={defaultEntities()} scenes={[]} hasLocation={false}
+      initial={{ ...emptyAutomationDraft('timeOfDay'), time: '22:00',
+                 actions: [{ option: null, value: '', scene: 'gone', after: 0 },
+                           { option: attrOptions(defaultEntities(), { writable: true }).find((o) => o.label === 'lamp · Power')!, value: 'off', after: 0, scene: null }] }}
       busy={false} onSubmit={onSubmit} onCancel={() => {}} />);
-    // the person can still say what happens
-    expect(screen.getByLabelText('Then: what to set')).toBeTruthy();
-    type('Time', '22:00');
-    click('Then: what to set');
-    click('Choose lamp · Power');
     click('Save automation');
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('schedule.add', { time: '22:00', days: 'daily', entity: 257, action: 'off' }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('automation.add', { time: '22:00', days: 'daily', then: [{ entity: 257, attr: 1, value: false }] }));
   });
 
   it('a value typed for one attribute does not follow another', async () => {
@@ -717,17 +671,18 @@ describe('The corners', () => {
     await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('automation.add', { time: '22:00', days: 'daily', then: [{ entity: 256, attr: 1, value: false }] }));
   });
 
-  it('a schedule offers only the on/off switch, not another kind of yes/no', () => {
+  it('a schedule can set anything a rule can: the hub takes one call for both', () => {
     const entities: Entity[] = [
       ...defaultEntities(),
-      { id: 0x200, name: 'box', room: null, chip: 1, device: 'switch',
+      { id: 0x0200, name: 'box', room: null, icon: null, chip: 1, device: 'contact',
         attrs: [{ id: 0x02, name: 'door_open', vt: 'bool', flags: ['r', 'w'], value: false }] },
     ];
     render(<AutomationBuilder entities={entities} scenes={[]} hasLocation={false} initial={emptyAutomationDraft('timeOfDay')}
       busy={false} onSubmit={async () => true} onCancel={() => {}} />);
-    click('Then: what to set');
+    click('Step 1: what to change');
     expect(screen.getByLabelText('Choose plug1 · Power')).toBeTruthy();
-    expect(screen.queryByLabelText('Choose box · Door open')).toBeNull();
+    expect(screen.getByLabelText('Choose lamp · Brightness')).toBeTruthy();
+    expect(screen.getByLabelText('Choose box · Door open')).toBeTruthy();
   });
 });
 

@@ -44,6 +44,7 @@ export function AutomationEditor({ home, commands, initial = null, onClose }: Au
 
   return (
     <NewAutomation
+      home={home}
       entities={home.entities}
       scenes={home.scenes}
       groups={home.groups}
