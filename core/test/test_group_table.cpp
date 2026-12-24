@@ -1,0 +1,214 @@
+#include <cstring>
+#include <vector>
+
+#include "core/group_table.hpp"
+#include "doctest/doctest.h"
+
+using core::GroupTable;
+
+namespace {
+
+using Table = GroupTable<16, 8>;
+
+int add(Table& t, const char* name, std::initializer_list<std::uint16_t> members,
+        bool visible = true, const char* room = "") {
+  std::vector<std::uint16_t> m(members);
+  return t.put(0, name, visible, room, m.data(), m.size());
+}
+
+}  // namespace
+
+TEST_CASE("GroupTable keeps a group and gives it a stable id") {
+  Table t;
+  const int slot = add(t, "Lights", {0x0100, 0x0101}, true, "Office");
+  REQUIRE(slot >= 0);
+  const std::uint8_t id = t.id_at(slot);
+  CHECK(id != 0);
+
+  const auto* g = t.find_by_id(id);
+  REQUIRE(g != nullptr);
+  CHECK(std::strcmp(g->name, "Lights") == 0);
+  CHECK(std::strcmp(g->room, "Office") == 0);
+  CHECK(g->visible);
+  CHECK(g->count == 2);
+  CHECK(g->members[0] == 0x0100);
+  CHECK(g->members[1] == 0x0101);
+  CHECK(t.active_count() == 1);
+}
+
+TEST_CASE("GroupTable replaces a group by id and keeps that id") {
+  Table t;
+  const std::uint8_t id = t.id_at(add(t, "Lights", {0x0100}));
+  const std::uint16_t members[] = {0x0100, 0x0102, 0x0103};
+  REQUIRE(t.put(id, "Lamps", true, "Hall", members, 3) >= 0);
+
+  CHECK(t.active_count() == 1);
+  const auto* g = t.find_by_id(id);
+  REQUIRE(g != nullptr);
+  CHECK(std::strcmp(g->name, "Lamps") == 0);
+  CHECK(g->count == 3);
+}
+
+TEST_CASE("GroupTable refuses an empty member list and more than 8") {
+  Table t;
+  const std::uint16_t members[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  CHECK(t.put(0, "Lights", true, "", members, 0) < 0);
+  CHECK(t.put(0, "Lights", true, "", nullptr, 2) < 0);
+  CHECK(t.put(0, "Lights", true, "", members, 9) < 0);
+  CHECK(t.put(0, "Lights", true, "", members, 8) >= 0);
+  // An id that names no group is not a licence to create one under that id.
+  CHECK(t.put(77, "Other", true, "", members, 2) < 0);
+}
+
+TEST_CASE("GroupTable refuses a visible group with no name, and allows an invisible one") {
+  Table t;
+  const std::uint16_t members[] = {0x0100};
+  CHECK(t.put(0, "", true, "", members, 1) < 0);
+  CHECK(t.put(0, nullptr, true, "", members, 1) < 0);
+  const int slot = t.put(0, "", false, "", members, 1);
+  REQUIRE(slot >= 0);
+  CHECK_FALSE(t.get(static_cast<std::size_t>(slot))->visible);
+
+  // A name longer than the field is refused rather than silently cut.
+  char too_long[Table::kNameCap + 4];
+  std::memset(too_long, 'a', sizeof(too_long) - 1);
+  too_long[sizeof(too_long) - 1] = '\0';
+  CHECK(t.put(0, too_long, true, "", members, 1) < 0);
+}
+
+TEST_CASE("GroupTable fills up at 16 groups") {
+  Table t;
+  const std::uint16_t members[] = {0x0100};
+  for (std::size_t i = 0; i < 16; ++i) {
+    char name[8];
+    std::snprintf(name, sizeof(name), "g%u", static_cast<unsigned>(i));
+    REQUIRE(t.put(0, name, true, "", members, 1) >= 0);
+  }
+  CHECK(t.active_count() == 16);
+  CHECK(t.put(0, "one_more", true, "", members, 1) < 0);
+}
+
+TEST_CASE("GroupTable hands out the id of a deleted group last") {
+  // Ids reach keys: a key stores the id, not the group. Reusing the id of a group that was
+  // just deleted would silently point that key at whatever is created next.
+  Table t;
+  const std::uint8_t first = t.id_at(add(t, "one", {0x0100}));
+  add(t, "two", {0x0101});
+  add(t, "three", {0x0102});
+  REQUIRE(t.remove(first));
+
+  const std::uint8_t fresh = t.id_at(add(t, "four", {0x0103}));
+  CHECK(fresh != first);
+  CHECK(t.find_by_id(first) == nullptr);
+}
+
+TEST_CASE("GroupTable drops a device from every group") {
+  Table t;
+  const std::uint8_t a = t.id_at(add(t, "one", {0x0100, 0x0101}));
+  const std::uint8_t b = t.id_at(add(t, "two", {0x0101, 0x0102}));
+
+  CHECK(t.drop_member(0x0101));
+  CHECK_FALSE(t.drop_member(0x0101));  // nothing left to drop
+  CHECK(t.find_by_id(a)->count == 1);
+  CHECK(t.find_by_id(a)->members[0] == 0x0100);
+  CHECK(t.find_by_id(b)->count == 1);
+  CHECK(t.find_by_id(b)->members[0] == 0x0102);
+}
+
+TEST_CASE("GroupTable deletes a group that lost its last member") {
+  Table t;
+  const std::uint8_t id = t.id_at(add(t, "one", {0x0100}));
+  CHECK(t.drop_member(0x0100));
+  CHECK(t.find_by_id(id) == nullptr);
+  CHECK(t.active_count() == 0);
+}
+
+TEST_CASE("GroupTable says who holds a device") {
+  Table t;
+  add(t, "seen", {0x0100}, true);
+  add(t, "", {0x0101}, false);
+  CHECK(t.holds(0x0100, false));
+  CHECK(t.holds(0x0100, true));
+  CHECK(t.holds(0x0101, false));
+  CHECK_FALSE(t.holds(0x0101, true));  // only an invisible group has it
+  CHECK_FALSE(t.holds(0x0999, false));
+}
+
+TEST_CASE("GroupTable survives save and load") {
+  Table t;
+  const std::uint8_t a = t.id_at(add(t, "Living room", {0x0100, 0x0101}, true, "Hall"));
+  const std::uint8_t b = t.id_at(add(t, "", {0x0102}, false, ""));
+
+  std::uint8_t buf[Table::kHeaderSize + 16 * Table::kEntryWire];
+  const std::size_t len = t.save(buf, sizeof(buf));
+  REQUIRE(len > 0);
+
+  Table back;
+  REQUIRE(back.load(buf, len));
+  CHECK(back.active_count() == 2);
+  const auto* ga = back.find_by_id(a);
+  REQUIRE(ga != nullptr);
+  CHECK(std::strcmp(ga->name, "Living room") == 0);
+  CHECK(std::strcmp(ga->room, "Hall") == 0);
+  CHECK(ga->visible);
+  CHECK(ga->count == 2);
+  CHECK(ga->members[1] == 0x0101);
+  const auto* gb = back.find_by_id(b);
+  REQUIRE(gb != nullptr);
+  CHECK_FALSE(gb->visible);
+  CHECK(gb->name[0] == '\0');
+
+  // A buffer too small for the blob writes nothing rather than half of it.
+  std::uint8_t tiny[4];
+  CHECK(t.save(tiny, sizeof(tiny)) == 0);
+}
+
+TEST_CASE("GroupTable load rejects a bad blob and leaves the table empty") {
+  Table good;
+  add(good, "one", {0x0100, 0x0101});
+  std::uint8_t buf[Table::kHeaderSize + 16 * Table::kEntryWire];
+  const std::size_t len = good.save(buf, sizeof(buf));
+  REQUIRE(len > 0);
+
+  auto refused = [&](const std::uint8_t* p, std::size_t n) {
+    Table t;
+    CHECK_FALSE(t.load(p, n));
+    CHECK(t.active_count() == 0);
+  };
+
+  refused(nullptr, 0);
+  refused(buf, 0);
+  refused(buf, Table::kHeaderSize - 1);
+
+  std::uint8_t bad[sizeof(buf)];
+  std::memcpy(bad, buf, len);
+  bad[0] ^= 0xFF;  // another magic
+  refused(bad, len);
+
+  std::memcpy(bad, buf, len);
+  bad[2] = 99;  // another version
+  refused(bad, len);
+
+  std::memcpy(bad, buf, len);
+  refused(bad, len - 1);  // truncated
+
+  std::memcpy(bad, buf, len);
+  bad[4] = 99;  // more groups than the table holds
+  refused(bad, len);
+
+  std::memcpy(bad, buf, len);
+  bad[Table::kHeaderSize + 2 + Table::kNameCap + Table::kRoomCap] = 99;  // count > MaxMembers
+  refused(bad, len);
+
+  std::memcpy(bad, buf, len);
+  bad[Table::kHeaderSize] = 0;  // id 0 is "no group"
+  refused(bad, len);
+
+  // A table that already holds groups is left alone by a refused load.
+  Table t;
+  add(t, "kept", {0x0100});
+  std::memcpy(bad, buf, len);
+  bad[2] = 99;
+  CHECK_FALSE(t.load(bad, len));
+  CHECK(t.active_count() == 1);
+}

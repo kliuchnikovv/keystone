@@ -17,6 +17,7 @@ add_executable(core_tests
   test_timer_table.cpp
   test_schedule_table.cpp
   test_scene_table.cpp
+  test_group_table.cpp
   test_presence.cpp
   test_sun.cpp
   test_zcl_profile.cpp
