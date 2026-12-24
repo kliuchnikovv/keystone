@@ -8,7 +8,7 @@
 import { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { PRESET_AUTOMATIONS, emptyAutomationDraft, type AutomationDraft } from '../model/automation';
-import type { Entity, Scene } from '../protocol/messages';
+import type { Entity, Group, Scene } from '../protocol/messages';
 import { AutomationBuilder, TRIGGER_KINDS } from './AutomationBuilder';
 import { Button, Choice, ChipRow } from './controls';
 import { useTheme } from './theme';
@@ -16,6 +16,7 @@ import { useTheme } from './theme';
 export interface NewAutomationProps {
   entities: Entity[];
   scenes: Scene[];
+  groups?: Group[];
   hasLocation: boolean;
   busy: boolean;
   onSubmit(op: string, args: Record<string, unknown>): Promise<boolean>;
@@ -39,7 +40,7 @@ function ExampleRow({ icon, label, onPress }: { icon: string; label: string; onP
   );
 }
 
-export function NewAutomation({ entities, scenes, hasLocation, busy, onSubmit, onCancel }: NewAutomationProps) {
+export function NewAutomation({ entities, scenes, groups = [], hasLocation, busy, onSubmit, onCancel }: NewAutomationProps) {
   const t = useTheme();
   // null = the examples; a draft = the builder, with that draft in it.
   const [draft, setDraft] = useState<AutomationDraft | null>(null);
@@ -50,6 +51,7 @@ export function NewAutomation({ entities, scenes, hasLocation, busy, onSubmit, o
       <AutomationBuilder
         entities={entities}
         scenes={scenes}
+        groups={groups}
         hasLocation={hasLocation}
         initial={draft}
         busy={busy}

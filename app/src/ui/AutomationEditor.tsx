@@ -1,33 +1,25 @@
-// Creating an automation: the chooser and the three forms.
+// The way into a new automation or a new scene, from the «+» menu.
 //
-// The Automations tab and the «+» menu both come here — the tab opens a form
-// straight away, the menu asks what kind first. A scene is an automation too
-// (it remembers what the devices are doing), so it lives here as well.
-import { useState } from 'react';
+// There is one editor now: a person says when something happens and what happens then,
+// and the model decides which of the hub's three tables that is. A scene is a different
+// thing — a block of settings to reuse, not something that happens — so it keeps its
+// own form.
 import type { Commands } from '../hooks/useCommands';
-import { suggestionsFor, type Suggestion } from '../model/suggestions';
-import type { RuleDraft } from '../model/automation';
 import type { HomeState } from '../protocol/store';
-import { AutomationChooser } from './AutomationChooser';
-import { ScheduleForm, SceneForm, TimerForm } from './AutomationForms';
-import { RuleEditor } from './RuleEditor';
+import { SceneForm } from './AutomationForms';
+import { NewAutomation } from './NewAutomation';
 
-export type AutomationKind = 'schedule' | 'timer' | 'rule' | 'scene';
+export type AutomationKind = 'automation' | 'scene';
 
 export interface AutomationEditorProps {
   home: HomeState;
   commands: Commands;
-  /** Which form to open straight away; null asks first. */
+  /** 'scene' opens the scene form; anything else opens the automation editor. */
   initial?: AutomationKind | null;
-  /** The rule a suggestion brought with it. */
-  initialDraft?: RuleDraft | null;
   onClose(): void;
 }
 
-export function AutomationEditor({ home, commands, initial = null, initialDraft = null, onClose }: AutomationEditorProps) {
-  const [kind, setKind] = useState<AutomationKind | null>(initial);
-  const [draft, setDraft] = useState<RuleDraft | null>(initialDraft);
-
+export function AutomationEditor({ home, commands, initial = null, onClose }: AutomationEditorProps) {
   const submit =
     (op: string, done: string) =>
     async (args: Record<string, unknown>): Promise<boolean> => {
@@ -39,30 +31,7 @@ export function AutomationEditor({ home, commands, initial = null, initialDraft 
       return ok;
     };
 
-  if (kind === 'schedule') {
-    return (
-      <ScheduleForm
-        entities={home.entities}
-        scenes={home.scenes}
-        hasLocation={!!home.hub?.location}
-        busy={commands.busy}
-        onSubmit={submit('schedule.add', 'Schedule saved')}
-        onCancel={onClose}
-      />
-    );
-  }
-  if (kind === 'timer') {
-    return (
-      <TimerForm
-        entities={home.entities}
-        scenes={home.scenes}
-        busy={commands.busy}
-        onSubmit={submit('timer.add', 'Timer saved')}
-        onCancel={onClose}
-      />
-    );
-  }
-  if (kind === 'scene') {
+  if (initial === 'scene') {
     return (
       <SceneForm
         entities={home.entities}
@@ -72,31 +41,23 @@ export function AutomationEditor({ home, commands, initial = null, initialDraft 
       />
     );
   }
-  if (kind === 'rule') {
-    return (
-      <RuleEditor
-        {...(draft ? { initialDraft: draft } : {})}
-        entities={home.entities}
-        scenes={home.scenes}
-        hasLocation={!!home.hub?.location}
-        busy={commands.busy}
-        onSubmit={submit('rule.add', 'Rule saved')}
-        onCancel={onClose}
-      />
-    );
-  }
 
   return (
-    <AutomationChooser
-      onBack={onClose}
-      onSchedule={() => setKind('schedule')}
-      onTimer={() => setKind('timer')}
-      onRule={() => setKind('rule')}
-      suggestions={suggestionsFor(home)}
-      onPickSuggestion={(s: Suggestion) => {
-        setDraft(s.draft);
-        setKind('rule');
+    <NewAutomation
+      entities={home.entities}
+      scenes={home.scenes}
+      groups={home.groups}
+      hasLocation={!!home.hub?.location}
+      busy={commands.busy}
+      onSubmit={async (op, args) => {
+        const ok = (await commands.request(op, args)) !== null;
+        if (ok) {
+          commands.notify('Automation saved');
+          onClose();
+        }
+        return ok;
       }}
+      onCancel={onClose}
     />
   );
 }
