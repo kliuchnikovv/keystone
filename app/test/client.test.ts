@@ -305,15 +305,15 @@ describe('management requests', () => {
     await ready(c);
     const rule = {
       when: { entity: 0x0102, attr: 0x50, op: '==', value: true },
-      then: { entity: 0x0101, attr: 0x01, value: true },
+      then: [{ entity: 0x0101, attr: 0x01, value: true }],
       between: { from: '18:00', to: '23:00' },
       and: { entity: 0x0100, attr: 0x13, op: '>', value: 1 },
       cooldown_s: 300,
     };
-    expect(await c.req('rule.add', rule)).toEqual({ index: 0 });
-    expect(await c.req('rule.add', { ...rule, cooldown_s: undefined })).toEqual({ index: 1 });
-    await until(() => c.getSnapshot().rules.length === 2, 'two rules');
-    expect(c.getSnapshot().rules[0]).toMatchObject({ between: { from: '18:00', to: '23:00' }, cooldown_s: 300 });
+    expect(await c.req('automation.add', rule)).toEqual({ index: 1 });
+    expect(await c.req('automation.add', { ...rule, cooldown_s: undefined })).toEqual({ index: 2 });
+    await until(() => c.getSnapshot().automations.length === 2, 'two rules');
+    expect(c.getSnapshot().automations[0]).toMatchObject({ id: 1, kind: 'rule', between: { from: '18:00', to: '23:00' }, cooldown_s: 300 });
 
     for (const bad of [
       { ...rule, between: { from: '10:00', to: '10:00' } },
@@ -322,42 +322,70 @@ describe('management requests', () => {
       { ...rule, when: { ...rule.when, op: '=~' } },
       { when: rule.when },
     ]) {
-      await expect(c.req('rule.add', bad)).rejects.toMatchObject({ code: 'bad_args' });
+      await expect(c.req('automation.add', bad)).rejects.toMatchObject({ code: 'bad_args' });
     }
     // Unknown targets and read-only actions have their own codes.
-    await expect(c.req('rule.add', { ...rule, and: { ...rule.and, entity: 0x9999 } })).rejects.toMatchObject({ code: 'not_found' });
-    await expect(c.req('rule.add', { ...rule, then: { entity: 0x0100, attr: 0x13, value: 5 } })).rejects.toMatchObject({ code: 'read_only' });
-    await expect(c.req('rule.add', { ...rule, then: { entity: 0x0101, attr: 0x01, value: 'on' } })).rejects.toMatchObject({ code: 'bad_args' });
+    await expect(c.req('automation.add', { ...rule, and: { ...rule.and, entity: 0x9999 } })).rejects.toMatchObject({ code: 'not_found' });
+    await expect(c.req('automation.add', { ...rule, then: [{ entity: 0x0100, attr: 0x13, value: 5 }] })).rejects.toMatchObject({ code: 'read_only' });
+    await expect(c.req('automation.add', { ...rule, then: [{ entity: 0x0101, attr: 0x01, value: 'on' }] })).rejects.toMatchObject({ code: 'bad_args' });
 
-    await c.req('rule.del', { index: 0 });
-    await until(() => c.getSnapshot().rules.length === 1, 'one rule left');
-    expect(c.getSnapshot().rules[0]!.index).toBe(0);
-    await expect(c.req('rule.del', { index: 5 })).rejects.toMatchObject({ code: 'not_found' });
+    // An edit keeps the number, and the switch stops it without deleting it.
+    await c.req('automation.set', { id: 1, ...rule, name: 'Hall', cooldown_s: 60 });
+    await until(() => c.getSnapshot().automations[0]!.cooldown_s === 60, 'edited in place');
+    expect(c.getSnapshot().automations[0]).toMatchObject({ id: 1, name: 'Hall' });
+    await c.req('automation.enable', { id: 1, on: false });
+    await until(() => c.getSnapshot().automations[0]!.enabled === false, 'switched off');
+
+    await c.req('automation.del', { id: 1 });
+    await until(() => c.getSnapshot().automations.length === 1, 'one rule left');
+    expect(c.getSnapshot().automations[0]!.id).toBe(2);
+    await expect(c.req('automation.del', { id: 99 })).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('several steps, each with its own wait, are one automation', async () => {
+    const c = client();
+    c.connect();
+    await ready(c);
+    expect(await c.req('automation.add', {
+      name: 'Heater',
+      when: { entity: 0x0100, attr: 0x01, op: '==', value: true },
+      then: [{ entity: 0x0101, attr: 0x01, value: true }, { entity: 0x0100, attr: 0x01, value: false, after: 1800 }],
+    })).toEqual({ index: 1 });
+    await until(() => c.getSnapshot().automations.length === 1, 'listed');
+    expect(c.getSnapshot().automations[0]!.then).toEqual([
+      { entity: 0x0101, attr: 0x01, value: true },
+      { entity: 0x0100, attr: 0x01, value: false, after: 1800 },
+    ]);
+    // Nine steps is more than the hub keeps.
+    const many = Array.from({ length: 9 }, () => ({ entity: 0x0101, attr: 0x01, value: true }));
+    await expect(c.req('automation.add', { when: { entity: 0x0100, attr: 0x01, op: 'any' }, then: many }))
+      .rejects.toMatchObject({ code: 'table_full' });
   });
 
   it('rule table has a limit', async () => {
     const c = client();
     c.connect();
     await ready(c);
-    const rule = { when: { entity: 0x0102, attr: 0x50, op: 'any' }, then: { entity: 0x0101, attr: 0x01, value: true } };
-    for (let i = 0; i < 16; i++) await c.req('rule.add', rule);
-    await expect(c.req('rule.add', rule)).rejects.toMatchObject({ code: 'table_full' });
+    const rule = { when: { entity: 0x0102, attr: 0x50, op: 'any' }, then: [{ entity: 0x0101, attr: 0x01, value: true }] };
+    for (let i = 0; i < 16; i++) await c.req('automation.add', rule);
+    await expect(c.req('automation.add', rule)).rejects.toMatchObject({ code: 'table_full' });
   });
 
   it('schedules: a one-off needs a real date that is not past, and excludes days', async () => {
     const c = client();
     c.connect();
     await ready(c);
-    expect(await c.req('schedule.add', { time: '19:00', date: '2099-10-20', entity: 0x0100, action: 'on' })).toEqual({ index: 0 });
-    await until(() => c.getSnapshot().schedules.length === 1, 'the one-off');
-    expect(c.getSnapshot().schedules[0]).toMatchObject({ time: '19:00', days: 'once', date: '2099-10-20' });
+    const on = [{ entity: 0x0100, attr: 0x01, value: true }];
+    expect(await c.req('automation.add', { time: '19:00', date: '2099-10-20', then: on })).toEqual({ index: 1 });
+    await until(() => c.getSnapshot().automations.length === 1, 'the one-off');
+    expect(c.getSnapshot().automations[0]).toMatchObject({ kind: 'schedule', time: '19:00', days: 'once', date: '2099-10-20' });
     for (const bad of [
-      { time: '19:00', date: '2001-01-01', entity: 0x0100, action: 'on' }, // past
-      { time: '19:00', date: '2099-02-30', entity: 0x0100, action: 'on' }, // not a date
-      { time: '19:00', date: 'tomorrow', entity: 0x0100, action: 'on' },
-      { time: '19:00', date: '2099-10-20', days: 'daily', entity: 0x0100, action: 'on' }, // both
+      { time: '19:00', date: '2001-01-01', then: on }, // past
+      { time: '19:00', date: '2099-02-30', then: on }, // not a date
+      { time: '19:00', date: 'tomorrow', then: on },
+      { time: '19:00', date: '2099-10-20', days: 'daily', then: on }, // both
     ]) {
-      await expect(c.req('schedule.add', bad)).rejects.toMatchObject({ code: 'bad_args' });
+      await expect(c.req('automation.add', bad)).rejects.toMatchObject({ code: 'bad_args' });
     }
   });
 
@@ -365,51 +393,56 @@ describe('management requests', () => {
     const c = client();
     c.connect();
     await ready(c);
-    expect(await c.req('schedule.add', { time: '22:00', days: 'weekdays', entity: 0x0100, action: 'off' })).toEqual({ index: 0 });
-    expect(await c.req('schedule.add', { time: '06:30', days: ['mon', 'fri'], entity: 0x0101, action: 'toggle' })).toEqual({ index: 1 });
-    await until(() => c.getSnapshot().schedules.length === 2, 'two schedules');
+    const off = [{ entity: 0x0100, attr: 0x01, value: false }];
+    expect(await c.req('automation.add', { time: '22:00', days: 'weekdays', then: off })).toEqual({ index: 1 });
+    expect(await c.req('automation.add', { time: '06:30', days: ['mon', 'fri'], then: [{ entity: 0x0101, attr: 0x01, value: true }] })).toEqual({ index: 2 });
+    await until(() => c.getSnapshot().automations.length === 2, 'two schedules');
     for (const bad of [
-      { time: '24:00', days: 'daily', entity: 0x0100, action: 'off' },
-      { time: '22:00', days: 'someday', entity: 0x0100, action: 'off' },
-      { time: '22:00', days: [], entity: 0x0100, action: 'off' },
-      { time: '22:00', days: 'daily', entity: 0x0102, action: 'off' }, // sensor: no on_off
-      { time: '22:00', days: 'daily', entity: 0x0100, action: 'dim' },
+      { time: '24:00', days: 'daily', then: off },
+      { time: '22:00', days: 'someday', then: off },
+      { time: '22:00', days: [], then: off },
+      { time: '22:00', days: 'daily', then: [{ entity: 0x0102, attr: 0x50, value: true }] }, // sensor: read-only
+      { time: '22:00', days: 'daily', then: [] },
     ]) {
-      await expect(c.req('schedule.add', bad)).rejects.toMatchObject({ code: 'bad_args' });
+      await expect(c.req('automation.add', bad)).rejects.toMatchObject({ code: expect.stringMatching(/bad_args|read_only/) });
     }
-    await expect(c.req('schedule.add', { time: '22:00', days: 'daily', entity: 0x9999, action: 'off' })).rejects.toMatchObject({ code: 'not_found' });
-    await c.req('schedule.del', { index: 0 });
-    await until(() => c.getSnapshot().schedules.length === 1, 'one schedule left');
-    expect(c.getSnapshot().schedules[0]).toMatchObject({ index: 0, time: '06:30' });
+    await expect(c.req('automation.add', { time: '22:00', days: 'daily', then: [{ entity: 0x9999, attr: 1, value: false }] })).rejects.toMatchObject({ code: 'not_found' });
+    await c.req('automation.del', { id: 1 });
+    await until(() => c.getSnapshot().automations.length === 1, 'one schedule left');
+    expect(c.getSnapshot().automations[0]).toMatchObject({ id: 2, time: '06:30' });
   });
 
   it('timers: a timer fires, changes the device and disappears', async () => {
     const c = client();
     c.connect();
     await ready(c);
-    await c.req('timer.add', { entity: 0x0101, action: 'on', delay_s: 1 });
-    await until(() => c.getSnapshot().timers.length === 1, 'timer listed');
-    expect(c.getSnapshot().timers[0]!.left_s).toBeGreaterThan(0);
+    await c.req('automation.add', { then: [{ entity: 0x0101, attr: 0x01, value: true, after: 1 }] });
+    await until(() => c.getSnapshot().automations.length === 1, 'timer listed');
+    expect(c.getSnapshot().automations[0]!.left_s).toBeGreaterThan(0);
     await until(() => attrValue(c.getSnapshot(), 0x0101, 0x01) === true, 'timer fired', 3000);
-    await until(() => c.getSnapshot().timers.length === 0, 'timer removed');
+    await until(() => c.getSnapshot().automations.length === 0, 'timer removed');
   });
 
   it('timers can be cancelled; bad arguments are rejected', async () => {
     const c = client();
     c.connect();
     await ready(c);
-    await c.req('timer.add', { entity: 0x0101, action: 'on', delay_s: 60 });
-    await c.req('timer.cancel', { index: 0 });
-    await until(() => c.getSnapshot().timers.length === 0, 'cancelled');
+    await c.req('automation.add', { then: [{ entity: 0x0101, attr: 0x01, value: true, after: 60 }] });
+    await c.req('automation.del', { id: 1 });
+    await until(() => c.getSnapshot().automations.length === 0, 'cancelled');
     for (const bad of [
-      { entity: 0x0101, action: 'on', delay_s: 0 },
-      { entity: 0x0101, action: 'on', delay_s: 1.5 },
-      { entity: 0x0101, action: 'blink', delay_s: 5 },
-      { entity: 0x0102, action: 'on', delay_s: 5 },
+      { then: [{ entity: 0x0101, attr: 0x01, value: true, after: 0 }] },   // nothing would start it
+      { then: [{ entity: 0x0101, attr: 0x01, value: true, after: 1.5 }] },
+      { then: [{ entity: 0x0101, attr: 0x01, value: 'on', after: 5 }] },
+      { then: [{ entity: 0x0102, attr: 0x50, value: true, after: 5 }] },    // sensor: read-only
     ]) {
-      await expect(c.req('timer.add', bad)).rejects.toMatchObject({ code: 'bad_args' });
+      await expect(c.req('automation.add', bad)).rejects.toMatchObject({ code: expect.stringMatching(/bad_args|read_only/) });
     }
-    await expect(c.req('timer.add', { entity: 0x9999, action: 'on', delay_s: 5 })).rejects.toMatchObject({ code: 'not_found' });
+    await expect(c.req('automation.add', { then: [{ entity: 0x9999, attr: 1, value: true, after: 5 }] })).rejects.toMatchObject({ code: 'not_found' });
+    // A timer runs once: the switch has nothing to switch.
+    await c.req('automation.add', { then: [{ entity: 0x0101, attr: 0x01, value: true, after: 60 }] });
+    const id = c.getSnapshot().automations[0]?.id ?? 0;
+    await expect(c.req('automation.enable', { id, on: false })).rejects.toMatchObject({ code: 'bad_args' });
   });
 
   it('scenes: put, list for everyone, apply (counts), replace, delete', async () => {
@@ -440,19 +473,19 @@ describe('management requests', () => {
     c.connect();
     await ready(c);
     await c.req('scene.put', { name: 'night', actions: [{ entity: 0x0101, attr: 1, value: true }] });
-    await c.req('schedule.add', { time: '22:00', days: 'weekdays', scene: 'night' });
-    await c.req('timer.add', { delay_s: 1, scene: 'night' });
-    await c.req('rule.add', { when: { entity: 0x0102, attr: 0x50, op: 'any' }, then: { scene: 'night' } });
-    await until(() => c.getSnapshot().schedules.length === 1 && c.getSnapshot().timers.length === 1 && c.getSnapshot().rules.length === 1, 'all listed');
-    expect(c.getSnapshot().schedules[0]).toMatchObject({ time: '22:00', days: 'weekdays', scene: 'night' });
-    expect(c.getSnapshot().timers[0]).toMatchObject({ scene: 'night' });
-    expect(c.getSnapshot().rules[0]!.then).toEqual({ scene: 'night' });
+    await c.req('automation.add', { time: '22:00', days: 'weekdays', then: [{ scene: 'night' }] });
+    await c.req('automation.add', { then: [{ scene: 'night', after: 1 }] });
+    await c.req('automation.add', { when: { entity: 0x0102, attr: 0x50, op: 'any' }, then: [{ scene: 'night' }] });
+    await until(() => c.getSnapshot().automations.length === 3, 'all listed');
+    const byKind = (k: string) => c.getSnapshot().automations.find((a) => a.kind === k)!;
+    expect(byKind('schedule')).toMatchObject({ time: '22:00', days: 'weekdays', then: [{ scene: 'night' }] });
+    expect(byKind('rule').then).toEqual([{ scene: 'night' }]);
 
     await expect(c.req('scene.del', { name: 'night' })).rejects.toMatchObject({ code: 'bad_args' });
     await until(() => attrValue(c.getSnapshot(), 0x0101, 0x01) === true, 'the timer applied the scene', 3000);
-    await c.req('schedule.del', { index: 0 });
-    await c.req('rule.del', { index: 0 });
-    await until(() => c.getSnapshot().timers.length === 0, 'timer gone');
+    await c.req('automation.del', { id: 1 });
+    await c.req('automation.del', { id: 3 });
+    await until(() => c.getSnapshot().automations.length === 0, 'timer gone');
     await c.req('scene.del', { name: 'night' }); // nothing uses it any more
   });
 
@@ -462,19 +495,19 @@ describe('management requests', () => {
     await ready(c);
     await c.req('scene.put', { name: 'night', actions: [{ entity: 0x0101, attr: 1, value: true }] });
     const cases: [string, Record<string, unknown>, string][] = [
-      ['schedule.add', { time: '22:00', days: 'daily', scene: 'nope' }, 'not_found'],
-      ['schedule.add', { time: '22:00', days: 'daily', scene: 'night', entity: 0x0100 }, 'bad_args'],
-      ['schedule.add', { time: '22:00', days: 'daily', scene: 'night', action: 'on' }, 'bad_args'],
-      ['schedule.add', { time: '22:00', days: 'daily', scene: 'Bad Name' }, 'bad_args'],
-      ['timer.add', { delay_s: 5, scene: 'nope' }, 'not_found'],
-      ['timer.add', { delay_s: 5, scene: 'night', entity: 0x0100 }, 'bad_args'],
-      ['rule.add', { when: { entity: 0x0102, attr: 0x50, op: 'any' }, then: { scene: 'nope' } }, 'not_found'],
-      ['rule.add', { when: { entity: 0x0102, attr: 0x50, op: 'any' }, then: { scene: 'night', entity: 0x0100 } }, 'bad_args'],
+      ['automation.add', { time: '22:00', days: 'daily', then: [{ scene: 'nope' }] }, 'not_found'],
+      ['automation.add', { time: '22:00', days: 'daily', then: [{ scene: 'night', entity: 0x0100 }] }, 'bad_args'],
+      ['automation.add', { time: '22:00', days: 'daily', then: [{ scene: 'night', action: 'on' }] }, 'bad_args'],
+      ['automation.add', { time: '22:00', days: 'daily', then: [{ scene: 'Bad Name' }] }, 'bad_args'],
+      ['automation.add', { then: [{ scene: 'nope', after: 5 }] }, 'not_found'],
+      ['automation.add', { then: [{ scene: 'night', entity: 0x0100, after: 5 }] }, 'bad_args'],
+      ['automation.add', { when: { entity: 0x0102, attr: 0x50, op: 'any' }, then: [{ scene: 'nope' }] }, 'not_found'],
+      ['automation.add', { when: { entity: 0x0102, attr: 0x50, op: 'any' }, then: [{ scene: 'night', entity: 0x0100 }] }, 'bad_args'],
     ];
     for (const [op, args, code] of cases) {
       await expect(c.req(op, args)).rejects.toMatchObject({ code });
     }
-    expect([hub.schedules.length, hub.timersCount(), hub.rules.length]).toEqual([0, 0, 0]);
+    expect([hub.automations.length, hub.timersCount()]).toEqual([0, 0]);
   });
 
   it('scenes: bad input gets specific codes and stores nothing', async () => {
@@ -561,15 +594,17 @@ describe('management requests', () => {
     const c = client();
     c.connect();
     await ready(c);
-    await c.req('schedule.add', { time: 'sunset+30', days: 'daily', entity: 0x0100, action: 'on' });
-    await c.req('rule.add', { when: { entity: 0x0102, attr: 0x50, op: 'any' }, then: { entity: 0x0101, attr: 1, value: true }, between: { from: 'sunset', to: '23:00' } });
-    await until(() => c.getSnapshot().schedules.length === 1 && c.getSnapshot().rules.length === 1, 'listed');
-    expect(c.getSnapshot().schedules[0]!.time).toBe('sunset+30');
-    expect(c.getSnapshot().rules[0]!.between).toEqual({ from: 'sunset', to: '23:00' });
+    const on = [{ entity: 0x0100, attr: 0x01, value: true }];
+    await c.req('automation.add', { time: 'sunset+30', days: 'daily', then: on });
+    await c.req('automation.add', { when: { entity: 0x0102, attr: 0x50, op: 'any' }, then: [{ entity: 0x0101, attr: 1, value: true }], between: { from: 'sunset', to: '23:00' } });
+    await until(() => c.getSnapshot().automations.length === 2, 'listed');
+    const kind = (k: string) => c.getSnapshot().automations.find((a) => a.kind === k)!;
+    expect(kind('schedule').time).toBe('sunset+30');
+    expect(kind('rule').between).toEqual({ from: 'sunset', to: '23:00' });
     for (const time of ['sunset+181', 'dusk', 'Sunset']) {
-      await expect(c.req('schedule.add', { time, days: 'daily', entity: 0x0100, action: 'on' })).rejects.toMatchObject({ code: 'bad_args' });
+      await expect(c.req('automation.add', { time, days: 'daily', then: on })).rejects.toMatchObject({ code: 'bad_args' });
     }
-    await expect(c.req('rule.add', { when: { entity: 0x0102, attr: 0x50, op: 'any' }, then: { entity: 0x0101, attr: 1, value: true }, between: { from: 'sunset', to: 'sunset' } }))
+    await expect(c.req('automation.add', { when: { entity: 0x0102, attr: 0x50, op: 'any' }, then: [{ entity: 0x0101, attr: 1, value: true }], between: { from: 'sunset', to: 'sunset' } }))
       .rejects.toMatchObject({ code: 'bad_args' });
   });
 
@@ -824,8 +859,8 @@ describe('history', () => {
     await ready(c);
     hub.setChipStatus(1, 'silent');
     hub.setChipStatus(1, 'ready');
-    const t = await c.req('timer.add', { entity: 0x0100, action: 'off', delay_s: 1 });
-    expect(t.index).toBe(0);
+    const t = await c.req('automation.add', { then: [{ entity: 0x0100, attr: 0x01, value: false, after: 1 }] });
+    expect(t.index).toBe(1);
     await until(() => hub.timersCount() === 0, 'timer fired', 3000);
     const p = await hist(c);
     expect(p.events.map((e) => `${e.kind}${e.what ? ':' + e.what : ''}`)).toEqual(['state', 'timer', 'chip:resumed', 'chip:lost', 'boot:power_on']);

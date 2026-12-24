@@ -7,9 +7,7 @@ const snapshot = (): ServerMessage => ({
   type: 'snapshot',
   entities: defaultEntities(),
   chips: defaultChips(),
-  rules: [],
-  schedules: [],
-  timers: [],
+  automations: [],
 });
 
 describe('reduce', () => {
@@ -88,10 +86,14 @@ describe('reduce', () => {
     let s = reduce(initialState, { type: 'welcome', v: 1, hub: { name: 'h', fw: 'x', time: 1, tz: 'UTC', synced: false } });
     s = reduce(s, { type: 'time', time: 99, tz: 'Europe/Prague', synced: true });
     expect(s.hub).toMatchObject({ time: 99, tz: 'Europe/Prague', synced: true, name: 'h' });
-    s = reduce(s, { type: 'timers', timers: [{ index: 0, entity: 1, attr: 1, action: 'on', left_s: 5 }] });
-    s = reduce(s, { type: 'schedules', schedules: [{ index: 0, time: '22:00', days: 'daily', entity: 1, attr: 1, action: 'off' }] });
-    s = reduce(s, { type: 'rules', rules: [{ index: 0, when: { entity: 1, attr: 1, op: 'any' }, then: { entity: 2, attr: 1, value: true } }] });
-    expect([s.timers.length, s.schedules.length, s.rules.length]).toEqual([1, 1, 1]);
+    s = reduce(s, {
+      type: 'automations',
+      automations: [
+        { id: 1, kind: 'timer', name: null, left_s: 5, then: [{ entity: 1, attr: 1, value: true, after: 5 }] },
+        { id: 2, kind: 'schedule', name: null, time: '22:00', days: 'daily', then: [{ entity: 1, attr: 1, value: false }] },
+      ],
+    });
+    expect(s.automations.map((a) => a.kind)).toEqual(['timer', 'schedule']);
   });
 
   it('messages without state (ack, error) leave the state untouched', () => {
@@ -130,12 +132,12 @@ describe('reduce', () => {
         { id: 0x01, name: 'on_off', vt: 'bool' as const, value: true, flags: ['r', 'w', 'rep'] as ('r' | 'w' | 'rep')[] },
       ],
     };
-    const withReadings = reduce(initialState, { type: 'snapshot', entities: [sensor], chips: [], rules: [], schedules: [], timers: [], scenes: [] });
+    const withReadings = reduce(initialState, { type: 'snapshot', entities: [sensor], chips: [], automations: [], scenes: [] });
     const nulled = {
       ...sensor,
       attrs: sensor.attrs.map((a) => ({ ...a, value: null })),
     };
-    const afterResync = reduce(withReadings, { type: 'snapshot', entities: [nulled], chips: [], rules: [], schedules: [], timers: [], scenes: [] });
+    const afterResync = reduce(withReadings, { type: 'snapshot', entities: [nulled], chips: [], automations: [], scenes: [] });
     const e = afterResync.entities[0]!;
     expect(e.attrs.find((a) => a.id === 0x10)?.value).toBe(224);
     expect(e.attrs.find((a) => a.id === 0x11)?.value).toBe(540);

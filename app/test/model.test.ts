@@ -233,7 +233,7 @@ describe('the room as a button grid', () => {
 
 describe('canManageDevice', () => {
   it('only devices on the Zigbee chip can be identified or removed', () => {
-    const state = reduce(initialState, { type: 'snapshot', entities: defaultEntities(), chips: defaultChips(), rules: [], schedules: [], timers: [] });
+    const state = reduce(initialState, { type: 'snapshot', entities: defaultEntities(), chips: defaultChips(), automations: [] });
     const zb = state.entities[0]!;
     expect(canManageDevice(state, zb)).toBe(true);
     expect(canManageDevice(state, { ...zb, chip: 2 })).toBe(false); // a Matter-side mirror
@@ -243,7 +243,7 @@ describe('canManageDevice', () => {
 
 describe('canIdentifyDevice', () => {
   it('a Matter device can blink too (the Identify cluster), but only it and a Zigbee one', () => {
-    const state = reduce(initialState, { type: 'snapshot', entities: defaultEntities(), chips: defaultChips(), rules: [], schedules: [], timers: [] });
+    const state = reduce(initialState, { type: 'snapshot', entities: defaultEntities(), chips: defaultChips(), automations: [] });
     const zb = state.entities[0]!;
     expect(canIdentifyDevice(state, zb)).toBe(true); // the Zigbee chip
     expect(canIdentifyDevice(state, { ...zb, chip: MATTER_CHIP_ID })).toBe(true); // the Matter pseudo-chip
@@ -254,7 +254,7 @@ describe('canIdentifyDevice', () => {
 
 describe('canRemoveDevice', () => {
   it('offers Remove for a Zigbee device and for a Matter one', () => {
-    const state = reduce(initialState, { type: 'snapshot', entities: defaultEntities(), chips: defaultChips(), rules: [], schedules: [], timers: [] });
+    const state = reduce(initialState, { type: 'snapshot', entities: defaultEntities(), chips: defaultChips(), automations: [] });
     const zb = state.entities[0]!;
     expect(canRemoveDevice(state, zb)).toBe(true);
     expect(canRemoveDevice(state, { ...zb, chip: MATTER_CHIP_ID })).toBe(true);

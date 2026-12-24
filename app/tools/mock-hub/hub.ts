@@ -20,12 +20,11 @@ import {
   type MatterCode,
   type MatterState,
   type WifiNetwork,
-  type Rule,
+  type Automation,
+  type AutomationAction,
   type Group,
   type Scene,
-  type Schedule,
   type ServerMessage,
-  type Timer,
   type Value,
   type Button,
   type ButtonGesture,
@@ -73,11 +72,11 @@ export interface MockHubOptions {
 /** An event as the mock keeps it: the wire event with an absolute time instead of an age. */
 type MockEvent = Omit<HistoryEvent, 'age'> & { at: number };
 
-interface TimerEntry {
-  entity: number;
-  attr: number;
-  action: Action;
-  scene?: string;
+/** A step of an automation the mock is still waiting to run. */
+interface PendingStep {
+  /** The automation it belongs to. */
+  owner: number;
+  step: AutomationAction;
   dueAt: number;
   handle: ReturnType<typeof setTimeout>;
 }
@@ -174,15 +173,15 @@ export class MockHub {
   readonly token: string;
   entities: Entity[] = defaultEntities();
   chips: Chip[] = defaultChips();
-  rules: Rule[] = [];
-  schedules: Schedule[] = [];
+  automations: Automation[] = [];
+  private nextAutoId = 1;
   scenes: Scene[] = [];
   groups: Group[] = [];
   private nextGroupId = 1;
   buttons: Button[] = [];
   /** The phones that reported their presence, by name. */
   phones: { name: string; entity: number; home: boolean }[] = [];
-  private timers: TimerEntry[] = [];
+  private pending: PendingStep[] = [];
   private events: MockEvent[] = [];
   private eventSeq = 1;
   private pushedSeq = 0;
@@ -261,8 +260,7 @@ export class MockHub {
   async close(): Promise<void> {
     if (this.heartbeat) clearInterval(this.heartbeat);
     if (this.pushTimer) clearTimeout(this.pushTimer);
-    for (const t of this.timers) clearTimeout(t.handle);
-    this.timers = [];
+    this.cancelPending();
     for (const c of this.clients) {
       clearTimeout(c.helloTimer);
       c.ws.terminate();
@@ -304,9 +302,9 @@ export class MockHub {
     this.resync();
   }
 
-  /** How many timers are pending (for tests). */
+  /** How many steps are still waiting to run (for tests). */
   timersCount(): number {
-    return this.timers.length;
+    return this.pending.length;
   }
 
   /** Drop every connection without a goodbye (to test reconnects). */
@@ -491,7 +489,7 @@ export class MockHub {
         last: lastEntities,
         entities: this.entities.slice(i, i + n),
         ...(lastEntities
-          ? { chips: this.chips, rules: this.rules, schedules: this.schedules, timers: this.timerList(), scenes: this.scenes, buttons: this.buttons.map((b) => ({ ...b, bound_to: b.bound_to ?? 0 })), groups: this.groups }
+          ? { chips: this.chips, automations: this.automationList(), scenes: this.scenes, buttons: this.buttons.map((b) => ({ ...b, bound_to: b.bound_to ?? 0 })), groups: this.groups }
           : {}),
       });
       if (lastEntities) break;
@@ -625,83 +623,52 @@ export class MockHub {
         this.broadcast({ type: 'entity', op: 'add', entity: e });
         return ok();
       }
-      case 'rule.add': {
-        if (this.rules.length >= MAX_RULES) return no('table_full');
-        const rule = this.parseRule(args);
-        if ('code' in rule) return no(rule.code, rule.message);
-        this.rules.push({ ...rule, index: this.rules.length });
-        this.broadcast({ type: 'rules', rules: this.rules });
-        return ok({ index: this.rules.length - 1 });
-      }
-      case 'rule.del': {
-        const i = args.index;
-        if (typeof i !== 'number' || !Number.isInteger(i) || i < 0 || i >= this.rules.length) return no('not_found', 'index');
-        this.rules.splice(i, 1);
-        this.rules.forEach((r, k) => (r.index = k));
-        this.broadcast({ type: 'rules', rules: this.rules });
-        return ok();
-      }
-      case 'schedule.add': {
-        if (this.schedules.length >= MAX_SCHEDULES) return no('table_full');
-        const s = this.parseSchedule(args);
-        if ('code' in s) return no(s.code, s.message);
-        this.schedules.push({ ...s, index: this.schedules.length });
-        this.broadcast({ type: 'schedules', schedules: this.schedules });
-        return ok({ index: this.schedules.length - 1 });
-      }
-      case 'schedule.del': {
-        const i = args.index;
-        if (typeof i !== 'number' || !Number.isInteger(i) || i < 0 || i >= this.schedules.length) return no('not_found', 'index');
-        this.schedules.splice(i, 1);
-        this.schedules.forEach((s, k) => (s.index = k));
-        this.broadcast({ type: 'schedules', schedules: this.schedules });
-        return ok();
-      }
-      case 'timer.add': {
-        if (this.timers.length >= MAX_TIMERS) return no('table_full');
-        if (args.scene !== undefined) {
-          const delay = args.delay_s;
-          if (args.entity !== undefined || args.action !== undefined) return no('bad_args', 'scene excludes entity/action');
-          if (typeof args.scene !== 'string' || !/^[a-z][a-z0-9_]{0,22}$/.test(args.scene)) return no('bad_args', 'scene: a scene name');
-          if (!this.scenes.some((s) => s.name === args.scene)) return no('not_found', 'no such scene');
-          if (typeof delay !== 'number' || !Number.isInteger(delay) || delay < 1 || delay > 86_400 * 7) return no('bad_args', 'delay_s');
-          const entry: TimerEntry = {
-            entity: 0xfffe,
-            attr: 0,
-            action: 'on',
-            scene: args.scene,
-            dueAt: Date.now() + delay * 1000,
-            handle: setTimeout(() => this.fireTimer(entry), delay * 1000),
-          };
-          this.timers.push(entry);
-          this.broadcast({ type: 'timers', timers: this.timerList() });
-          return ok({ index: this.timers.length - 1 });
+      case 'automation.add':
+      case 'automation.set': {
+        const editing = msg.op === 'automation.set';
+        let old: Automation | undefined;
+        if (editing) {
+          if (typeof args.id !== 'number') return no('bad_args', 'id');
+          old = this.automations.find((a) => a.id === args.id);
+          if (!old) return no('not_found', 'no such automation');
         }
-        const e = this.entities.find((x) => x.id === args.entity);
-        const action = args.action;
-        const delay = args.delay_s;
-        if (!e) return no('not_found', 'entity');
-        if (action !== 'on' && action !== 'off' && action !== 'toggle') return no('bad_args', 'action');
-        if (typeof delay !== 'number' || !Number.isInteger(delay) || delay < 1 || delay > 86_400 * 7) return no('bad_args', 'delay_s');
-        const onoff = e.attrs.find((a) => a.name === 'on_off');
-        if (!onoff) return no('bad_args', 'entity has no on_off');
-        const entry: TimerEntry = {
-          entity: e.id,
-          attr: onoff.id,
-          action,
-          dueAt: Date.now() + delay * 1000,
-          handle: setTimeout(() => this.fireTimer(entry), delay * 1000),
-        };
-        this.timers.push(entry);
-        this.broadcast({ type: 'timers', timers: this.timerList() });
-        return ok({ index: this.timers.length - 1 });
+        const parsed = this.parseAutomation(args);
+        if ('code' in parsed) return no(parsed.code, parsed.message);
+        const kept = editing && old!.kind === parsed.kind ? 1 : 0;
+        const room = this.automations.filter((a) => a.kind === parsed.kind).length - kept;
+        const cap = parsed.kind === 'rule' ? MAX_RULES : parsed.kind === 'schedule' ? MAX_SCHEDULES : MAX_TIMERS;
+        if (room >= cap) return no('table_full');
+        const id = editing ? old!.id : this.nextAutoId++;
+        const made: Automation = { ...parsed, id };
+        if (editing) {
+          this.cancelPending(id);
+          this.automations[this.automations.indexOf(old!)] = made;
+        } else {
+          this.automations.push(made);
+        }
+        if (made.kind === 'timer' && made.enabled !== false) this.arm(made);
+        this.broadcastAutomations();
+        return ok({ index: id });
       }
-      case 'timer.cancel': {
-        const i = args.index;
-        if (typeof i !== 'number' || !Number.isInteger(i) || i < 0 || i >= this.timers.length) return no('not_found', 'index');
-        clearTimeout(this.timers[i]!.handle);
-        this.timers.splice(i, 1);
-        this.broadcast({ type: 'timers', timers: this.timerList() });
+      case 'automation.del': {
+        if (typeof args.id !== 'number') return no('bad_args', 'id');
+        const i = this.automations.findIndex((a) => a.id === args.id);
+        if (i < 0) return no('not_found', 'no such automation');
+        this.cancelPending(args.id);
+        this.automations.splice(i, 1);
+        this.broadcastAutomations();
+        return ok();
+      }
+      case 'automation.enable': {
+        if (typeof args.id !== 'number') return no('bad_args', 'id');
+        if (typeof args.on !== 'boolean') return no('bad_args', 'on');
+        const a = this.automations.find((x) => x.id === args.id);
+        if (!a) return no('not_found', 'no such automation');
+        // A timer runs once: there is nothing to switch off but the wait itself.
+        if (a.kind === 'timer') return no('bad_args', 'a timer runs once: delete it instead');
+        a.enabled = args.on;
+        if (!args.on) this.cancelPending(a.id);
+        this.broadcastAutomations();
         return ok();
       }
       case 'button.set':
@@ -917,9 +884,7 @@ export class MockHub {
         const i = this.scenes.findIndex((x) => x.name === args.name);
         if (i < 0) return no('not_found', 'no such scene');
         const used =
-          this.schedules.some((s) => s.scene === args.name) ||
-          this.timers.some((t) => t.scene === args.name) ||
-          this.rules.some((r) => 'scene' in r.then && r.then.scene === args.name);
+          this.automations.some((a) => a.then.some((t) => t.scene === args.name));
         if (used) return no('bad_args', 'scene is used by a schedule, timer or rule');
         this.scenes.splice(i, 1);
         this.resync();
@@ -1192,8 +1157,8 @@ export class MockHub {
       case 'hub.factory_reset': {
         this.factoryResetCalls += 1;
         this.entities = [];
-        this.rules = [];
-        this.schedules = [];
+        this.cancelPending();
+        this.automations = [];
         this.scenes = [];
         this.groups = [];
         this.resync();
@@ -1237,24 +1202,6 @@ export class MockHub {
     }
   }
 
-  private fireTimer(t: TimerEntry): void {
-    const i = this.timers.indexOf(t);
-    if (i >= 0) this.timers.splice(i, 1);
-    if (t.scene !== undefined) {
-      const sc = this.scenes.find((s) => s.name === t.scene);
-      this.record({ kind: 'timer', ref: Math.max(i, 0), scene: t.scene });
-      if (sc) this.applyScene(sc, 'timer');
-    } else {
-      const a = this.attrOf(t.entity, t.attr);
-      if (a) {
-        const to = t.action === 'toggle' ? !a.value : t.action === 'on';
-        this.record({ kind: 'timer', ref: Math.max(i, 0), entity: t.entity, attr: t.attr, value: to });
-        this.setValue(t.entity, t.attr, to);
-      }
-    }
-    this.broadcast({ type: 'timers', timers: this.timerList() });
-  }
-
   /** The remote behind an entity id, as the hub sees it: a button entity always has a row,
    *  even before anybody sets it up. */
   remote(id: unknown): Button | null {
@@ -1268,61 +1215,58 @@ export class MockHub {
     return b;
   }
 
-  private timerList(): Timer[] {
-    return this.timers.map((t, index) => ({
-      index,
-      ...(t.scene !== undefined ? { scene: t.scene } : { entity: t.entity, attr: t.attr, action: t.action }),
-      left_s: Math.max(0, Math.ceil((t.dueAt - Date.now()) / 1000)),
-    }));
+  /** Every step still waiting, cancelled; with an owner, only that automation's. */
+  private cancelPending(owner?: number): void {
+    for (const p of this.pending) if (owner === undefined || p.owner === owner) clearTimeout(p.handle);
+    this.pending = owner === undefined ? [] : this.pending.filter((p) => p.owner !== owner);
   }
 
-  /** Same checks, in the same order and with the same codes, as the hub's core::app::rule_add. */
-  private parseRule(a: Record<string, unknown>): Omit<Rule, 'index'> | { code: ErrorCode; message: string } {
-    const bad = (code: ErrorCode, message: string) => ({ code, message });
-    const when = a.when as Record<string, unknown> | undefined;
-    const then = a.then as Record<string, unknown> | undefined;
-    if (!when || !then) return bad('bad_args', 'when/then required');
-    const ops = ['any', '==', '!=', '<', '<=', '>', '>='];
-    const whenAttr = this.lookupAttr(when);
-    if (typeof whenAttr === 'string') return bad(whenAttr === 'entity' ? 'not_found' : 'not_found', `when: no such ${whenAttr}`);
-    if (typeof when.op !== 'string' || !ops.includes(when.op)) return bad('bad_args', 'when.op');
-    if (when.op !== 'any' && !valueFits(whenAttr.vt, when.value)) return bad('bad_args', 'when.value does not fit the attribute');
-    let thenOut: Rule['then'];
-    if (then.scene !== undefined) {
-      if (then.entity !== undefined || then.attr !== undefined || then.value !== undefined) return bad('bad_args', 'then: scene excludes entity/attr/value');
-      if (typeof then.scene !== 'string' || !/^[a-z][a-z0-9_]{0,22}$/.test(then.scene)) return bad('bad_args', 'scene: a scene name');
-      if (!this.scenes.some((s) => s.name === then.scene)) return bad('not_found', 'no such scene');
-      thenOut = { scene: then.scene };
-    } else {
-      const thenAttr = this.lookupAttr(then);
-      if (typeof thenAttr === 'string') return bad('not_found', `then: no such ${thenAttr}`);
-      if (!thenAttr.flags.includes('w')) return bad('read_only', 'then: attribute is read-only');
-      if (!valueFits(thenAttr.vt, then.value)) return bad('bad_args', 'then.value does not fit the attribute');
-      thenOut = then as unknown as Rule['then'];
+  /** Start the waits of a timer automation. */
+  private arm(a: Automation): void {
+    for (const step of a.then) {
+      const delay = Math.max(1, step.after ?? 1);
+      const entry: PendingStep = {
+        owner: a.id,
+        step,
+        dueAt: Date.now() + delay * 1000,
+        handle: setTimeout(() => this.fireStep(entry), delay * 1000),
+      };
+      this.pending.push(entry);
     }
-    const rule: Omit<Rule, 'index'> = {
-      when: when as unknown as Rule['when'],
-      then: thenOut,
-    };
-    if (a.between !== undefined) {
-      const b = a.between as Record<string, unknown>;
-      if (!isTimePoint(b.from) || !isTimePoint(b.to) || b.from === b.to) return bad('bad_args', 'between');
-      rule.between = { from: b.from as string, to: b.to as string };
+  }
+
+  /** The automations as they travel: a timer carries how long its soonest step still waits. */
+  private automationList(): Automation[] {
+    return this.automations.map((a) => {
+      if (a.kind !== 'timer') return a;
+      const mine = this.pending.filter((p) => p.owner === a.id);
+      const soonest = mine.length > 0 ? Math.min(...mine.map((p) => p.dueAt)) : Date.now();
+      return { ...a, left_s: Math.max(0, Math.ceil((soonest - Date.now()) / 1000)) };
+    });
+  }
+
+  private broadcastAutomations(): void {
+    this.broadcast({ type: 'automations', automations: this.automationList() });
+  }
+
+  private fireStep(p: PendingStep): void {
+    const i = this.pending.indexOf(p);
+    if (i >= 0) this.pending.splice(i, 1);
+    const s = p.step;
+    if (s.scene !== undefined) {
+      const sc = this.scenes.find((x) => x.name === s.scene);
+      this.record({ kind: 'timer', ref: p.owner, scene: s.scene });
+      if (sc) this.applyScene(sc, 'timer');
+    } else if (s.entity !== undefined && s.attr !== undefined) {
+      this.record({ kind: 'timer', ref: p.owner, entity: s.entity, attr: s.attr, value: s.value ?? null });
+      this.setValue(s.entity, s.attr, s.value ?? null);
     }
-    if (a.and !== undefined) {
-      const n = a.and as Record<string, unknown>;
-      const andAttr = this.lookupAttr(n);
-      if (typeof andAttr === 'string') return bad('not_found', `and: no such ${andAttr}`);
-      if (typeof n.op !== 'string' || n.op === 'any' || !ops.includes(n.op)) return bad('bad_args', 'and.op');
-      if (!valueFits(andAttr.vt, n.value)) return bad('bad_args', 'and.value does not fit the attribute');
-      rule.and = n as unknown as NonNullable<Rule['and']>;
+    // A timer whose last step has run is over, and goes away like the hub's does.
+    if (!this.pending.some((x) => x.owner === p.owner)) {
+      const k = this.automations.findIndex((a) => a.id === p.owner && a.kind === 'timer');
+      if (k >= 0) this.automations.splice(k, 1);
     }
-    if (a.cooldown_s !== undefined) {
-      const s = a.cooldown_s;
-      if (typeof s !== 'number' || !Number.isInteger(s) || s < 1 || s > 65535) return bad('bad_args', 'cooldown_s');
-      rule.cooldown_s = s;
-    }
-    return rule;
+    this.broadcastAutomations();
   }
 
   /** The attribute named by {entity, attr}, or which part of it does not exist. */
@@ -1332,39 +1276,123 @@ export class MockHub {
     return e.attrs.find((x) => x.id === o.attr) ?? 'attribute';
   }
 
-  private parseSchedule(a: Record<string, unknown>): Omit<Schedule, 'index'> | { code: ErrorCode; message: string } {
+  /** One step, with the same checks and codes as the hub's core::app::detail::parse_step. */
+  private parseStep(o: unknown): AutomationAction | { code: ErrorCode; message: string } {
     const bad = (code: ErrorCode, message: string) => ({ code, message });
-    if (!isTimePoint(a.time)) return bad('bad_args', 'time');
-    const names = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-    let days = a.days as Days | undefined;
-    let date: string | undefined;
-    if (a.date !== undefined) {
-      // A one-off: a real date, today (the mock's clock is UTC) or later, and no days.
-      if (a.days !== undefined) return bad('bad_args', 'date and days exclude each other');
-      const d = a.date;
-      const real = typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(Date.parse(d)) && new Date(d).toISOString().slice(0, 10) === d;
-      if (!real || Number(d.slice(0, 4)) < 2000 || Number(d.slice(0, 4)) > 2099) return bad('bad_args', 'date: YYYY-MM-DD');
-      if (d < new Date().toISOString().slice(0, 10)) return bad('bad_args', 'date is in the past');
-      date = d;
-    } else {
+    if (typeof o !== 'object' || o === null || Array.isArray(o)) return bad('bad_args', 'then: a step is an object');
+    const s = o as Record<string, unknown>;
+    let after: number | undefined;
+    if (s.after !== undefined) {
+      if (typeof s.after !== 'number' || !Number.isInteger(s.after) || s.after < 0 || s.after > 604800) {
+        return bad('bad_args', 'after: 0..604800');
+      }
+      if (s.after > 0) after = s.after;
+    }
+    const kinds = (s.scene !== undefined ? 1 : 0) + (s.group !== undefined ? 1 : 0) + (s.entity !== undefined ? 1 : 0);
+    if (kinds !== 1) return bad('bad_args', 'then: a device, a scene or a group');
+
+    if (s.scene !== undefined) {
+      if (s.attr !== undefined || s.value !== undefined || s.action !== undefined) {
+        return bad('bad_args', 'then: a scene is the whole step');
+      }
+      if (typeof s.scene !== 'string' || !/^[a-z][a-z0-9_]{0,22}$/.test(s.scene)) return bad('bad_args', 'scene: a scene name');
+      if (!this.scenes.some((x) => x.name === s.scene)) return bad('not_found', 'no such scene');
+      return { scene: s.scene, ...(after !== undefined ? { after } : {}) };
+    }
+    if (s.group !== undefined) {
+      if (s.attr !== undefined || s.value !== undefined) return bad('bad_args', 'then: a group takes an action');
+      if (typeof s.group !== 'number' || !this.groups.some((g) => g.id === s.group)) return bad('not_found', 'no such group');
+      if (s.action !== 'on' && s.action !== 'off' && s.action !== 'toggle') return bad('bad_args', 'action: on, off or toggle');
+      return { group: s.group, action: s.action, ...(after !== undefined ? { after } : {}) };
+    }
+    const at = this.lookupAttr(s);
+    if (typeof at === 'string') return bad('not_found', `then: no such ${at}`);
+    if (!at.flags.includes('w')) return bad('read_only', 'then: attribute is read-only');
+    if (!valueFits(at.vt, s.value)) return bad('bad_args', 'then.value does not fit the attribute');
+    return { entity: s.entity as number, attr: s.attr as number, value: s.value as Value, ...(after !== undefined ? { after } : {}) };
+  }
+
+  /**
+   * One automation, with the same checks, in the same order and with the same codes, as
+   * the hub's core::app::detail::parse_automation. A `when` makes it a rule, a `time`
+   * makes it a schedule, neither makes it a timer.
+   */
+  private parseAutomation(a: Record<string, unknown>): Omit<Automation, 'id'> | { code: ErrorCode; message: string } {
+    const bad = (code: ErrorCode, message: string) => ({ code, message });
+    let name: string | null = null;
+    if (a.name !== undefined) {
+      if (typeof a.name !== 'string' || [...a.name].length > 15 || a.name.trim() === '') return bad('bad_args', 'name');
+      name = a.name;
+    }
+    let enabled = true;
+    if (a.enabled !== undefined) {
+      if (typeof a.enabled !== 'boolean') return bad('bad_args', 'enabled');
+      enabled = a.enabled;
+    }
+
+    if (!Array.isArray(a.then) || a.then.length === 0) return bad('bad_args', 'then: at least one step');
+    if (a.then.length > 8) return bad('table_full', 'then: up to eight steps');
+    const then: AutomationAction[] = [];
+    for (const o of a.then) {
+      const step = this.parseStep(o);
+      if ('code' in step) return step;
+      then.push(step as AutomationAction);
+    }
+
+    if (a.when !== undefined && a.time !== undefined) return bad('bad_args', 'when and time exclude each other');
+
+    if (a.when !== undefined) {
+      const when = a.when as Record<string, unknown>;
+      const ops = ['any', '==', '!=', '<', '<=', '>', '>='];
+      const whenAttr = this.lookupAttr(when);
+      if (typeof whenAttr === 'string') return bad('not_found', `when: no such ${whenAttr}`);
+      if (typeof when.op !== 'string' || !ops.includes(when.op)) return bad('bad_args', 'when.op');
+      if (when.op !== 'any' && !valueFits(whenAttr.vt, when.value)) return bad('bad_args', 'when.value does not fit the attribute');
+      const out: Omit<Automation, 'id'> = { kind: 'rule', name, enabled, then, when: when as unknown as Automation['when'] };
+      if (a.between !== undefined) {
+        const b = a.between as Record<string, unknown>;
+        if (!isTimePoint(b.from) || !isTimePoint(b.to) || b.from === b.to) return bad('bad_args', 'between');
+        out.between = { from: b.from as string, to: b.to as string };
+      }
+      if (a.and !== undefined) {
+        const n = a.and as Record<string, unknown>;
+        const andAttr = this.lookupAttr(n);
+        if (typeof andAttr === 'string') return bad('not_found', `and: no such ${andAttr}`);
+        if (typeof n.op !== 'string' || n.op === 'any' || !ops.includes(n.op)) return bad('bad_args', 'and.op');
+        if (!valueFits(andAttr.vt, n.value)) return bad('bad_args', 'and.value does not fit the attribute');
+        out.and = n as unknown as NonNullable<Automation['and']>;
+      }
+      if (a.cooldown_s !== undefined) {
+        const s = a.cooldown_s;
+        if (typeof s !== 'number' || !Number.isInteger(s) || s < 1 || s > 65535) return bad('bad_args', 'cooldown_s');
+        out.cooldown_s = s;
+      }
+      return out;
+    }
+
+    if (a.time !== undefined) {
+      if (!isTimePoint(a.time)) return bad('bad_args', 'time');
+      const names = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+      if (a.date !== undefined) {
+        // A one-off: a real date, today (the mock's clock is UTC) or later, and no days.
+        if (a.days !== undefined) return bad('bad_args', 'date and days exclude each other');
+        const d = a.date;
+        const real = typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(Date.parse(d)) && new Date(d).toISOString().slice(0, 10) === d;
+        if (!real || Number(d.slice(0, 4)) < 2000 || Number(d.slice(0, 4)) > 2099) return bad('bad_args', 'date: YYYY-MM-DD');
+        if (d < new Date().toISOString().slice(0, 10)) return bad('bad_args', 'date is in the past');
+        return { kind: 'schedule', name, enabled, then, time: a.time as string, days: 'once', date: d };
+      }
+      const days = a.days as Days | undefined;
       const daysOk =
         days === 'daily' || days === 'weekdays' || days === 'weekends' ||
         (Array.isArray(days) && days.length > 0 && days.every((d) => names.includes(d)));
       if (!daysOk) return bad('bad_args', 'days');
+      return { kind: 'schedule', name, enabled, then, time: a.time as string, days: days as Days };
     }
-    const when = date !== undefined ? { days: 'once' as const, date } : { days: days as Days };
-    if (a.scene !== undefined) {
-      if (a.entity !== undefined || a.action !== undefined) return bad('bad_args', 'scene excludes entity/action');
-      if (typeof a.scene !== 'string' || !/^[a-z][a-z0-9_]{0,22}$/.test(a.scene)) return bad('bad_args', 'scene: a scene name');
-      if (!this.scenes.some((s) => s.name === a.scene)) return bad('not_found', 'no such scene');
-      return { time: a.time as string, ...when, scene: a.scene };
-    }
-    if (a.action !== 'on' && a.action !== 'off' && a.action !== 'toggle') return bad('bad_args', 'action');
-    const e = this.entities.find((x) => x.id === a.entity);
-    if (!e) return bad('not_found', 'no such entity');
-    const onoff = e.attrs.find((x) => x.name === 'on_off' && x.flags.includes('w'));
-    if (!onoff) return bad('bad_args', 'entity has no on/off switch');
-    return { time: a.time as string, ...when, entity: e.id, attr: onoff.id, action: a.action };
+
+    // A timer: nothing starts it but its own waits, so every step must have one.
+    if (then.some((t) => (t.after ?? 0) <= 0)) return bad('bad_args', 'a timer step needs an after');
+    return { kind: 'timer', name, enabled, then };
   }
 
   // ---- helpers ----------------------------------------------------------------

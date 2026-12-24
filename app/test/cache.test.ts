@@ -10,9 +10,11 @@ function liveState() {
     type: 'snapshot',
     entities: defaultEntities(),
     chips: defaultChips(),
-    rules: [{ index: 0, when: { entity: 0x0100, attr: 0x01, op: 'any' }, then: { entity: 0x0101, attr: 0x01, value: true } }],
-    schedules: [{ index: 0, time: '22:00', days: 'daily', entity: 0x0100, attr: 0x01, action: 'off' }],
-    timers: [{ index: 0, entity: 0x0100, attr: 0x01, action: 'on', left_s: 30 }],
+    automations: [
+      { id: 1, kind: 'rule', name: null, when: { entity: 0x0100, attr: 0x01, op: 'any' }, then: [{ entity: 0x0101, attr: 0x01, value: true }] },
+      { id: 2, kind: 'schedule', name: 'Night', time: '22:00', days: 'daily', then: [{ entity: 0x0100, attr: 0x01, value: false }] },
+      { id: 3, kind: 'timer', name: null, left_s: 30, then: [{ entity: 0x0100, attr: 0x01, value: true, after: 30 }] },
+    ],
     scenes: [{ name: 'night', actions: [{ entity: 0x0100, attr: 0x01, value: false }] }],
   });
 }
@@ -27,9 +29,9 @@ describe('the cache format', () => {
     expect(back!.savedAt).toBe(1700000000000);
     expect(back!.entities.map((e) => e.id)).toEqual(s.entities.map((e) => e.id));
     expect(back!.chips.map((c) => c.label)).toEqual(['zigbee', 'thread']);
-    expect(back!.rules).toHaveLength(1);
-    expect(back!.schedules).toHaveLength(1);
-    expect(back!.timers).toHaveLength(1);
+    expect(back!.automations).toHaveLength(3);
+    expect(back!.automations.map((a) => a.kind)).toEqual(['rule', 'schedule', 'timer']);
+    expect(back!.automations[1]!.name).toBe('Night');
     expect(back!.scenes[0]!.actions[0]).toEqual({ entity: 0x0100, attr: 0x01, value: false });
   });
 
