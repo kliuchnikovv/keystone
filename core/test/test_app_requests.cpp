@@ -501,12 +501,12 @@ TEST_CASE("timer.add sets the delay, timer.cancel removes it") {
   CHECK(o.index == 0);
   const auto* t = h.timers.get(0);
   REQUIRE(t != nullptr);
-  CHECK((t->entity_id == 256 && t->attr_id == 1));
-  CHECK(t->value == Value::make_bool(false));
+  CHECK((t->action.entity == 256 && t->action.attr == 1));
+  CHECK(t->action.value == Value::make_bool(false));
   CHECK(t->when_monotonic_ms == 5000u + 600000u);
   CHECK((t->has_wall_deadline && t->deadline_epoch_s == 1000000u + 600u));
   REQUIRE(h.timer_add(R"({"entity":257,"action":"toggle","delay_s":1})").ok);
-  CHECK(h.timers.get(1)->value == Value::make_u8(2));
+  CHECK(h.timers.get(1)->action.value == Value::make_u8(2));
   CHECK(h.timer_cancel(R"({"index":0})").ok);
   CHECK(h.timers.get(0) == nullptr);
   CHECK(h.timer_cancel(R"({"index":0})").err == Err::NotFound);
@@ -804,8 +804,8 @@ TEST_CASE("a schedule or timer can apply a scene instead of switching one device
   REQUIRE(o.ok);
   const auto* t = h.timers.get(static_cast<std::size_t>(o.index));
   REQUIRE(t != nullptr);
-  CHECK(t->entity_id == core::kSceneTarget);
-  CHECK(t->attr_id == id);
+  CHECK(t->action.entity == core::kSceneTarget);
+  CHECK(t->action.attr == id);
 }
 
 TEST_CASE("a scene target is refused when ambiguous, unknown or malformed") {
