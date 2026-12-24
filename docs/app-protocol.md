@@ -94,9 +94,7 @@ a client must treat part 0 as "start over" at any time:
         { "id": 20, "name": "energy_wh", "vt": "u32",  "flags": ["r","rep"],     "value": null } ] } ],
   "chips":    [ { "id": 1, "label": "zigbee", "status": "ready", "boot_id": 129, "reboots": 0,
                   "telemetry": { "heap": 377260, "uptime_s": 4480, "tx_frames": 1880, "crc_errors": 0 } } ],
-  "rules":     [ … see §6 … ],
-  "schedules": [ … ],
-  "timers":    [ … ],
+  "automations": [ … see §6 … ],
   "scenes":    [ { "name": "evening",
                    "actions": [ { "entity": 256, "attr": 1, "value": false },
                                 { "entity": 257, "attr": 2, "value": 100 } ] } ],
@@ -161,7 +159,7 @@ Incremental events (no `id`, pushed as they happen):
 | `state` | `entity`, `attr`, `value` — an attribute changed |
 | `entity` | `op: "add"\|"remove"`; `add` carries the whole entity object and is an **upsert** (new entity, re-declared entity, or a rename); `remove` carries `id` |
 | `chip` | `id`, `status` (`ready`/`silent`/`seen`), `boot_id`, `reboots`, `telemetry` |
-| `rules` / `schedules` / `timers` | the new full list, after any change (also by another client or the console) |
+| `automations` | the new full list, after any change (also by another client or the console) |
 | `time` | `time`, `tz`, `synced` — on sync or tz change |
 | `hub` | `hub`: the whole hub object as in `welcome` — when the location changes or the clock becomes known (today's `sun`) |
 | `device_ota` | `entity`, `phase` (`idle`/`receiving`/`verifying`/`notifying`/`transferring`/`done`/`failed`), `status` (`ok`/`busy`/`too_large`/`bad_checksum`/`bad_format`/`unsupported`/`timeout`/`mismatch`/`aborted`), `percent` — the firmware session of a Zigbee device (see docs/ota.md) |
@@ -169,10 +167,10 @@ Incremental events (no `id`, pushed as they happen):
 
 **What the real hub does today.** Live attribute changes are pushed as `state`
 events and chip health as `chip` events (on change, and every 10 s for telemetry).
-Any *structural* change — an entity appearing or disappearing, a rename, a rule,
-schedule or timer added/removed/fired — is delivered by **re-sending the snapshot**
-(part 0 again) instead of the finer-grained `entity`/`rules`/`schedules`/`timers`
-events above, because a list can exceed one frame. Clients must therefore handle
+Any *structural* change — an entity appearing or disappearing, a rename, an automation
+added, edited, switched off, removed or fired — is delivered by **re-sending the snapshot**
+(part 0 again) instead of the finer-grained `entity`/`automations` events above, because a
+list can exceed one frame. Clients must therefore handle
 the snapshot at any time (the reducer does); the fine-grained events remain valid
 protocol for a hub that wants to use them. Checked at most once a second.
 
@@ -216,12 +214,10 @@ so they also update the desired state (reconciler).
 | `name.set` / `name.clear` | `entity`, `name` | names `[a-z][a-z0-9_]{0,22}` (start with a letter, so never mistaken for a numeric id), unique; chips cannot be named |
 | `icon.set` / `icon.clear` | `entity`, `icon` | what the device is for: a slug of up to 15 bytes, `a-z` first and then `a-z 0-9 -`, no trailing dash (`bad_args` otherwise). The hub does not know what the slugs mean and accepts one it has never seen, so a newer app needs no firmware change; two devices may hold the same one. Kept in NVS next to the names and rooms, so it survives a reboot and a chip resync, and it is dropped only when the device is unpaired. Chips are not devices (`not_found`). `icon.clear` takes only `entity`, and clearing a device that had none is `ok` |
 | `room.set` / `room.clear` | `entity`, `room` | where the device lives: up to 15 characters, letters, digits, single spaces and a little punctuation (`- _ . , & ' ( )`), at least one letter, no space at either edge (`bad_args` names the field); the same room may be given to any number of devices, and a device keeps the room it was in when it is renamed. Kept in NVS, so it survives a reboot and a re-pairing. Chips are not devices, so they have no room (`not_found`) — a Matter device does, and it hangs off the pseudo-chip like any other. `room.clear` takes only `entity`; taking a device out of a room it was not in is `ok` |
-| `rule.add` | rule (§6) | `res.result.index`. `then` must be writable (`read_only` otherwise); `when` and `and` may be any attribute, a chip's telemetry included; values are checked against the attribute's type and range |
-| `rule.del` | `index` | later rules shift down |
-| `schedule.add` | `time` `"HH:MM"` or `"sunrise"`/`"sunset"` with an optional offset `"sunset+30"` (±180 min, see below), `days` (default daily) **or** `date` `"YYYY-MM-DD"` (a one-off, see below), `entity`, `action` — or `scene` instead of the last two | `action`: `on`/`off`/`toggle`; the entity needs a writable on/off. `index` is the slot number, as in the console's `unschedule n` (slots are reused, so indexes can have gaps) |
-| `schedule.del` | `index` | |
-| `timer.add` | `delay_s` (1..604800), `entity`, `action` — or `scene` instead of the last two | `index` is the slot number |
-| `timer.cancel` | `index` | |
+| `automation.add` | an automation (§6): `then` (1..8 steps, required), optional `name`, `enabled`, and what starts it — `when` (a rule), `time` + `days`/`date` (a schedule), or neither (a wait) | `res.result.index` is the automation's **number**, stable for its whole life and unique across the three tables. A step must be writable (`read_only` otherwise); `when` and `and` may be any attribute, a chip's telemetry included; values are checked against the attribute's type and range. More than 8 steps is `table_full`; an automation with nothing to start it needs a wait on its first step |
+| `automation.set` | `id` + the same fields as `automation.add` | changes the automation **in place**, keeping its number — so the schedules, buttons and scenes that point at it keep working. The whole automation is replaced by what the request says: a field left out is a field cleared. An unknown number is `not_found`, and the table being full does not refuse an edit that keeps its own row |
+| `automation.del` | `id` | removes it from whichever table holds it and cancels the steps of it that were still waiting. `not_found` for a number nobody has |
+| `automation.enable` | `id`, `on` | stops an automation for a while without deleting it: it stays in the list with `"enabled": false` and does nothing, and switching it off also cancels its waiting steps. A wait-only automation (a timer) cannot be switched off — it runs once, so delete it instead (`bad_args`) |
 | `wifi.scan` | — | the networks the hub sees: `result.networks: [{ssid, rssi, secure}]`, strongest first, one per name, hidden ones left out, at most 16. Blocks the hub for 2–3 s and pauses its own traffic while it listens on other channels |
 | `wifi.set` | `ssid` (1..32 bytes), `password` (`""` = open network, 8..63 characters, or 64 hex digits) | move the hub to another network. The reply (`ok`) goes out first, ~0.7 s later the hub leaves its network and **tries the new one for 30 s**: if it gets an address the credentials are saved (NVS), otherwise it goes back to the old network, so a typo cannot strand it. Every connection drops meanwhile and the app must reconnect (the address may change on a different network: rediscover by mDNS). With no working network to go back to, the new credentials are kept at once. The password is never echoed, logged or sent back |
 | `location.set` / `location.clear` | `lat`, `lon` (degrees, north/east positive; −90..90, −180..180) / — | the hub's position, for sunrise/sunset; kept in NVS; every client gets a `hub` event with the new `location` and today's `sun` |
@@ -488,27 +484,49 @@ report arrives. A change with **no command, rule, schedule or timer before it** 
 What this is not: long-term storage (it is RAM, a reboot empties it — the `boot` event says so), nor a log of every
 reading. For that, add a sink.
 
-## 6. Rule / schedule objects
+## 6. Automation objects
 
-Mirror the console grammar and `core::Rule`, with numeric ids:
+One shape for all three of the hub's tables. What starts it is what tells them apart — `when`
+is a rule, `time` is a schedule, neither is a wait — and a client does not have to care: `kind`
+says which it turned out to be, and every one of them carries a list of steps.
 
 ```jsonc
-{ "index": 0,
+{ "id": 7, "kind": "rule", "name": "Heater off", "enabled": true,
   "when":  { "entity": 1, "attr": 112, "op": "any" },                 // op: any == != < <= > >=
-  "then":  { "entity": 256, "attr": 1, "value": true },               // or { "scene": "evening" }
+  "then":  [ { "entity": 256, "attr": 1, "value": true },             // a device …
+             { "scene": "evening", "after": 60 },                      // … a scene …
+             { "group": 3, "action": "toggle", "after": 1800 } ],      // … or a group, each with its own wait
   "between": { "from": "18:00", "to": "23:00" },                       // optional, local time
   "and":   { "entity": 257, "attr": 1, "op": "==", "value": true },   // optional
   "cooldown_s": 300 }                                                  // optional
 ```
 
 ```jsonc
-{ "index": 0, "time": "22:00", "days": "daily", "entity": 256, "attr": 1, "action": "off" }
-// days: "daily" | "weekdays" | "weekends" | ["mon","tue",…]
-// or, applying a scene:  { "index": 0, "time": "22:00", "days": "daily", "scene": "evening" }
-// a one-off:             { "index": 0, "time": "19:00", "days": "once", "date": "2026-10-20", "entity": 256, "attr": 1, "action": "on" }
+{ "id": 8, "kind": "schedule", "name": null, "enabled": true, "time": "22:00", "days": "daily",
+  "then": [ { "entity": 256, "attr": 1, "value": false } ] }
+// days: "daily" | "weekdays" | "weekends" | ["mon","tue",…] | "once" (with "date")
+// a one-off:  { "id": 9, "kind": "schedule", "time": "19:00", "days": "once", "date": "2026-10-20", "then": [ … ] }
 ```
 
-**One-off schedules.** `schedule.add` with `date` (a real date in 2000..2099, the hub's local day) runs once on that
+```jsonc
+{ "id": 10, "kind": "timer", "name": null, "enabled": true, "left_s": 42,
+  "then": [ { "entity": 256, "attr": 1, "value": false, "after": 1800 } ] }
+```
+
+**A step** is a device (`entity` with `attr` + `value`, or with the word `action`: `on`/`off`/`toggle`,
+which needs a writable on/off), a scene (`scene`, the whole step), or a group (`group` + `action`).
+`after` is how long after the automation starts that step runs — 0..604800 seconds, 0 (or absent)
+meaning at once. The steps are a list of up to 8, and their waits are measured from the start, not
+from each other: `[{…}, {…, "after": 1800}]` is "do this now, and that half an hour later". A
+second start of the same automation **restarts** its waits: what was still pending is cancelled.
+`left_s` on a wait-only automation is how long its soonest step still has to go.
+
+**The number** (`id`) is the automation's name on the wire: it is handed out from one counter
+shared by the three tables, so it is unique across all of them, and it never changes — an edit
+keeps it, and the schedules, buttons and scenes that point at an automation point at its number.
+A number is not reused while anything still refers to it.
+
+**One-off schedules.** `automation.add` with `date` (a real date in 2000..2099, the hub's local day) runs once on that
 day, within 10 minutes after `time` (like any schedule), and then removes itself; the list is re-sent. `date` and
 `days` exclude each other, and a date before the hub's local today is `bad_args` (while the clock is not synced
 the hub cannot tell, so it accepts it). A one-off whose day passed without it running (hub off, clock never
@@ -530,11 +548,10 @@ A schedule whose offset time falls outside the day (`sunset+30` when the sun set
 skipped that day; a rule window that ends past midnight wraps. `between` ends must differ. Times
 are echoed in the snapshot exactly as canonical text (`"sunset"`, not `"sunset+0"`).
 
-A schedule, timer or rule may apply a **scene** instead of switching one device: `schedule.add`
-and `timer.add` take `scene: "<name>"` in place of `entity`/`action` (giving both is `bad_args`,
-an unknown scene `not_found`), and `rule.add` takes `then: { "scene": "<name>" }`. The hub keeps
-the reference by the scene's stable id (a scene keeps its id when replaced by `scene.put`), shows
-it by name, and refuses to `scene.del` a scene that any schedule, timer or rule uses
+An automation may apply a **scene** instead of switching one device: a step is `{ "scene": "<name>" }`
+(adding `entity`, `attr`, `value` or `action` to it is `bad_args`, an unknown scene `not_found`).
+The hub keeps the reference by the scene's stable id (a scene keeps its id when replaced by
+`scene.put`), shows it by name, and refuses to `scene.del` a scene that any automation uses
 (`bad_args`). A rule applies its scene from the main loop, a moment after it matches.
 
 ## 7. Errors
@@ -768,6 +785,15 @@ code).
     push). The phone does not interpret the payload — the kind says how the hub's stack
     parses it. Hub, protocol and app are done and host-tested; the **commissioner itself
     (on the Matter chip) is not** — see the RAM gate in `docs/matter-backlog.md`.
+
+12. ✅ **Automations with lists of steps** (hub + app; §5, §6): the three per-kind call
+    families (`rule.*`, `schedule.*`, `timer.*`) are gone, replaced by one `automation.*`
+    family over a shared id space. An automation is a name, a switch, what starts it, and a
+    list of up to 8 steps, each with its own wait — so "turn the heater off half an hour
+    after it goes on" and "switch every plug off when I leave" are each one automation. The
+    stored blobs are v3 (v1 and v2 still load; a hub that migrates them renumbers its
+    automations once and records a `renumbered` event). `automation.set` edits in place,
+    keeping the number everything else points at.
 
 ## 13. Remote access (relay)
 

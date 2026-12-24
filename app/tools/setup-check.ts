@@ -110,7 +110,7 @@ await check('a setup client is refused everything but wifi.scan and setup.apply'
   const r = await rawSetup();
   try {
     r.send({ type: 'cmd', id: 1, entity: 256, attr: 1, value: true });
-    const ops = ['rule.add', 'name.set', 'scene.apply', 'wifi.set', 'pair', 'unpair', 'location.set', 'schedule.add', 'timer.add'];
+    const ops = ['automation.add', 'automation.set', 'automation.del', 'automation.enable', 'name.set', 'scene.apply', 'wifi.set', 'pair', 'unpair', 'location.set'];
     ops.forEach((op, i) => r.send({ type: 'req', id: 10 + i, op, args: {} }));
     for (let i = 0; i < 400 && r.msgs.filter((m) => m.id !== undefined).length < ops.length + 1; i++) await sleep(25);
     const cmd = r.msgs.find((m) => m.id === 1);

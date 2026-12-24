@@ -304,7 +304,9 @@ if (process.argv.includes('--mutate')) {
     return fn();
   };
   const target = c.getSnapshot().entities.find((e) => e.attrs.some((x) => x.id === 0x01 && x.flags.includes('w')) && e.attrs.some((x) => x.id === 0x13));
-  const before = { rules: c.getSnapshot().rules.length, schedules: c.getSnapshot().schedules.length, timers: c.getSnapshot().timers.length, scenes: c.getSnapshot().scenes.length };
+  const before = { automations: c.getSnapshot().automations.length, scenes: c.getSnapshot().scenes.length };
+  const autos = () => c.getSnapshot().automations;
+  const autoOf = (id: number) => autos().find((a) => a.id === id);
   const code = (p: Promise<unknown>) => p.then(() => 'ok', (e: { code?: string }) => String(e.code));
   // Matter commissioning: the phone hands the hub the bytes it read from a device over Bluetooth.
   // The hub starts the attempt ("started") and the Matter chip reports how far it got.
@@ -420,82 +422,143 @@ if (process.argv.includes('--mutate')) {
         await c.req('group.del', { id });
       }
     });
-    await check('schedule.add returns its index, shows up for everyone, schedule.del removes it', async () => {
-      const r = await c.req('schedule.add', { time: '03:33', days: 'weekdays', entity: ent, action: 'off' });
-      const idx = r.index as number;
+    await check('automation.add at a time of day returns its number, shows up for everyone, automation.del removes it', async () => {
+      const r = await c.req('automation.add', { name: 'chk sched', time: '03:33', days: 'weekdays', then: [{ entity: ent, action: 'off' }] });
+      const id = r.index as number;
       try {
-        if (typeof idx !== 'number') return 'no index in the result';
-        const shown = await waitFor(() => c.getSnapshot().schedules.some((x) => x.index === idx && x.time === '03:33' && x.days === 'weekdays'));
-        return shown ? true : 'not listed';
+        if (typeof id !== 'number') return 'no index in the result';
+        const shown = await waitFor(() => {
+          const a = autoOf(id);
+          return !!a && a.kind === 'schedule' && a.time === '03:33' && a.days === 'weekdays' && a.name === 'chk sched';
+        });
+        return shown ? true : `not listed: ${JSON.stringify(autoOf(id))}`;
       } finally {
-        if (typeof idx === 'number') await c.req('schedule.del', { index: idx });
-        await waitFor(() => c.getSnapshot().schedules.length === before.schedules);
+        if (typeof id === 'number') await c.req('automation.del', { id });
+        await waitFor(() => autos().length === before.automations);
       }
     });
-    await check('schedule.add with a date is a one-off (days "once"); a past date, a bad date, or date + days is refused', async () => {
-      const r = await c.req('schedule.add', { time: '03:33', date: '2099-12-31', entity: ent, action: 'off' });
-      const idx = r.index as number;
+    await check('an automation with two steps and a delay arrives in the snapshot whole', async () => {
+      const then = [
+        { entity: ent, attr: 0x01, value: true },
+        { entity: ent, attr: 0x01, value: false, after: 1800 },
+      ];
+      const r = await c.req('automation.add', { when: { entity: ent, attr: 0x13, op: '>', value: 65000 }, then });
+      const id = r.index as number;
       try {
-        if (typeof idx !== 'number') return 'no index in the result';
-        const shown = await waitFor(() => c.getSnapshot().schedules.some((x) => x.index === idx && x.days === 'once' && x.date === '2099-12-31'));
+        const shown = await waitFor(() => {
+          const a = autoOf(id);
+          return !!a && a.then.length === 2 && JSON.stringify(a.then) === JSON.stringify(then);
+        });
+        return shown ? true : `steps came back as ${JSON.stringify(autoOf(id)?.then)}`;
+      } finally {
+        if (typeof id === 'number') await c.req('automation.del', { id });
+        await waitFor(() => autos().length === before.automations);
+      }
+    });
+    await check('automation.set edits in place and does not leave a second one behind', async () => {
+      const r = await c.req('automation.add', { name: 'chk edit', time: '03:33', days: 'daily', then: [{ entity: ent, action: 'off' }] });
+      const id = r.index as number;
+      try {
+        if (!(await waitFor(() => autos().length === before.automations + 1))) return 'the first one was not stored';
+        await c.req('automation.set', { id, name: 'chk edited', time: '04:44', days: 'daily', then: [{ entity: ent, action: 'on' }, { entity: ent, action: 'off', after: 60 }] });
+        const edited = await waitFor(() => {
+          const a = autoOf(id);
+          return !!a && a.name === 'chk edited' && a.time === '04:44' && a.then.length === 2;
+        });
+        if (!edited) return `the edit did not land: ${JSON.stringify(autoOf(id))}`;
+        return autos().length === before.automations + 1 ? true : `there are now ${autos().length - before.automations} of them`;
+      } finally {
+        if (typeof id === 'number') await c.req('automation.del', { id });
+        await waitFor(() => autos().length === before.automations);
+      }
+    });
+    await check('automation.enable reaches every client, and a number nobody has is not_found', async () => {
+      const r = await c.req('automation.add', { name: 'chk off', time: '03:33', days: 'daily', then: [{ entity: ent, action: 'off' }] });
+      const id = r.index as number;
+      try {
+        await c.req('automation.enable', { id, on: false });
+        const off = await waitFor(() => autoOf(id)?.enabled === false);
+        if (!off) return 'the switch did not reach the clients';
+        await c.req('automation.enable', { id, on: true });
+        if (!(await waitFor(() => autoOf(id)?.enabled !== false))) return 'it did not come back on';
+        const gone = await code(c.req('automation.del', { id: 250 }));
+        return gone === 'not_found' ? true : `deleting a number nobody has gave ${gone}`;
+      } finally {
+        if (typeof id === 'number') await c.req('automation.del', { id });
+        await waitFor(() => autos().length === before.automations);
+      }
+    });
+    await check('an automation on a date is a one-off (days "once"); a past date, a bad date, or date + days is refused', async () => {
+      const r = await c.req('automation.add', { time: '03:33', date: '2099-12-31', then: [{ entity: ent, action: 'off' }] });
+      const id = r.index as number;
+      try {
+        if (typeof id !== 'number') return 'no index in the result';
+        const shown = await waitFor(() => autoOf(id)?.days === 'once' && autoOf(id)?.date === '2099-12-31');
         if (!shown) return 'not listed as a one-off';
         const got = [
-          await code(c.req('schedule.add', { time: '03:33', date: '2001-01-01', entity: ent, action: 'off' })),
-          await code(c.req('schedule.add', { time: '03:33', date: '2099-02-30', entity: ent, action: 'off' })),
-          await code(c.req('schedule.add', { time: '03:33', date: '2099-12-31', days: 'daily', entity: ent, action: 'off' })),
+          await code(c.req('automation.add', { time: '03:33', date: '2001-01-01', then: [{ entity: ent, action: 'off' }] })),
+          await code(c.req('automation.add', { time: '03:33', date: '2099-02-30', then: [{ entity: ent, action: 'off' }] })),
+          await code(c.req('automation.add', { time: '03:33', date: '2099-12-31', days: 'daily', then: [{ entity: ent, action: 'off' }] })),
         ];
         return got.every((x) => x === 'bad_args') ? true : got.join(',');
       } finally {
-        if (typeof idx === 'number') await c.req('schedule.del', { index: idx });
-        await waitFor(() => c.getSnapshot().schedules.length === before.schedules);
+        if (typeof id === 'number') await c.req('automation.del', { id });
+        await waitFor(() => autos().length === before.automations);
       }
     });
-    await check('timer.add / timer.cancel', async () => {
-      const r = await c.req('timer.add', { entity: ent, action: 'off', delay_s: 3000 });
-      const idx = r.index as number;
+    await check('an automation that is only a wait counts down', async () => {
+      const r = await c.req('automation.add', { then: [{ entity: ent, action: 'off', after: 3000 }] });
+      const id = r.index as number;
       try {
-        const shown = await waitFor(() => c.getSnapshot().timers.length === before.timers + 1);
-        const t = c.getSnapshot().timers.find((x) => x.index === idx);
-        return shown && t && t.left_s > 2000 && t.left_s <= 3000 ? true : `listed=${shown} left=${t?.left_s}`;
+        const shown = await waitFor(() => autos().length === before.automations + 1);
+        const t = autoOf(id);
+        return shown && t && t.kind === 'timer' && (t.left_s ?? 0) > 2000 && (t.left_s ?? 0) <= 3000
+          ? true
+          : `listed=${shown} kind=${t?.kind} left=${t?.left_s}`;
       } finally {
-        if (typeof idx === 'number') await c.req('timer.cancel', { index: idx });
-        await waitFor(() => c.getSnapshot().timers.length === before.timers);
+        if (typeof id === 'number') await c.req('automation.del', { id });
+        await waitFor(() => autos().length === before.automations);
       }
     });
-    await check('rule.add with every constraint is stored as given; rule.del removes it', async () => {
-      const rule = {
+    await check('an automation with every constraint is stored as given', async () => {
+      const auto = {
         when: { entity: ent, attr: 0x13, op: '>', value: 65000 }, // a plug cannot draw 65 kW
-        then: { entity: ent, attr: 0x01, value: false },
+        then: [{ entity: ent, attr: 0x01, value: false }],
         between: { from: '18:00', to: '23:00' },
         and: { entity: ent, attr: 0x13, op: '<', value: 65500 },
         cooldown_s: 600,
       };
-      const r = await c.req('rule.add', rule);
-      const idx = r.index as number;
+      const r = await c.req('automation.add', auto);
+      const id = r.index as number;
       try {
-        const shown = await waitFor(() => c.getSnapshot().rules.length === before.rules + 1);
-        const stored = c.getSnapshot().rules.find((x) => x.index === idx);
-        const same = stored && JSON.stringify({ ...stored, index: undefined }) === JSON.stringify(rule);
+        const shown = await waitFor(() => autos().length === before.automations + 1);
+        const stored = autoOf(id);
+        const same = stored && JSON.stringify({
+          when: stored.when, then: stored.then, between: stored.between, and: stored.and, cooldown_s: stored.cooldown_s,
+        }) === JSON.stringify(auto);
         return shown && same ? true : `listed=${shown} stored=${JSON.stringify(stored)}`;
       } finally {
-        if (typeof idx === 'number') await c.req('rule.del', { index: idx });
-        await waitFor(() => c.getSnapshot().rules.length === before.rules);
+        if (typeof id === 'number') await c.req('automation.del', { id });
+        await waitFor(() => autos().length === before.automations);
       }
     });
     await check('bad arguments get specific codes', async () => {
-      const ok = { when: { entity: ent, attr: 0x13, op: '>', value: 65000 }, then: { entity: ent, attr: 0x01, value: false } };
+      const ok = { when: { entity: ent, attr: 0x13, op: '>', value: 65000 }, then: [{ entity: ent, attr: 0x01, value: false }] };
+      const nine = Array.from({ length: 9 }, () => ({ entity: ent, attr: 0x01, value: false }));
       const got = [
-        await code(c.req('rule.add', { ...ok, cooldown_s: 0 })),
-        await code(c.req('rule.add', { ...ok, between: { from: '10:00', to: '10:00' } })),
-        await code(c.req('rule.add', { ...ok, when: { ...ok.when, entity: 65000 } })),
-        await code(c.req('rule.add', { ...ok, then: { entity: ent, attr: 0x13, value: 1 } })),
-        await code(c.req('rule.del', { index: 99 })),
-        await code(c.req('schedule.add', { time: '25:00', days: 'daily', entity: ent, action: 'off' })),
-        await code(c.req('schedule.del', { index: 99 })),
-        await code(c.req('timer.add', { entity: ent, action: 'off', delay_s: 0 })),
-        await code(c.req('timer.cancel', { index: 99 })),
+        await code(c.req('automation.add', { ...ok, cooldown_s: 0 })),
+        await code(c.req('automation.add', { ...ok, between: { from: '10:00', to: '10:00' } })),
+        await code(c.req('automation.add', { ...ok, when: { ...ok.when, entity: 65000 } })),
+        await code(c.req('automation.add', { ...ok, then: [{ entity: ent, attr: 0x13, value: 1 }] })),
+        await code(c.req('automation.del', { id: 99 })),
+        await code(c.req('automation.add', { time: '25:00', days: 'daily', then: [{ entity: ent, action: 'off' }] })),
+        await code(c.req('automation.add', { then: [] })),
+        await code(c.req('automation.add', { then: [{ entity: ent, action: 'off' }] })),  // a wait-only step needs a wait
+        await code(c.req('automation.add', { ...ok, then: nine })),                       // nine steps is one too many
+        await code(c.req('automation.set', { id: 99, time: '03:33', days: 'daily', then: [{ entity: ent, action: 'off' }] })),
+        await code(c.req('automation.enable', { id: 99, on: false })),
       ];
-      const want = ['bad_args', 'bad_args', 'not_found', 'read_only', 'not_found', 'bad_args', 'not_found', 'bad_args', 'not_found'];
+      const want = ['bad_args', 'bad_args', 'not_found', 'read_only', 'not_found', 'bad_args', 'bad_args', 'bad_args', 'table_full', 'not_found', 'not_found'];
       return JSON.stringify(got) === JSON.stringify(want) ? true : got.join(',');
     });
     // Zigbee chip operations. Nothing here removes a device: unpair is only checked with arguments
@@ -554,29 +617,24 @@ if (process.argv.includes('--mutate')) {
     await check('schedule / timer / rule can apply a scene; a scene in use cannot be deleted', async () => {
       const sw = c.getSnapshot().entities.find((e) => e.id === ent)!.attrs.find((a) => a.id === 0x01)!;
       await c.req('scene.put', { name: 'chk_scene', actions: [{ entity: ent, attr: 0x01, value: sw.value }] });
-      const sched = await c.req('schedule.add', { time: '03:33', days: 'daily', scene: 'chk_scene' });
-      const timer = await c.req('timer.add', { delay_s: 3600, scene: 'chk_scene' });
-      const rule = await c.req('rule.add', { when: { entity: ent, attr: 0x13, op: '>', value: 65000 }, then: { scene: 'chk_scene' } });
+      const sched = await c.req('automation.add', { time: '03:33', days: 'daily', then: [{ scene: 'chk_scene' }] });
+      const timer = await c.req('automation.add', { then: [{ scene: 'chk_scene', after: 3600 }] });
+      const rule = await c.req('automation.add', { when: { entity: ent, attr: 0x13, op: '>', value: 65000 }, then: [{ scene: 'chk_scene' }] });
       try {
-        const listed = await waitFor(() => {
-          const s = c.getSnapshot();
-          return s.schedules.some((x) => x.scene === 'chk_scene') && s.timers.some((x) => x.scene === 'chk_scene') &&
-            s.rules.some((x) => 'scene' in x.then && x.then.scene === 'chk_scene');
-        });
+        const named = (id: unknown) => autoOf(Number(id))?.then.some((x) => x.scene === 'chk_scene') === true;
+        const listed = await waitFor(() => named(sched?.index) && named(timer?.index) && named(rule?.index));
         if (!listed) return 'not listed with the scene name';
         const refused = await code(c.req('scene.del', { name: 'chk_scene' }));
         if (refused !== 'bad_args') return `delete in use gave ${refused}`;
         const unknown = [
-          await code(c.req('schedule.add', { time: '03:33', days: 'daily', scene: 'chk_nope' })),
-          await code(c.req('schedule.add', { time: '03:33', days: 'daily', scene: 'chk_scene', entity: ent })),
-          await code(c.req('timer.add', { delay_s: 5, scene: 'chk_nope' })),
-          await code(c.req('rule.add', { when: { entity: ent, attr: 0x13, op: '>', value: 65000 }, then: { scene: 'chk_nope' } })),
+          await code(c.req('automation.add', { time: '03:33', days: 'daily', then: [{ scene: 'chk_nope' }] })),
+          await code(c.req('automation.add', { time: '03:33', days: 'daily', then: [{ scene: 'chk_scene', entity: ent }] })),
+          await code(c.req('automation.add', { then: [{ scene: 'chk_nope', after: 5 }] })),
+          await code(c.req('automation.add', { when: { entity: ent, attr: 0x13, op: '>', value: 65000 }, then: [{ scene: 'chk_nope' }] })),
         ];
         return JSON.stringify(unknown) === JSON.stringify(['not_found', 'bad_args', 'not_found', 'not_found']) ? true : unknown.join(',');
       } finally {
-        await c.req('rule.del', { index: Number(rule?.index ?? 0) }).catch(() => undefined);
-        await c.req('timer.cancel', { index: Number(timer?.index ?? 0) }).catch(() => undefined);
-        await c.req('schedule.del', { index: Number(sched?.index ?? 0) }).catch(() => undefined);
+        for (const r of [rule, timer, sched]) await c.req('automation.del', { id: Number(r?.index ?? 0) }).catch(() => undefined);
         await c.req('scene.del', { name: 'chk_scene' }).catch(() => undefined);
       }
     });
@@ -591,21 +649,21 @@ if (process.argv.includes('--mutate')) {
         const sun = c.getSnapshot().hub?.sun;
         if (c.getSnapshot().hub?.synced && !sun) return 'no sun times although the clock is synced';
         if (sun && !(/^\d\d:\d\d$/.test(sun.rise) && /^\d\d:\d\d$/.test(sun.set))) return `odd sun times ${JSON.stringify(sun)}`;
-        idx = Number((await c.req('schedule.add', { time: 'sunset+30', days: 'daily', entity: ent, action: 'on' }))?.index);
-        ridx = Number((await c.req('rule.add', { when: { entity: ent, attr: 0x13, op: '>', value: 65000 }, then: { entity: ent, attr: 0x01, value: true }, between: { from: 'sunset', to: '23:00' } }))?.index);
-        const listed = await waitFor(() => c.getSnapshot().schedules.some((s) => s.time === 'sunset+30') && c.getSnapshot().rules.some((r) => r.between?.from === 'sunset'));
+        idx = Number((await c.req('automation.add', { time: 'sunset+30', days: 'daily', then: [{ entity: ent, action: 'on' }] }))?.index);
+        ridx = Number((await c.req('automation.add', { when: { entity: ent, attr: 0x13, op: '>', value: 65000 }, then: [{ entity: ent, attr: 0x01, value: true }], between: { from: 'sunset', to: '23:00' } }))?.index);
+        const listed = await waitFor(() => autos().some((a) => a.time === 'sunset+30') && autos().some((a) => a.between?.from === 'sunset'));
         if (!listed) return 'sun-relative entries not listed as written';
         const bad = [
           await code(c.req('location.set', { lat: 91, lon: 0 })),
           await code(c.req('location.set', { lat: 0 })),
-          await code(c.req('schedule.add', { time: 'sunset+181', days: 'daily', entity: ent, action: 'on' })),
-          await code(c.req('schedule.add', { time: 'Sunset', days: 'daily', entity: ent, action: 'on' })),
-          await code(c.req('rule.add', { when: { entity: ent, attr: 0x13, op: 'any' }, then: { entity: ent, attr: 0x01, value: true }, between: { from: 'sunset', to: 'sunset' } })),
+          await code(c.req('automation.add', { time: 'sunset+181', days: 'daily', then: [{ entity: ent, action: 'on' }] })),
+          await code(c.req('automation.add', { time: 'Sunset', days: 'daily', then: [{ entity: ent, action: 'on' }] })),
+          await code(c.req('automation.add', { when: { entity: ent, attr: 0x13, op: 'any' }, then: [{ entity: ent, attr: 0x01, value: true }], between: { from: 'sunset', to: 'sunset' } })),
         ];
         return bad.every((x) => x === 'bad_args') ? true : bad.join(',');
       } finally {
-        if (ridx !== null) await c.req('rule.del', { index: ridx }).catch(() => undefined);
-        if (idx !== null) await c.req('schedule.del', { index: idx }).catch(() => undefined);
+        if (ridx !== null) await c.req('automation.del', { id: ridx }).catch(() => undefined);
+        if (idx !== null) await c.req('automation.del', { id: idx }).catch(() => undefined);
         if (prev) await c.req('location.set', prev).catch(() => undefined);
         else await c.req('location.clear').catch(() => undefined);
       }
@@ -710,7 +768,7 @@ if (process.argv.includes('--mutate')) {
     await check('everything the tests created is gone again', async () => {
       const ok = await waitFor(() => {
         const s = c.getSnapshot();
-        return s.rules.length === before.rules && s.schedules.length === before.schedules && s.timers.length === before.timers && s.scenes.length === before.scenes && nameOf() === orig;
+        return s.automations.length === before.automations && s.scenes.length === before.scenes && nameOf() === orig;
       });
       return ok ? true : 'leftovers';
     });

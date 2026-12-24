@@ -10,7 +10,7 @@ import type { HomeState } from '../src/protocol/store';
 import { pinnedSocketFactory } from './pinned-socket';
 import { hexId, deviceTitle, deviceLabel, primarySwitch, isReachable, canManageDevice } from '../src/model/devices';
 import { formatValue, attrLabel, formatUptime, formatEnergy, describeAck } from '../src/model/format';
-import { describeRule, describeSchedule, describeTimer, describeScene, describeLocation, describeWifi, formatCountdown, signalText } from '../src/model/automation';
+import { describeAutomation, describeScene, describeLocation, describeWifi, formatCountdown, signalText } from '../src/model/automation';
 import { describeEvent, entityName as histEntityName, formatEventTime, type Described } from '../src/model/history';
 
 // ---- ANSI helpers -------------------------------------------------------------------
@@ -173,41 +173,20 @@ function printHub(): void {
   println(`  Location: ${describeLocation(h)}`);
 }
 
-function printRules(): void {
+function printAutomations(): void {
   const s = state();
-  if (s.rules.length === 0) {
-    println('No rules.');
-    return;
-  }
-  for (const r of s.rules) {
-    const d = describeRule(r, s.entities);
-    const extras = d.extras.length > 0 ? `\n      ${C.dim}${d.extras.join(' · ')}${C.reset}` : '';
-    println(`  ${C.cyan}${r.index + 1}${C.reset}  ${d.when} → ${d.then}${extras}`);
-  }
-}
-
-function printSchedules(): void {
-  const s = state();
-  if (s.schedules.length === 0) {
-    println('No schedules.');
+  if (s.automations.length === 0) {
+    println('No automations.');
     return;
   }
   const ctx = { hasLocation: s.hub?.location != null };
-  for (const sc of s.schedules) {
-    const d = describeSchedule(sc, s.entities, ctx);
-    println(`  ${C.cyan}${sc.index + 1}${C.reset}  ${d.title}  ${C.dim}${d.detail}${C.reset}`);
-  }
-}
-
-function printTimers(): void {
-  const s = state();
-  if (s.timers.length === 0) {
-    println('No timers.');
-    return;
-  }
-  for (const t of s.timers) {
-    const d = describeTimer(t, s.entities, t.left_s);
-    println(`  ${C.cyan}${t.index + 1}${C.reset}  ${d.title}  ${C.dim}${d.detail}${C.reset}`);
+  for (const a of s.automations) {
+    const d = describeAutomation(a, s.entities, ctx, s.groups);
+    const name = a.name && a.name !== '' ? ` ${a.name}` : '';
+    const off = a.enabled === false ? ` ${C.dim}(off)${C.reset}` : '';
+    println(`  ${C.cyan}#${a.id}${C.reset}${name}${off}  ${d.when}`);
+    for (const step of d.steps) println(`      ${step}`);
+    if (d.extras.length > 0) println(`      ${C.dim}${d.extras.join(' · ')}${C.reset}`);
   }
 }
 
@@ -364,16 +343,11 @@ async function runCommand(line: string): Promise<void> {
       printHub();
       return;
 
+    case 'automations':
     case 'rules':
-      printRules();
-      return;
-
     case 'schedules':
-      printSchedules();
-      return;
-
     case 'timers':
-      printTimers();
+      printAutomations();
       return;
 
     case 'scenes':
@@ -418,109 +392,75 @@ async function runCommand(line: string): Promise<void> {
       return;
     }
 
-    case 'rule': {
-      if (args.length === 0) {
-        printRules();
-        return;
-      }
-      if (args[0] === 'del' || args[0] === 'delete') {
-        if (args.length < 2) {
-          println('Usage: rule del <n>');
-          return;
-        }
-        const idx = parseInt(args[1]!, 10) - 1;
-        const result = await doReq('rule.del', { index: idx });
-        if (result) println(`${C.green}Rule deleted${C.reset}`);
-        return;
-      }
-      println('Usage: rule | rule del <n>');
-      println(`${C.dim}(Adding rules from the CLI is complex — use the app or the brain console)${C.reset}`);
-      return;
-    }
-
-    case 'schedule': {
-      if (args.length === 0) {
-        printSchedules();
-        return;
-      }
-      if (args[0] === 'del' || args[0] === 'delete') {
-        if (args.length < 2) {
-          println('Usage: schedule del <n>');
-          return;
-        }
-        const idx = parseInt(args[1]!, 10) - 1;
-        const result = await doReq('schedule.del', { index: idx });
-        if (result) println(`${C.green}Schedule deleted${C.reset}`);
-        return;
-      }
-      if (args[0] === 'add') {
-        // schedule add <HH:MM|sunset|sunrise[+/-N]> <on|off|toggle> <entity> [daily|weekdays|weekends|mon,tue,...]
-        if (args.length < 4) {
-          println('Usage: schedule add <time> <on|off|toggle> <entity> [days]');
-          println('  time: 22:00, sunset, sunset+30, sunrise-15');
-          println('  days: daily (default), weekdays, weekends, or mon,tue,...');
-          return;
-        }
-        const time = args[1]!;
-        const action = args[2]!.toLowerCase();
-        if (!['on', 'off', 'toggle'].includes(action)) {
-          println(`${C.red}Action must be on, off, or toggle${C.reset}`);
-          return;
-        }
-        const e = requireEntity(args[3]!);
-        if (!e) return;
-        let days: string | string[] = 'daily';
-        if (args[4]) {
-          const d = args[4].toLowerCase();
-          if (d === 'daily' || d === 'weekdays' || d === 'weekends') days = d;
-          else days = d.split(',');
-        }
-        const result = await doReq('schedule.add', { time, entity: e.id, action, days });
-        if (result) println(`${C.green}Schedule added${C.reset}`);
-        return;
-      }
-      println('Usage: schedule | schedule add <time> <action> <entity> [days] | schedule del <n>');
-      return;
-    }
-
+    case 'automation':
+    case 'rule':
+    case 'schedule':
     case 'timer': {
       if (args.length === 0) {
-        printTimers();
+        printAutomations();
         return;
       }
-      if (args[0] === 'cancel' || args[0] === 'del' || args[0] === 'delete') {
+      if (args[0] === 'del' || args[0] === 'delete' || args[0] === 'cancel') {
         if (args.length < 2) {
-          println('Usage: timer cancel <n>');
+          println('Usage: automation del <id>');
           return;
         }
-        const idx = parseInt(args[1]!, 10) - 1;
-        const result = await doReq('timer.cancel', { index: idx });
-        if (result) println(`${C.green}Timer cancelled${C.reset}`);
+        const id = parseInt(args[1]!, 10);
+        if (!Number.isFinite(id)) {
+          println('Usage: automation del <id>');
+          return;
+        }
+        const result = await doReq('automation.del', { id });
+        if (result) println(`${C.green}Automation deleted${C.reset}`);
         return;
       }
-      if (args[0] === 'add' || args[0] === 'in') {
-        // timer add <seconds> <on|off|toggle> <entity>
-        if (args.length < 4) {
-          println('Usage: timer add <seconds> <on|off|toggle> <entity>');
+      if (args[0] === 'on' || args[0] === 'off') {
+        if (args.length < 2) {
+          println('Usage: automation on|off <id>');
           return;
         }
-        const delay = parseInt(args[1]!, 10);
-        if (!Number.isFinite(delay) || delay < 1) {
-          println(`${C.red}Delay must be a positive number of seconds${C.reset}`);
+        const id = parseInt(args[1]!, 10);
+        if (!Number.isFinite(id)) {
+          println('Usage: automation on|off <id>');
           return;
         }
-        const action = args[2]!.toLowerCase();
-        if (!['on', 'off', 'toggle'].includes(action)) {
-          println(`${C.red}Action must be on, off, or toggle${C.reset}`);
-          return;
-        }
-        const e = requireEntity(args[3]!);
-        if (!e) return;
-        const result = await doReq('timer.add', { delay_s: delay, entity: e.id, action });
-        if (result) println(`${C.green}Timer set${C.reset}`);
+        const result = await doReq('automation.enable', { id, on: args[0] === 'on' });
+        if (result) println(`${C.green}Automation ${args[0] === 'on' ? 'switched on' : 'switched off'}${C.reset}`);
         return;
       }
-      println('Usage: timer | timer add <seconds> <action> <entity> | timer cancel <n>');
+      println('Usage: automation | automation del <id> | automation on|off <id>');
+      println(`${C.dim}(Building an automation from the CLI is complex — use the app or the brain console)${C.reset}`);
+      return;
+    }
+
+    case 'scene': {
+      if (args.length === 0) {
+        printScenes();
+        return;
+      }
+      if (args[0] === 'del' || args[0] === 'delete') {
+        if (args.length < 2) {
+          println('Usage: scene del <name>');
+          return;
+        }
+        const result = await doReq('scene.del', { name: args[1] });
+        if (result) println(`${C.green}Scene deleted${C.reset}`);
+        return;
+      }
+      if (args[0] === 'apply' || !['del', 'delete'].includes(args[0]!)) {
+        const name = args[0] === 'apply' ? args[1] : args[0];
+        if (!name) {
+          println('Usage: scene <name> | scene apply <name> | scene del <name>');
+          return;
+        }
+        const result = await doReq('scene.apply', { name }) as { sent?: number; skipped?: number } | null;
+        if (result) {
+          const sent = result.sent ?? 0;
+          const skipped = result.skipped ?? 0;
+          println(`${C.green}Scene applied${C.reset}: ${sent} sent${skipped > 0 ? `, ${C.yellow}${skipped} skipped${C.reset}` : ''}`);
+        }
+        return;
+      }
       return;
     }
 
@@ -542,7 +482,7 @@ async function runCommand(line: string): Promise<void> {
       }
       const e = requireEntity(args[2]!);
       if (!e) return;
-      const result = await doReq('timer.add', { delay_s: delay, entity: e.id, action });
+      const result = await doReq('automation.add', { then: [{ entity: e.id, action, after: delay }] });
       if (result) println(`${C.green}Timer set${C.reset}`);
       return;
     }
@@ -567,7 +507,7 @@ async function runCommand(line: string): Promise<void> {
         if (d === 'daily' || d === 'weekdays' || d === 'weekends') days = d;
         else days = d.split(',');
       }
-      const result = await doReq('schedule.add', { time, entity: e.id, action, days });
+      const result = await doReq('automation.add', { time, days, then: [{ entity: e.id, action }] });
       if (result) println(`${C.green}Schedule added${C.reset}`);
       return;
     }
@@ -691,8 +631,8 @@ async function runCommand(line: string): Promise<void> {
     case 'status': {
       const s = state();
       println(`  Connection: ${s.status}${s.error ? ` (${s.error})` : ''}`);
-      println(`  Entities: ${s.entities.length}  Chips: ${s.chips.length}  Rules: ${s.rules.length}`);
-      println(`  Schedules: ${s.schedules.length}  Timers: ${s.timers.length}  Scenes: ${s.scenes.length}`);
+      println(`  Entities: ${s.entities.length}  Chips: ${s.chips.length}  Automations: ${s.automations.length}`);
+      println(`  Scenes: ${s.scenes.length}  Groups: ${s.groups.length}`);
       return;
     }
 
@@ -705,16 +645,11 @@ async function runCommand(line: string): Promise<void> {
       println('  set <device> <attr> <value>    Set an attribute');
       println('');
       println(`${C.bold}Automations${C.reset}`);
-      println('  rules                          List rules');
-      println('  rule del <n>                   Delete rule #n');
-      println('  schedules                      List schedules');
-      println('  schedule add <time> <action> <device> [days]');
-      println('  schedule del <n>               Delete schedule #n');
-      println('  at <time> <action> <device> [days]   (shortcut for schedule add)');
-      println('  timers                         List timers');
-      println('  timer add <sec> <action> <device>');
-      println('  timer cancel <n>               Cancel timer #n');
-      println('  in <sec> <action> <device>     (shortcut for timer add)');
+      println('  automations                    List automations');
+      println('  automation del <id>            Delete automation #id');
+      println('  automation on|off <id>         Switch an automation off for a while');
+      println('  at <time> <action> <device> [days]   One step at a time of day');
+      println('  in <sec> <action> <device>     One step after a wait');
       println('  scenes                         List scenes');
       println('  scene <name>                   Apply a scene');
       println('  scene del <name>               Delete a scene');

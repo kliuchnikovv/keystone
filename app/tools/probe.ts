@@ -60,9 +60,9 @@ client.subscribe(() => {
       if (!old) console.log(stamp(), `entity added: 0x${e.id.toString(16)} ${e.name ?? '-'}`);
       else if (old.name !== e.name) console.log(stamp(), `entity 0x${e.id.toString(16)} renamed: ${old.name} -> ${e.name}`);
     }
-    if (s.rules.length !== last.rules.length) console.log(stamp(), `rules: ${last.rules.length} -> ${s.rules.length}`);
-    if (s.schedules.length !== last.schedules.length) console.log(stamp(), `schedules: ${last.schedules.length} -> ${s.schedules.length}`, JSON.stringify(s.schedules));
-    if (s.timers.length !== last.timers.length) console.log(stamp(), `timers: ${last.timers.length} -> ${s.timers.length}`);
+    if (s.automations.length !== last.automations.length) {
+      console.log(stamp(), `automations: ${last.automations.length} -> ${s.automations.length}`, JSON.stringify(s.automations));
+    }
   }
   for (const c of s.chips) {
     const old = last.chips.find((x) => x.id === c.id);
@@ -90,13 +90,12 @@ if (!(await waitReady())) {
 }
 const s = client.getSnapshot();
 console.log(stamp(), `ready: hub ${JSON.stringify(s.hub)}`);
-console.log(`  ${s.entities.length} entities, ${s.chips.length} chips, ${s.rules.length} rules, ${s.schedules.length} schedules, ${s.timers.length} timers`);
+console.log(`  ${s.entities.length} entities, ${s.chips.length} chips, ${s.automations.length} automations, ${s.scenes.length} scenes, ${s.groups.length} groups`);
 for (const e of s.entities) {
   console.log(`  entity 0x${e.id.toString(16)} ${e.name ?? '-'} chip${e.chip} ${e.device}: ` + e.attrs.map((a) => `${a.name}=${JSON.stringify(a.value)}${a.flags.includes('w') ? '(w)' : ''}`).join(' '));
 }
 for (const c of s.chips) console.log(`  chip ${c.id} ${c.label} ${c.status} boot=${c.boot_id} reboots=${c.reboots} ${JSON.stringify(c.telemetry)}`);
-for (const r of s.rules) console.log('  rule', JSON.stringify(r));
-for (const x of s.schedules) console.log('  schedule', JSON.stringify(x));
+for (const a of s.automations) console.log(`  automation #${a.id} ${a.kind}`, JSON.stringify(a));
 
 const cmdDelay = Number(arg('cmd-delay') ?? '0');
 if (cmd && cmdDelay > 0) await new Promise((r) => setTimeout(r, cmdDelay * 1000));

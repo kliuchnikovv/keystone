@@ -837,25 +837,7 @@ export class MockHub {
         if (!g) return no('not_found', 'no such group');
         const op = args.op;
         if (op !== 'on' && op !== 'off' && op !== 'toggle') return no('bad_args', 'op: on, off or toggle');
-        // The same rule the hub applies: an unknown value counts as on, so a toggle with
-        // anything possibly lit turns the group off.
-        const stateOf = (id: number) => {
-          const e = this.entities.find((x) => x.id === id);
-          const a = e?.attrs.find((x) => x.name === 'on_off');
-          return a === undefined || a.value === null || a.value === undefined ? true : a.value === true;
-        };
-        const target = op === 'toggle' ? !g.members.some(stateOf) : op === 'on';
-        let sent = 0;
-        for (const id of g.members) {
-          if (stateOf(id) === target) continue;
-          const e = this.entities.find((x) => x.id === id);
-          const a = e?.attrs.find((x) => x.name === 'on_off');
-          if (!e || !a) continue;
-          a.value = target;
-          this.broadcast({ type: 'state', entity: e.id, attr: a.id, value: target });
-          sent += 1;
-        }
-        return ok({ sent, skipped: g.members.length - sent });
+        return ok(this.applyGroupAction(g, op));
       }
       case 'scene.put': {
         const name = args.name;
@@ -1249,6 +1231,41 @@ export class MockHub {
     this.broadcast({ type: 'automations', automations: this.automationList() });
   }
 
+  /** What `on`, `off` or `toggle` means for one attribute right now. */
+  private wordValue(entity: number, attr: number, word: string): Value {
+    if (word === 'on') return true;
+    if (word === 'off') return false;
+    const a = this.entities.find((x) => x.id === entity)?.attrs.find((x) => x.id === attr);
+    // An unknown value counts as on, so the first toggle after a restart switches off.
+    return !(a === undefined || a.value === null || a.value === undefined ? true : a.value === true);
+  }
+
+  /**
+   * One group action, whatever asked for it. The rule is the hub's: an unknown value
+   * counts as on, so a toggle with anything possibly lit turns the group off, and a
+   * device already at the target is skipped.
+   */
+  private applyGroupAction(g: Group, op: string, owner?: number): { sent: number; skipped: number } {
+    const stateOf = (id: number) => {
+      const e = this.entities.find((x) => x.id === id);
+      const a = e?.attrs.find((x) => x.name === 'on_off');
+      return a === undefined || a.value === null || a.value === undefined ? true : a.value === true;
+    };
+    const target = op === 'toggle' ? !g.members.some(stateOf) : op === 'on';
+    let sent = 0;
+    for (const id of g.members) {
+      if (stateOf(id) === target) continue;
+      const e = this.entities.find((x) => x.id === id);
+      const a = e?.attrs.find((x) => x.name === 'on_off');
+      if (!e || !a) continue;
+      a.value = target;
+      if (owner !== undefined) this.record({ kind: 'timer', ref: owner, entity: e.id, attr: a.id, value: target });
+      this.broadcast({ type: 'state', entity: e.id, attr: a.id, value: target });
+      sent += 1;
+    }
+    return { sent, skipped: g.members.length - sent };
+  }
+
   private fireStep(p: PendingStep): void {
     const i = this.pending.indexOf(p);
     if (i >= 0) this.pending.splice(i, 1);
@@ -1257,9 +1274,14 @@ export class MockHub {
       const sc = this.scenes.find((x) => x.name === s.scene);
       this.record({ kind: 'timer', ref: p.owner, scene: s.scene });
       if (sc) this.applyScene(sc, 'timer');
+    } else if (s.group !== undefined) {
+      const g = this.groups.find((x) => x.id === s.group);
+      if (g) this.applyGroupAction(g, s.action ?? 'toggle', p.owner);
     } else if (s.entity !== undefined && s.attr !== undefined) {
-      this.record({ kind: 'timer', ref: p.owner, entity: s.entity, attr: s.attr, value: s.value ?? null });
-      this.setValue(s.entity, s.attr, s.value ?? null);
+      // A word resolves against the live value, as the hub's run_action does.
+      const value = s.action !== undefined ? this.wordValue(s.entity, s.attr, s.action) : (s.value ?? null);
+      this.record({ kind: 'timer', ref: p.owner, entity: s.entity, attr: s.attr, value });
+      this.setValue(s.entity, s.attr, value);
     }
     // A timer whose last step has run is over, and goes away like the hub's does.
     if (!this.pending.some((x) => x.owner === p.owner)) {
@@ -1304,6 +1326,18 @@ export class MockHub {
       if (typeof s.group !== 'number' || !this.groups.some((g) => g.id === s.group)) return bad('not_found', 'no such group');
       if (s.action !== 'on' && s.action !== 'off' && s.action !== 'toggle') return bad('bad_args', 'action: on, off or toggle');
       return { group: s.group, action: s.action, ...(after !== undefined ? { after } : {}) };
+    }
+    // A device takes the on/off word, or an attribute with a value — same as the hub's
+    // parse_step: `action` means the device's writable on_off, and `toggle` is resolved
+    // against the live value when the step runs.
+    if (s.action !== undefined) {
+      if (s.attr !== undefined || s.value !== undefined) return bad('bad_args', 'then: a word or an attribute');
+      if (s.action !== 'on' && s.action !== 'off' && s.action !== 'toggle') return bad('bad_args', 'action: on, off or toggle');
+      const e = this.entities.find((x) => x.id === s.entity && x.device !== 'chip');
+      if (!e) return bad('not_found', 'no such entity');
+      const sw = e.attrs.find((a) => a.id === 1 && a.vt === 'bool' && a.flags.includes('w'));
+      if (!sw) return bad('bad_args', 'that device has no on/off');
+      return { entity: e.id, attr: 1, action: s.action, ...(after !== undefined ? { after } : {}) };
     }
     const at = this.lookupAttr(s);
     if (typeof at === 'string') return bad('not_found', `then: no such ${at}`);
