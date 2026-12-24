@@ -122,10 +122,15 @@ template <std::size_t MaxButtons = 8>
 class ButtonMap {
  public:
   static constexpr std::uint16_t kMagic = 0x424D;  // 'BM'
-  static constexpr std::uint8_t kVersion = 1;
+  static constexpr std::uint8_t kVersion = 2;
+  // v1 had no `bound_group`: a key could only be bound straight to one device.
+  static constexpr std::uint8_t kVersionNoGroup = 1;
   static constexpr std::size_t kHeaderSize = 6;    // magic u16, version u8, pad u8, count u16
   static constexpr std::size_t kBindingWire = 10;  // op u8, entity u16, attr u8, value(type u8, len u8, raw[4])
-  static constexpr std::size_t kButtonWire = 6 + kGestures * kBindingWire;  // 86
+  static constexpr std::size_t kButtonHead = 7;    // entity u16, seen u16, bound_to u16, bound_group u8
+  static constexpr std::size_t kButtonHeadV1 = 6;
+  static constexpr std::size_t kButtonWire = kButtonHead + kGestures * kBindingWire;    // 87
+  static constexpr std::size_t kButtonWireV1 = kButtonHeadV1 + kGestures * kBindingWire;  // 86
   static constexpr std::size_t kMaxButtons = MaxButtons;
 
   struct Binding {
@@ -140,6 +145,9 @@ class ButtonMap {
     std::uint16_t entity_id = 0;
     std::uint16_t seen = 0;      // which event codes this device has been heard to send
     std::uint16_t bound_to = 0;  // directly bound to this device, 0 = not bound
+    // A direct binding to a whole group: `bound_to` is kGroupTarget and this is the group's
+    // id. The radio switches every member itself, so one key still works with the hub down.
+    std::uint8_t bound_group = 0;
     Binding gestures[kGestures] = {};
   };
 
@@ -170,12 +178,34 @@ class ButtonMap {
     if (e == nullptr) return Err::Full;
     if (any_action(*e)) return Err::ActionsExcludeBound;
     e->bound_to = target;
+    e->bound_group = 0;
     return Err::Ok;
+  }
+
+  /** Bind the remote straight to a group: the radio switches every member, hub or no hub. */
+  Err bind_group(std::uint16_t button, std::uint8_t group) noexcept {
+    if (group == 0) return Err::NoButton;
+    Button* e = slot_for(button);
+    if (e == nullptr) return Err::Full;
+    if (any_action(*e)) return Err::ActionsExcludeBound;
+    e->bound_to = kGroupTarget;
+    e->bound_group = group;
+    return Err::Ok;
+  }
+
+  /** The group this remote is bound straight to, or 0 when it is bound to a device or free. */
+  std::uint8_t bound_group(std::uint16_t button) const noexcept {
+    const Button* e = find(button);
+    if (e == nullptr || e->bound_to != kGroupTarget) return 0;
+    return e->bound_group;
   }
 
   void unbind(std::uint16_t button) noexcept {
     Button* e = find_mut(button);
-    if (e != nullptr) e->bound_to = 0;
+    if (e != nullptr) {
+      e->bound_to = 0;
+      e->bound_group = 0;
+    }
   }
 
   bool clear(std::uint16_t button, Gesture g) noexcept {
@@ -238,6 +268,11 @@ class ButtonMap {
     bool changed = false;
     for (Button& e : items_) {
       if (!e.active) continue;
+      if (e.bound_to == kGroupTarget && e.bound_group == group_id) {
+        e.bound_to = 0;
+        e.bound_group = 0;
+        changed = true;
+      }
       for (Binding& b : e.gestures) {
         if (b.entity != kGroupTarget || b.attr != group_id || b.op == Op::None) continue;
         b = Binding{};
@@ -252,6 +287,7 @@ class ButtonMap {
   bool uses_group(std::uint8_t group_id) const noexcept {
     for (const Button& e : items_) {
       if (!e.active) continue;
+      if (e.bound_to == kGroupTarget && e.bound_group == group_id) return true;
       for (const Binding& b : e.gestures) {
         if ((b.op == Op::Toggle || b.op == Op::Set) && b.entity == kGroupTarget &&
             b.attr == group_id) {
@@ -298,6 +334,9 @@ class ButtonMap {
   std::uint16_t sole_target(std::uint16_t button) const noexcept {
     const Button* e = find(button);
     if (e == nullptr) return 0;
+    // A group is not a device: a remote bound to one belongs in the room, not in a device's
+    // menu, so it has no sole target.
+    if (e->bound_to == kGroupTarget) return 0;
     if (e->bound_to != 0) return e->bound_to;
     std::uint16_t only = 0;
     for (const Binding& b : e->gestures) {
@@ -359,7 +398,8 @@ class ButtonMap {
       detail::put_u16_le(p + off, e.entity_id);
       detail::put_u16_le(p + off + 2, e.seen);
       detail::put_u16_le(p + off + 4, e.bound_to);
-      off += 6;
+      p[off + 6] = e.bound_group;
+      off += kButtonHead;
       for (const Binding& b : e.gestures) {
         p[off] = static_cast<std::uint8_t>(b.op);
         detail::put_u16_le(p + off + 1, b.entity);
@@ -378,10 +418,16 @@ class ButtonMap {
   bool load(const void* in, std::size_t len) noexcept {
     if (in == nullptr || len < kHeaderSize) return false;
     const auto* p = static_cast<const std::uint8_t*>(in);
-    if (detail::get_u16_le(p) != kMagic || p[2] != kVersion) return false;
+    if (detail::get_u16_le(p) != kMagic) return false;
+    // A hub that has been updated reads what the one before it wrote: a key bound straight to
+    // a device must not come back unbound, or the lamp it switches stops switching.
+    const bool has_group = p[2] == kVersion;
+    if (!has_group && p[2] != kVersionNoGroup) return false;
+    const std::size_t head = has_group ? kButtonHead : kButtonHeadV1;
+    const std::size_t entry = has_group ? kButtonWire : kButtonWireV1;
     const std::size_t n = detail::get_u16_le(p + 4);
     if (n > MaxButtons) return false;
-    if (len < kHeaderSize + n * kButtonWire) return false;
+    if (len < kHeaderSize + n * entry) return false;
 
     Button loaded[MaxButtons];
     std::size_t off = kHeaderSize;
@@ -390,11 +436,15 @@ class ButtonMap {
       e.entity_id = detail::get_u16_le(p + off);
       e.seen = detail::get_u16_le(p + off + 2);
       e.bound_to = detail::get_u16_le(p + off + 4);
+      e.bound_group = has_group ? p[off + 6] : static_cast<std::uint8_t>(0);
+      // Either both halves of a group binding are there or neither is: half of one would make
+      // a key switch a group nobody named, or none at all while the app says it does.
+      if ((e.bound_to == kGroupTarget) != (e.bound_group != 0)) return false;
       if (e.entity_id == 0) return false;
       for (std::size_t k = 0; k < i; ++k) {
         if (loaded[k].entity_id == e.entity_id) return false;
       }
-      off += 6;
+      off += head;
       for (std::size_t g = 0; g < kGestures; ++g, off += kBindingWire) {
         const std::uint8_t* r = p + off;
         if (r[0] > kOpMax) return false;
@@ -426,6 +476,7 @@ class ButtonMap {
     b.entity_id = 0;
     b.seen = 0;
     b.bound_to = 0;
+    b.bound_group = 0;
     for (std::size_t g = 0; g < kGestures; ++g) {
       b.gestures[g].op = Op::None;
       b.gestures[g].entity = 0;

@@ -9,7 +9,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from './kit';
 import {
-  bindRequest, buttonRequest, functionText, functionsFor, gestureRows, gestureText, rowText,
+  bindGroupRequest, bindRequest, boundGroup, buttonRequest, functionText, functionsFor,
+  gestureRows, gestureText, isBound, rowText,
   type ButtonFunction, type GestureName,
 } from '../model/buttons';
 import { deviceTitle } from '../model/devices';
@@ -99,6 +100,17 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
   );
   const bindable = switchable.filter((e) => e.chip === entity.chip);
   const boundTo = entities.find((e) => e.id === button.bound_to) ?? null;
+  // A key can be handed a whole group as well as one device. Only a group the radio can
+  // reach is offered: every member on the remote's own chip, and every member switchable.
+  const boundGrp = boundGroup(button, groups);
+  const bindableGroups = groups.filter(
+    (g) =>
+      g.visible &&
+      g.members.length > 0 &&
+      g.members.every((m) => bindable.some((e) => e.id === m)),
+  );
+  const bound = isBound(button);
+  const boundName = boundGrp !== null ? boundGrp.name : boundTo !== null ? deviceTitle(boundTo) : null;
   const targetEntity = entities.find((e) => e.id === target) ?? null;
 
   // Several devices under one key: make a group nobody can see, then give the key that
@@ -142,7 +154,7 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
         <Text style={[styles.hint, { color: t.muted }]}>
           {rows.length === 0
             ? 'Press a key on the remote. It will show up here, and you can say what it should do.'
-            : button.bound_to !== null
+            : bound
               ? 'Press a key to see which row it is. To give a key its own function, disconnect it first.'
               : 'Press a key to see which row it is. Tap a row to change what it does.'}
         </Text>
@@ -199,6 +211,20 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
                     <Text style={[styles.optionText, { color: t.text }]}>{deviceTitle(e)}</Text>
                   </Pressable>
                 ))}
+                {/* A group the person already made. The key stores its id, so switching the
+                    group later — adding a lamp to it — changes what the key does too. */}
+                {button.bound_to === null &&
+                  groups.filter((g) => g.visible).map((g) => (
+                    <Pressable
+                      key={`grp${g.id}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={`The group ${g.name}`}
+                      onPress={() => void choose(open, { op: 'toggle', group: g.id })}
+                      style={styles.option}
+                    >
+                      <Text style={[styles.optionText, { color: t.text }]}>{g.name} (group)</Text>
+                    </Pressable>
+                  ))}
                 {switchable.length > 1 && button.bound_to === null && (
                   <Pressable
                     accessibilityRole="button"
@@ -232,29 +258,34 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
           <Text style={[styles.foot, { color: t.bad }]}>{groupError}</Text>
         )}
 
-        {button.bound_to === null ? (
+        {!bound ? (
           <Text style={[styles.foot, { color: t.muted }]}>
             The hub counts the presses, so one key can do one thing on a single press and
             another on two.
           </Text>
         ) : (
           <Text style={[styles.foot, { color: t.muted }]}>
-            This remote talks to {deviceTitle(entities.find((e) => e.id === button.bound_to) ?? entity)} directly, so
-            it keeps working while the hub is down. The hub still sees every press — that is how
-            the keys light up here — but it does not count repeats, so a key cannot do one thing
-            on one press and another on two.
+            This remote talks to {boundName ?? deviceTitle(entity)} directly, so it keeps working
+            while the hub is down.{boundGrp !== null
+              ? ' Each member has its own connection to the remote, so a key switches them all at'
+                + ' once — but the keys that dim do nothing, because every lamp would walk its own'
+                + ' brightness.'
+              : ''} The hub still sees every press — that is how the keys light up here — but it
+            does not count repeats, so a key cannot do one thing on one press and another on two.
           </Text>
         )}
 
-        {button.bound_to !== null ? (
+        {bound ? (
           <Button
-            label={`Disconnect it from ${boundTo ? deviceTitle(boundTo) : 'that device'}`}
+            label={`Disconnect it from ${boundName ?? 'that device'}`}
             kind="secondary"
-            onPress={() => void request('button.unbind', bindRequest(button.entity, button.bound_to!))}
+            onPress={() => void request('button.unbind', { entity: button.entity })}
           />
         ) : binding ? (
           <View style={[styles.picker, { backgroundColor: t.card, borderRadius: t.cardRadius, borderColor: t.border }]}>
-            <Text style={[styles.pickerTitle, { color: t.muted }]}>Which device should it talk to?</Text>
+            <Text style={[styles.pickerTitle, { color: t.muted }]}>
+              {bindableGroups.length > 0 ? 'What should it talk to?' : 'Which device should it talk to?'}
+            </Text>
             <Text style={[styles.foot, { color: t.muted, paddingHorizontal: 8 }]}>
               It will switch that device by itself, so it keeps working while the hub is down.
               The hub goes on seeing the presses, but it stops acting on them: double and triple
@@ -273,13 +304,29 @@ export function ButtonSetupScreen(props: ButtonSetupScreenProps) {
                 <Text style={[styles.optionText, { color: t.text }]}>{deviceTitle(e)}</Text>
               </Pressable>
             ))}
+            {bindableGroups.map((g) => (
+              <Pressable
+                key={`g${g.id}`}
+                accessibilityRole="button"
+                accessibilityLabel={`The group ${g.name}`}
+                onPress={() => {
+                  setBinding(false);
+                  void request('button.bind', bindGroupRequest(button.entity, g.id));
+                }}
+                style={styles.option}
+              >
+                <Text style={[styles.optionText, { color: t.text }]}>{g.name} (group)</Text>
+              </Pressable>
+            ))}
             <Pressable accessibilityRole="button" onPress={() => setBinding(false)} style={styles.option}>
               <Text style={[styles.optionText, { color: t.muted }]}>Cancel</Text>
             </Pressable>
           </View>
         ) : bindable.length > 0 ? (
           <Button
-            label="Connect it straight to a device"
+            label={bindableGroups.length > 0
+              ? 'Connect it straight to a device or a group'
+              : 'Connect it straight to a device'}
             kind="secondary"
             onPress={() => setBinding(true)}
           />

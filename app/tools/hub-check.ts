@@ -394,6 +394,32 @@ if (process.argv.includes('--mutate')) {
       const want = ['bad_args', 'bad_args', 'bad_args', 'bad_args', 'not_found', 'bad_args'];
       return JSON.stringify(got) === JSON.stringify(want) ? true : got.join(',');
     });
+    await check('a group carries what it is: group.put keeps the icon through a rename, null clears it', async () => {
+      // One member is a group as far as the hub is concerned, so this runs on a rig with a
+      // single switchable device.
+      const made = await c.req('group.put', { name: 'checkgrp', visible: true, members: [ent], icon: 'lamp' });
+      const id = made.index as number;
+      if (typeof id !== 'number') return 'no index in the result';
+      const iconOf = () => c.getSnapshot().groups.find((g) => g.id === id)?.icon ?? null;
+      try {
+        if (!(await waitFor(() => iconOf() === 'lamp'))) return 'the icon did not reach the clients';
+        // A rename sends the whole group back without the icon: the hub keeps it.
+        await c.req('group.put', { id, name: 'checkgrp2', visible: true, members: [ent] });
+        if (!(await waitFor(() => c.getSnapshot().groups.find((g) => g.id === id)?.name === 'checkgrp2'))) {
+          return 'the rename did not arrive';
+        }
+        if (iconOf() !== 'lamp') return 'the rename took the icon away';
+        await c.req('group.put', { id, name: 'checkgrp2', visible: true, members: [ent], icon: null });
+        if (!(await waitFor(() => iconOf() === null))) return 'the icon was not cleared';
+        const bad = [
+          await code(c.req('group.put', { id, name: 'checkgrp2', visible: true, members: [ent], icon: 'Lamp' })),
+          await code(c.req('group.put', { id, name: 'checkgrp2', visible: true, members: [ent], icon: 'tea kettle' })),
+        ];
+        return JSON.stringify(bad) === JSON.stringify(['bad_args', 'bad_args']) ? true : bad.join(',');
+      } finally {
+        await c.req('group.del', { id });
+      }
+    });
     await check('schedule.add returns its index, shows up for everyone, schedule.del removes it', async () => {
       const r = await c.req('schedule.add', { time: '03:33', days: 'weekdays', entity: ent, action: 'off' });
       const idx = r.index as number;

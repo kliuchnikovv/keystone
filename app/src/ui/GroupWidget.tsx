@@ -3,7 +3,7 @@
 // press opens it so a single member can be switched on its own.
 import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from './kit';
 import type { Entity, Group } from '../protocol/messages';
-import { groupSummary, groupState } from '../model/groups';
+import { groupIcon, groupSummary, groupState } from '../model/groups';
 import { Glyph } from './Glyph';
 import { useTheme } from './theme';
 
@@ -44,7 +44,7 @@ export function GroupWidget({
       >
         <View style={styles.head}>
           <View style={[styles.tile, { backgroundColor: lit ? t.accent : t.fill }]}>
-            <Glyph name="group" size={21} color={lit ? t.onAccent : t.muted} filled={lit} />
+            <Glyph name={groupIcon(group)} size={21} color={lit ? t.onAccent : t.muted} filled={lit} />
           </View>
           <Text style={[styles.count, { color: t.muted }]}>{total}</Text>
         </View>

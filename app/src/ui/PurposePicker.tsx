@@ -24,9 +24,17 @@ export interface PurposePickerProps {
   onCancel(): void;
   /** What the device would look like with no purpose of its own ("Plug", "Light"). */
   typeLabel: string;
+  /** The line above the search box. A group is not plugged in anywhere, so it asks its own way. */
+  heading?: string;
 }
 
-export function PurposePicker({ current, onPick, onCancel, typeLabel }: PurposePickerProps) {
+export function PurposePicker({
+  current,
+  onPick,
+  onCancel,
+  typeLabel,
+  heading = 'What is plugged in here?',
+}: PurposePickerProps) {
   const t = useTheme();
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
@@ -47,7 +55,7 @@ export function PurposePicker({ current, onPick, onCancel, typeLabel }: PurposeP
 
   return (
     <View style={[styles.block, { borderTopColor: t.border }]}>
-      <Text style={{ color: t.muted, fontSize: 13, marginBottom: 8 }}>What is plugged in here?</Text>
+      <Text style={{ color: t.muted, fontSize: 13, marginBottom: 8 }}>{heading}</Text>
       <Input
         value={query}
         onChangeText={setQuery}

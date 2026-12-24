@@ -55,7 +55,7 @@ export function gestureText(g: GestureName): string {
 export function gestureRows(b: Button): GestureName[] {
   const seen = ALL_GESTURES.filter((g) => b.seen.includes(g) && g !== 'double' && g !== 'triple');
   const hasPress = seen.some((g) => g === 'on' || g === 'off' || g === 'press');
-  if (!hasPress || b.bound_to !== null) return seen;
+  if (!hasPress || isBound(b)) return seen;
   return [...seen, 'double', 'triple'];
 }
 
@@ -122,6 +122,15 @@ export function rowText(b: Button, g: GestureName, entities: Entity[], scenes: S
                         groups: Group[] = []): string {
   const row = b.gestures.find((x) => x.gesture === g);
   if (row) return functionText(row, entities, scenes, groups);
+  if (b.bound_group !== null) {
+    const grp = groups.find((x) => x.id === b.bound_group);
+    if (grp === undefined) return 'Switches a group that is gone';
+    const who = grp.name !== '' ? grp.name : 'a group';
+    // On and off only: the radio carries one binding per member, and a held key would walk
+    // each lamp's brightness on its own, so the keys that dim are left saying nothing.
+    if (g === 'on' || g === 'off' || g === 'press') return `Switches ${who} itself`;
+    return 'Does nothing yet';
+  }
   if (b.bound_to !== null) {
     const e = entities.find((x) => x.id === b.bound_to);
     const who = e ? deviceTitle(e) : 'a device that is gone';
@@ -133,6 +142,12 @@ export function rowText(b: Button, g: GestureName, entities: Entity[], scenes: S
     }
   }
   return 'Does nothing yet';
+}
+
+/** Is this remote handed straight to the radio — to one device, or to a whole group? Both
+ *  mean the same thing for the screen: the hub does not act on this remote's presses. */
+export function isBound(b: Pick<Button, 'bound_to' | 'bound_group'>): boolean {
+  return b.bound_to !== null || b.bound_group !== null;
 }
 
 /** `button.set` args. `button.clear` is the same without `op`. */
@@ -149,6 +164,18 @@ export function buttonRequest(b: Button, g: GestureName, f: ButtonFunction): Req
 
 export function bindRequest(button: number, target: number): ReqArgs {
   return { entity: button, target };
+}
+
+/** `button.bind` args for a whole group: the radio binds the remote to every member, so one
+ *  key switches them all with no hub in the path. */
+export function bindGroupRequest(button: number, group: number): ReqArgs {
+  return { entity: button, group };
+}
+
+/** The group this remote is bound straight to, or null. */
+export function boundGroup(b: Button, groups: Group[]): Group | null {
+  if (b.bound_group === null) return null;
+  return groups.find((g) => g.id === b.bound_group) ?? null;
 }
 
 /** Every remote that drives this device, bound or by a function. */

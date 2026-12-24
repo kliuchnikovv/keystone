@@ -164,6 +164,39 @@ TEST_CASE("first value after a gap that differs from desired gets one corrective
   CHECK(r.log.v.size() == 1);
 }
 
+TEST_CASE("a device a remote is bound to is never put back: the hand is the truth") {
+  // A remote bound straight to the device switches it over the radio, so those presses
+  // never reach the hub. After a gap the hub's wish is simply out of date — correcting it
+  // would switch the lamp back under the hand that has just switched it, which is what the
+  // person sees as "it turned itself off a moment later".
+  Rig r;
+  bool owned = true;
+  r.rec.set_by_hand([](void* ctx, std::uint16_t e, std::uint8_t a) {
+    return *static_cast<bool*>(ctx) && e == 0x0100 && a == 0x01;
+  }, &owned);
+  r.command(true);
+  r.chip.commands = 0;
+  r.reg.clear_chip(0x01);
+  declare_switch(r.reg, 0x0100);
+  r.clock.t = 60000;
+  r.report(false);                 // the remote had switched it off behind the hub's back
+  CHECK(r.chip.commands == 0);     // nothing was sent
+  REQUIRE(r.log.v.size() == 1);
+  CHECK(r.log.v[0].kind == Rec::Kind::Adopted);
+  CHECK(r.rec.desired().find(0x0100, 0x01)->value == Value::make_bool(false));
+
+  // The same gap on a device no remote owns is still corrected.
+  owned = false;
+  r.command(true);
+  r.chip.commands = 0;
+  r.reg.clear_chip(0x01);
+  declare_switch(r.reg, 0x0100);
+  r.clock.t = 120000;
+  r.report(false);
+  CHECK(r.chip.commands == 1);
+  CHECK(r.log.v.back().kind == Rec::Kind::Corrected);
+}
+
 TEST_CASE("first value equal to desired needs no correction") {
   Rig r;
   r.command(true);

@@ -30,6 +30,8 @@ export function DevicesScreen({
   temperatureUnit = 'C',
   openButton = null,
   onOpenedButton,
+  openNewGroup = false,
+  onOpenedNewGroup,
 }: {
   home: HomeState;
   commands: Commands;
@@ -39,6 +41,9 @@ export function DevicesScreen({
   /** A remote whose setup screen should open as soon as this screen is in front. */
   openButton?: number | null;
   onOpenedButton?(): void;
+  /** The «+» menu asked for a new group: open the sheet as soon as this screen is in front. */
+  openNewGroup?: boolean;
+  onOpenedNewGroup?(): void;
 }) {
   const t = useTheme();
   // A remote being set up takes the whole screen: the person is pressing its keys and
@@ -67,6 +72,13 @@ export function DevicesScreen({
   const [openId, setOpenId] = useState<number | null>(null);
   const [openGroup, setOpenGroup] = useState<number | null>(null);
   const [newGroup, setNewGroup] = useState(false);
+  // Making a group starts in the «+» menu, with adding a device, a scene and an automation:
+  // it is one of the things the person adds, not a footnote under the last room.
+  useEffect(() => {
+    if (!openNewGroup) return;
+    setNewGroup(true);
+    onOpenedNewGroup?.();
+  }, [openNewGroup, onOpenedNewGroup]);
   const group = visibleGroups(home.groups).find((g) => g.id === openGroup) ?? null;
   // Switching a group is one request to the hub, not a command per device: the hub
   // decides which way a toggle goes and which members actually need telling.
@@ -77,12 +89,14 @@ export function DevicesScreen({
   // The activity of every device, not only the shown ones: a remote tucked inside a
   // device's sheet still has to light up when it is pressed.
   const activity = useEntityActivity(all, home.savedAt);
-  const open = visible.find((e) => e.id === openId) ?? null;
+  // Searched among every device, not only the ones with a tile: a member of a group has no
+  // tile of its own, and its sheet is opened from inside the group.
+  const open = all.find((e) => e.id === openId) ?? null;
 
   const setupEntity = all.find((e) => e.id === setupButton) ?? null;
   if (setupEntity !== null) {
     const row = home.buttons.find((b) => b.entity === setupEntity.id)
-      ?? { entity: setupEntity.id, seen: [], bound_to: null, bind_pending: false, gestures: [] };
+      ?? { entity: setupEntity.id, seen: [], bound_to: null, bound_group: null, bind_pending: false, gestures: [] };
     const code = activity.lastEvent.get(setupEntity.id);
     return (
       <ButtonSetupScreen
@@ -130,22 +144,20 @@ export function DevicesScreen({
 
               {/* sensor widgets now carry the readings; climate tiles removed as duplicate */}
 
-              {groupsIn(room.room, home.groups).length > 0 && (
-                <View style={styles.cards}>
-                  {groupsIn(room.room, home.groups).map((g) => (
-                    <GroupWidget
-                      key={g.id}
-                      group={g}
-                      entities={all}
-                      onToggle={() => applyGroup(g.id)}
-                      onOpen={() => setOpenGroup(g.id)}
-                      cardStyle={styles.cardHalf}
-                    />
-                  ))}
-                </View>
-              )}
-
-              <DeviceList
+              {/* The groups and the devices share one wrapping row: a group stands where its
+                  members would, so it is a tile the size of a plug, not a band of its own. */}
+              <View style={styles.cards}>
+                {groupsIn(room.room, home.groups).map((g) => (
+                  <GroupWidget
+                    key={`g${g.id}`}
+                    group={g}
+                    entities={all}
+                    onToggle={() => applyGroup(g.id)}
+                    onOpen={() => setOpenGroup(g.id)}
+                    cardStyle={styles.cardHalf}
+                  />
+                ))}
+                <DeviceList
                 devices={room.devices}
                 statusOf={(e) => deviceStatus(home, e)}
                 reachableOf={(e) => isReachable(home, e)}
@@ -163,7 +175,8 @@ export function DevicesScreen({
                   // 0 % would switch the lamp off in Zigbee; the lowest level is 1.
                   commands.send(e.id, bright.id, Math.max(1, Math.round((percent / 100) * 254)));
                 }}
-              />
+                />
+              </View>
             </View>
           );
         })}
@@ -178,18 +191,6 @@ export function DevicesScreen({
               {emptyStateCopy(home).text}
             </Text>
           </View>
-        )}
-
-        {home.status === 'ready' && all.some((e) => primarySwitch(e) !== undefined) && (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="New group"
-            onPress={() => setNewGroup(true)}
-            style={[styles.newGroup, { borderColor: t.border }]}
-          >
-            <Glyph name="plus" size={14} color={t.muted} />
-            <Text style={[styles.newGroupText, { color: t.muted }]}>New group</Text>
-          </Pressable>
         )}
 
       </ScrollView>
@@ -240,6 +241,20 @@ export function DevicesScreen({
               }
             })();
           }}
+          onOpenMember={(e) => {
+            // One sheet at a time: the group's closes and the device's opens in its place.
+            setOpenGroup(null);
+            setOpenId(e.id);
+          }}
+          onSetPurpose={async (slug) => {
+            // What the group is lives in the hub beside its name, so every phone draws the
+            // same picture. The whole group goes back, the way a rename does.
+            const args = groupPutRequest({
+              id: group.id, name: group.name, room: group.room, members: group.members, icon: slug,
+            });
+            return (await commands.request('group.put', args)) !== null;
+          }}
+          notify={commands.notify}
         />
       )}
 
@@ -350,6 +365,8 @@ export function RoomChips({
 }
 
 /** The room's devices, one card each. */
+/** The room's device tiles. It returns the tiles themselves, not a row to hold them: the
+ *  caller wraps them together with the room's groups, so a group shares a row with a plug. */
 function DeviceList({
   devices,
   statusOf,
@@ -376,7 +393,7 @@ function DeviceList({
   const typeCount = new Map<Entity['device'], number>();
   for (const e of devices) typeCount.set(e.device, (typeCount.get(e.device) ?? 0) + 1);
   return (
-    <View style={styles.cards}>
+    <>
       {devices.map((entity) => {
         const wide = isWideCard(entity);
         const lone = primarySwitch(entity) === undefined && (typeCount.get(entity.device) ?? 0) === 1;
@@ -397,7 +414,7 @@ function DeviceList({
           />
         );
       })}
-    </View>
+    </>
   );
 }
 
@@ -501,8 +518,6 @@ const styles = StyleSheet.create({
   tileValue: { fontSize: 20, fontWeight: '700', letterSpacing: -0.5 },
   tileLabel: { fontSize: 10, fontWeight: '500', marginTop: 4 },
 
-newGroup: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderWidth: 1, borderRadius: 14, paddingVertical: 11, marginTop: 4 },
-  newGroupText: { fontSize: 13, fontWeight: '600' },
   empty: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 40, gap: 6 },
   emptyTitle: { fontSize: 18, fontWeight: '600', marginTop: 10 },
   emptyText: { fontSize: 14, textAlign: 'center' },

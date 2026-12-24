@@ -127,6 +127,12 @@ struct Home {
   Outcome button_clear(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_clear(reg, buttons, r, g); }); }
   Outcome button_bind(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_bind(reg, buttons, r, g); }); }
   Outcome button_unbind(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_unbind(reg, buttons, r, g); }); }
+  std::uint8_t bound_gid = 0;
+  Outcome button_bind_group(const std::string& a) {
+    return call(a, [&](Reader& r, int g) {
+      return core::app::button_bind_group(reg, buttons, groups, r, g, bound_gid);
+    });
+  }
   std::uint16_t learned = 0;
   Outcome button_learn(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_learn(reg, r, g, learned); }); }
   // The device has been heard to send these codes; the hub learns them from real presses.
@@ -1523,6 +1529,39 @@ TEST_CASE("group.put refuses a member without a writable on_off") {
   CHECK(h.group_put(R"({"name":"Lamps","visible":true,"members":[256,9999]})").ok == false);
 }
 
+TEST_CASE("group.put remembers what the group is, and keeps it when the request is silent") {
+  Home h;
+  const auto made = h.group_put(R"({"name":"Lamps","visible":true,"members":[256,257],"icon":"lamp"})");
+  REQUIRE(made.ok);
+  const std::uint8_t id = h.put_id;
+  CHECK(std::string(h.groups.find_by_id(id)->icon) == "lamp");
+
+  // Renaming a group sends the whole group back without the icon: the picture must survive.
+  const std::string rename =
+      R"({"id":)" + std::to_string(id) + R"(,"name":"Lights","visible":true,"members":[256,257]})";
+  REQUIRE(h.group_put(rename).ok);
+  CHECK(std::string(h.groups.find_by_id(id)->name) == "Lights");
+  CHECK(std::string(h.groups.find_by_id(id)->icon) == "lamp");
+
+  // Saying null is how the person takes it off.
+  const std::string clear =
+      R"({"id":)" + std::to_string(id) + R"(,"name":"Lights","visible":true,"members":[256,257],"icon":null})";
+  REQUIRE(h.group_put(clear).ok);
+  CHECK(h.groups.find_by_id(id)->icon[0] == '\0');
+}
+
+TEST_CASE("group.put refuses an icon it could not hand back") {
+  Home h;
+  for (const char* bad : {R"("Lamp")", R"("tea kettle")", R"("washing-machine-x")", R"(7)"}) {
+    const std::string a =
+        std::string(R"({"name":"Lamps","visible":true,"members":[256,257],"icon":)") + bad + "}";
+    const auto o = h.group_put(a);
+    CHECK_FALSE(o.ok);
+    CHECK(o.err == Err::BadArgs);
+  }
+  CHECK(h.groups.active_count() == 0);
+}
+
 TEST_CASE("group.put refuses the same device twice") {
   Home h;
   CHECK_FALSE(h.group_put(R"({"name":"Lamps","visible":true,"members":[256,256]})").ok);
@@ -1716,4 +1755,46 @@ TEST_CASE("a group that belongs to a key is given no room") {
   const auto o = h.group_put(R"({"visible":false,"members":[256,257]})");
   REQUIRE(o.ok);
   CHECK(std::string(h.groups.find_by_id(h.put_id)->room).empty());
+}
+
+TEST_CASE("button.bind takes a whole group, so one key switches every lamp with no hub") {
+  Home h;
+  REQUIRE(h.group_put(R"({"name":"Lamps","visible":true,"members":[256,257]})").ok);
+  const std::uint8_t gid = h.put_id;
+  const auto o = h.button_bind_group(R"({"entity":260,"group":)" + std::to_string(gid) + "}");
+  REQUIRE(o.ok);
+  CHECK(h.bound_gid == gid);
+  CHECK(h.buttons.bound_group(0x0104) == gid);
+  CHECK(h.buttons.is_bound(0x0104));
+  // The group may not be deleted while a key is bound to it: ids are handed out again.
+  CHECK(h.group_del(R"({"id":)" + std::to_string(gid) + "}").err == Err::BadArgs);
+  // Unbinding gives the key back, and then the group can go.
+  REQUIRE(h.button_unbind(R"({"entity":260})").ok);
+  CHECK(h.buttons.bound_group(0x0104) == 0);
+  CHECK(h.group_del(R"({"id":)" + std::to_string(gid) + "}").ok);
+}
+
+TEST_CASE("button.bind refuses a group the radio could never reach") {
+  Home h;
+  CHECK(h.button_bind_group(R"({"entity":260,"group":9})").err == Err::NotFound);
+  CHECK(h.button_bind_group(R"({"entity":260})").err == Err::BadArgs);
+  CHECK(h.button_bind_group(R"({"entity":260,"group":0})").err == Err::BadArgs);
+  CHECK(h.button_bind_group(R"({"entity":260,"group":"two"})").err == Err::BadArgs);
+
+  // A group with a device on another chip: the Zigbee coordinator cannot bind a remote to a
+  // Matter lamp, and a binding the radio cannot make leaves the remote doing nothing at all.
+  declare(h.reg, 3, 0x0300, hubproto::DeviceType::Switch, {{0x01, ValueType::Bool, 0x07}});
+  REQUIRE(h.group_put(R"({"name":"Mixed","visible":true,"members":[256,768]})").ok);
+  const auto o = h.button_bind_group(R"({"entity":260,"group":)" + std::to_string(h.put_id) + "}");
+  CHECK(o.err == Err::BadArgs);
+  CHECK(std::string(o.msg).find("radio") != std::string::npos);
+  CHECK(h.buttons.find(0x0104) == nullptr);  // nothing was written
+
+  // A key that carries functions is not bound: binding would silence them without saying so.
+  REQUIRE(h.group_put(R"({"name":"Lamps","visible":true,"members":[256,257]})").ok);
+  const std::uint8_t gid = h.put_id;
+  h.heard(hubproto::attr::ButtonEvent::On);
+  REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":257})").ok);
+  CHECK(h.button_bind_group(R"({"entity":260,"group":)" + std::to_string(gid) + "}").err ==
+        Err::BadArgs);
 }

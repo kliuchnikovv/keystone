@@ -983,8 +983,9 @@ void write_scene(JsonWriter& w, const S& s) noexcept {
 /** `G` is GroupTable<..>::Group. A group that belongs to a key has an empty name; the keys are
  *  written all the same, so a client never has to tell "absent" from "not set". A room nobody
  *  set is null, the way a device's is — a client that compares it with a device's room must get
- *  the same shape, or a group lands in no room at all. The group's state is not written: the
- *  client has its members' values and counts them itself. */
+ *  the same shape, or a group lands in no room at all. `icon` is what the group is, the same
+ *  purpose slug a device carries, or null when nobody has said. The group's state is not
+ *  written: the client has its members' values and counts them itself. */
 template <typename G>
 void write_group(JsonWriter& w, const G& g) noexcept {
   w.begin_object()
@@ -992,6 +993,9 @@ void write_group(JsonWriter& w, const G& g) noexcept {
       .kv("name", g.name)
       .key("room");
   if (g.room[0] != '\0') w.str(g.room);
+  else w.null();
+  w.key("icon");
+  if (g.icon[0] != '\0') w.str(g.icon);
   else w.null();
   w.kv("visible", g.visible)
       .key("members")
@@ -1029,9 +1033,16 @@ void write_button(JsonWriter& w, const Button& b, bool bind_pending,
     const auto g = static_cast<Gesture>(i);
     if ((b.seen & (1u << i)) != 0) w.str(gesture_name(g));
   }
-  w.end_array()
-      .kv("bound_to", static_cast<std::int64_t>(b.bound_to))
-      .kv("bind_pending", bind_pending)
+  w.end_array();
+  // A remote bound straight to a group: `bound_to` is the reserved group target, which is no
+  // device, so the group's id is written on its own and `bound_to` is left null — a client
+  // that does not know about group bindings then shows "not bound" instead of device 65533.
+  if (b.bound_to == core::kGroupTarget) {
+    w.key("bound_to").null().kv("bound_group", static_cast<std::int64_t>(b.bound_group));
+  } else {
+    w.kv("bound_to", static_cast<std::int64_t>(b.bound_to)).key("bound_group").null();
+  }
+  w.kv("bind_pending", bind_pending)
       .key("gestures")
       .begin_array();
   for (std::uint8_t i = 0; i < kGestures; ++i) {

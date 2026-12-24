@@ -1835,6 +1835,40 @@ void send_bind(core::Bus& bus, std::uint16_t button, std::uint16_t target, bool 
   }
 }
 
+// Tell the coordinator about a binding to a whole group. The members ride along: the radio
+// has no idea what one of our groups is, so the chip has to put each member into the radio's
+// own group before the remote's binding can reach them (and take them out again on an
+// unbind). The group's members are read here, under no lock: they are only written from this
+// same task (the request drain), which is also where this is called from.
+void send_bind_group(core::Bus& bus, std::uint16_t button, std::uint8_t gid, bool bind,
+                     bool rearm = false) {
+  if (g_groups == nullptr || gid == 0) return;
+  const auto* g = g_groups->find_by_id(gid);
+  if (g == nullptr || g->count == 0) return;
+  std::uint16_t members[hubproto::kBindGroupMaxMembers];
+  std::size_t n = 0;
+  for (std::uint8_t i = 0; i < g->count && n < hubproto::kBindGroupMaxMembers; ++i) {
+    members[n++] = g->members[i];
+  }
+  std::uint8_t buf[hubproto::kBindGroupMaxSize];
+  const auto enc = hubproto::encode_bind_group(
+      bind ? hubproto::BindOp::Bind : hubproto::BindOp::Unbind, gid, members, n, buf, sizeof(buf));
+  if (!enc.ok) return;
+  hubproto::Header h{};
+  h.version = hubproto::kProtocolVersion;
+  h.type = hubproto::MsgType::Bind;
+  h.chip_id = static_cast<std::uint8_t>(button >> 8);
+  h.entity_id = button;
+  h.seq = bind_pending_add(button, core::kGroupTarget, bind, rearm);
+  bus.publish(h, buf, enc.len);
+  if (g_btn_mu != nullptr) {
+    xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+    ButtonRuntime* rt = button_runtime(button);
+    if (rt != nullptr) rt->armed = bind;
+    xSemaphoreGive(g_btn_mu);
+  }
+}
+
 // The name of a scene by its id, in the shape the snapshot writers take.
 const char* snapshot_scene_name(std::uint8_t id) {
   if (g_scenes == nullptr) return nullptr;
@@ -1896,6 +1930,50 @@ void restore_groups(Groups& groups) {
   }
   nvs_close(h);
 }
+
+// Which devices a remote switches over the radio, with the hub out of the loop. Those
+// presses never reach the hub, so after a gap (its own reboot, the chip's) the hub's idea of
+// what it last asked for is simply out of date: putting it back would switch the lamp under
+// the hand that has just switched it — which is exactly what one sees as "it turned itself
+// off again a moment later". Rebuilt by the main loop, read by the UART task, so both go
+// through the button mutex; a remote drives at most its one device or its one group.
+constexpr std::size_t kHandOwnedMax = Buttons::kMaxButtons * hubproto::kBindGroupMaxMembers;
+std::uint16_t g_hand_owned[kHandOwnedMax];
+std::size_t g_hand_owned_n = 0;
+
+/** Runs on the main task, which also owns the group table. */
+void refresh_hand_owned() {
+  if (g_buttons == nullptr || g_btn_mu == nullptr) return;
+  std::uint16_t next[kHandOwnedMax];
+  std::size_t n = 0;
+  xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+  for (std::size_t i = 0; i < Buttons::kMaxButtons && n < kHandOwnedMax; ++i) {
+    const auto* b = g_buttons->get(i);
+    if (b == nullptr || b->bound_to == 0) continue;
+    if (b->bound_to != core::kGroupTarget) {
+      next[n++] = b->bound_to;
+      continue;
+    }
+    const auto* g = g_groups != nullptr ? g_groups->find_by_id(b->bound_group) : nullptr;
+    if (g == nullptr) continue;
+    for (std::uint8_t k = 0; k < g->count && n < kHandOwnedMax; ++k) next[n++] = g->members[k];
+  }
+  std::memcpy(g_hand_owned, next, n * sizeof(next[0]));
+  g_hand_owned_n = n;
+  xSemaphoreGive(g_btn_mu);
+}
+
+bool switched_by_hand(void* /*ctx*/, std::uint16_t entity, std::uint8_t /*attr*/) {
+  if (g_btn_mu == nullptr) return false;
+  bool found = false;
+  xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+  for (std::size_t i = 0; i < g_hand_owned_n; ++i) {
+    if (g_hand_owned[i] == entity) { found = true; break; }
+  }
+  xSemaphoreGive(g_btn_mu);
+  return found;
+}
+
 
 void persist_scenes(const Scenes& scenes) {
   nvs_handle_t h;
@@ -3950,7 +4028,10 @@ void start_console() {
   reg_cmd("loc", "loc [<lat> <lon> | clear] - the hub's location, for sunrise/sunset", &cmd_loc);
   reg_cmd("sun", "today's sunrise and sunset", &cmd_sun);
   reg_cmd("scene", "scene [<name> | add <name> <id> <attr> <value> ... | del <name>] - named groups of actions", &cmd_scene);
-  reg_cmd("group", "group [<name> on|off|toggle | add <name> <id_or_name> ... | del <name>] - devices switched as one", &cmd_group);
+  reg_cmd("group",
+          "group [<name> on|off|toggle | add <name> <id_or_name> ... | icon <name> <slug|clear> | "
+          "del <name>] - devices switched as one",
+          &cmd_group);
   reg_cmd("button",
           "button [<id_or_name> <gesture> <on|off|toggle|dim_up|dim_down|scene <name>|none> | "
           "<id_or_name> bind <target> | <id_or_name> unbind] - what a remote's keys do",
@@ -4333,12 +4414,15 @@ struct AppSource {
       mix(big, w.size());
     }
     for (std::size_t i = 0; i < n_groups; ++i) {
-      // A group is structure: its name, room, visibility and members all change what a client
-      // draws, so any of them has to bring a fresh snapshot.
+      // A group is structure: its name, room, picture, visibility and members all change what
+      // a client draws, so any of them has to bring a fresh snapshot. The picture belongs in
+      // here with the rest: a request that changes only the icon is otherwise stored and never
+      // told to anybody, so the app shows it until the next snapshot takes it away again.
       const auto* g = g_groups->get(group_slots[i]);
       mix(&g->id, sizeof(g->id));
       mix(g->name, std::strlen(g->name));
       mix(g->room, std::strlen(g->room));
+      mix(g->icon, std::strlen(g->icon));
       const std::uint8_t vis = g->visible ? 1u : 0u;
       mix(&vis, 1);
       mix(g->members, sizeof(g->members[0]) * g->count);
@@ -4918,8 +5002,12 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
     std::int64_t e = 0, t64 = 0;
     const bool have_e = reader.get_i64(reader.find(m.args, "entity"), e);
     reader.get_i64(reader.find(m.args, "target"), t64);
+    // A key can be handed a whole group instead of one device: same promise, several lamps.
+    const bool to_group = bind && reader.find(m.args, "group") >= 0;
     std::uint16_t target = static_cast<std::uint16_t>(t64);
     std::uint16_t was_bound = 0;
+    std::uint8_t was_group = 0;
+    std::uint8_t new_group = 0;
     xSemaphoreTake(g_btn_mu, portMAX_DELAY);
     if (have_e) {
       // The device it was bound to has to be read before the table forgets it: an unbind
@@ -4928,18 +5016,35 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
       // it would make the remote switch a device the person thinks they detached.
       const auto* was = g_buttons->find(static_cast<std::uint16_t>(e));
       was_bound = was != nullptr ? was->bound_to : 0;
+      was_group = was != nullptr ? was->bound_group : 0;
       if (!bind) target = was_bound;
     }
-    o = bind ? core::app::button_bind(reg, *g_buttons, reader, m.args)
-             : core::app::button_unbind(reg, *g_buttons, reader, m.args);
+    o = to_group ? core::app::button_bind_group(reg, *g_buttons, *g_groups, reader, m.args,
+                                                new_group)
+                 : (bind ? core::app::button_bind(reg, *g_buttons, reader, m.args)
+                         : core::app::button_unbind(reg, *g_buttons, reader, m.args));
     xSemaphoreGive(g_btn_mu);
     if (o.ok) {
       persist_buttons(*g_buttons);
-      if (bind && was_bound != 0 && was_bound != target) {
-        send_bind(bus, static_cast<std::uint16_t>(e), was_bound, false);
+      // What it was bound to before has to come off the chip, or the remote keeps switching a
+      // device (or a group) the person believes they detached: a radio binding table holds
+      // several destinations at once.
+      const bool same = to_group ? (was_bound == core::kGroupTarget && was_group == new_group)
+                                 : (was_bound == target);
+      if (bind && was_bound != 0 && !same) {
+        if (was_bound == core::kGroupTarget) {
+          send_bind_group(bus, static_cast<std::uint16_t>(e), was_group, false);
+        } else {
+          send_bind(bus, static_cast<std::uint16_t>(e), was_bound, false);
+        }
       }
       // A remote that was not bound needs no message: there is nothing on the chip to undo.
-      if (have_e && target != 0) {
+      if (have_e && to_group) {
+        send_bind_group(bus, static_cast<std::uint16_t>(e), new_group, true);
+      } else if (have_e && target == core::kGroupTarget) {
+        // An unbind of a group binding: the group it was bound to is what comes off.
+        send_bind_group(bus, static_cast<std::uint16_t>(e), was_group, false);
+      } else if (have_e && target != 0) {
         send_bind(bus, static_cast<std::uint16_t>(e), target, bind);
       }
     }
@@ -4952,6 +5057,22 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
     // this request has just made is spared: no key points at it yet, and sweeping it here would
     // delete it before the app could even read its id.
     if (sweep_orphan_groups(o.ok ? gid : 0)) persist_groups(*g_groups);
+    // A key bound straight to this group has a radio binding built from the members as they
+    // were: a lamp added now is in no radio group, and one taken out would still answer the
+    // key. Re-send the binding so the chip puts the new membership in place.
+    if (o.ok && gid != 0 && g_buttons != nullptr && g_btn_mu != nullptr) {
+      std::uint16_t rebind[Buttons::kMaxButtons];
+      std::size_t n = 0;
+      xSemaphoreTake(g_btn_mu, portMAX_DELAY);
+      for (std::size_t i = 0; i < Buttons::kMaxButtons; ++i) {
+        const auto* b = g_buttons->get(i);
+        if (b != nullptr && b->bound_to == core::kGroupTarget && b->bound_group == gid) {
+          rebind[n++] = b->entity_id;
+        }
+      }
+      xSemaphoreGive(g_btn_mu);
+      for (std::size_t i = 0; i < n; ++i) send_bind_group(bus, rebind[i], gid, true);
+    }
   } else if (!std::strcmp(op, "group.del")) {
     o = core::app::group_del(*g_groups, reader, m.args, [&](std::uint8_t id) {
       if (g_buttons == nullptr || g_btn_mu == nullptr) return false;
@@ -6291,6 +6412,8 @@ extern "C" void app_main(void) {
   g_rec = &reconciler;
   restore_desired(reconciler);
   reconciler.on_event(&on_reconcile, nullptr);
+  reconciler.set_by_hand(&switched_by_hand, nullptr);
+  refresh_hand_owned();
   disp.on_send(&rec_note_command, nullptr);
   sm.on_report(&rec_on_report, nullptr);
 
@@ -6610,6 +6733,10 @@ extern "C" void app_main(void) {
           run_gesture(bus, disp, reg, t, bf.entity, static_cast<core::Gesture>(bf.gesture));
         }
       }
+      // Who switches what by hand, kept current here rather than hooked into every place a
+      // binding or a group can change: eight buttons and their members cost nothing to walk.
+      refresh_hand_owned();
+
       // A remote that comes back (re-paired, or its chip rebooted) has an empty binding table
       // on the chip, while the hub still remembers the binding. Send it again, once, as soon
       // as the entity is in the registry; the chip holds it until the remote next wakes up.
@@ -6618,6 +6745,7 @@ extern "C" void app_main(void) {
         // slot between the two, and a half-claimed slot reads as entity 0.
         std::uint16_t ent = 0;
         std::uint16_t bound = 0;
+        std::uint8_t bound_gid = 0;
         bool armed = false;
         ButtonRuntime* rt = nullptr;
         xSemaphoreTake(g_btn_mu, portMAX_DELAY);
@@ -6625,6 +6753,7 @@ extern "C" void app_main(void) {
         if (b != nullptr && b->bound_to != 0) {
           ent = b->entity_id;
           bound = b->bound_to;
+          bound_gid = b->bound_group;
           rt = button_runtime(ent);
           if (rt != nullptr) armed = rt->armed;
         }
@@ -6633,6 +6762,12 @@ extern "C" void app_main(void) {
         xSemaphoreGive(g_btn_mu);
 
         if (ent == 0 || rt == nullptr || !present || armed) continue;
+        if (bound == core::kGroupTarget) {
+          send_bind_group(bus, ent, bound_gid, true, /*rearm=*/true);
+          ESP_LOGI(kTag, "remote 0x%04x is back: told the chip to bind it to group %u again",
+                   static_cast<unsigned>(ent), static_cast<unsigned>(bound_gid));
+          continue;
+        }
         send_bind(bus, ent, bound, true, /*rearm=*/true);
         ESP_LOGI(kTag, "remote 0x%04x is back: told the chip to bind it to 0x%04x again",
                  static_cast<unsigned>(ent), static_cast<unsigned>(bound));
@@ -7605,8 +7740,9 @@ extern "C" void app_main(void) {
               const auto* g = g_groups->get(i);
               if (g == nullptr) continue;
               off += static_cast<std::size_t>(std::snprintf(
-                  r->out + off, r->out_cap - off, "%s (%u):",
-                  g->visible ? g->name : "(a remote's own)", static_cast<unsigned>(g->id)));
+                  r->out + off, r->out_cap - off, "%s (%u)%s%s:",
+                  g->visible ? g->name : "(a remote's own)", static_cast<unsigned>(g->id),
+                  g->icon[0] != '\0' ? " " : "", g->icon));
               for (std::size_t k = 0; k < g->count && off < r->out_cap; ++k) {
                 const char* en = reg.name_of(g->members[k]);
                 if (en != nullptr) {
@@ -7637,14 +7773,42 @@ extern "C" void app_main(void) {
             }
             if (!good) break;
             const auto* existing = by_name(argv[2]);
+            // Keep what the group is: `group add` with the same name changes its devices, and
+            // the person did not ask to lose the picture they chose in the app.
             const int slot = g_groups->put(existing != nullptr ? existing->id : 0, argv[2], true, "",
-                                           members, n);
+                                           members, n, existing != nullptr ? existing->icon : nullptr);
             if (slot < 0) say("could not store that group (name, duplicate device, or no room)\n");
             else {
               persist_groups(*g_groups);
               say("group %s: %u device(s), id %u\n", argv[2], static_cast<unsigned>(n),
                   static_cast<unsigned>(g_groups->id_at(slot)));
             }
+          } else if (std::strcmp(argv[1], "icon") == 0) {
+            if (argc != 4) { say("usage: group icon <name> <slug|clear>\n"); break; }
+            const auto* g = by_name(argv[2]);
+            if (g == nullptr) { say("%s: no such group\n", argv[2]); break; }
+            const bool clearing = std::strcmp(argv[3], "clear") == 0;
+            if (!clearing && !core::valid_icon_slug(argv[3])) {
+              say("%s: up to 15 characters, a-z 0-9 and -\n", argv[3]);
+              break;
+            }
+            // put() replaces the whole group, so everything else is handed back unchanged.
+            std::uint16_t members[Groups::kMaxMembers];
+            const std::size_t n = g->count;
+            for (std::size_t k = 0; k < n; ++k) members[k] = g->members[k];
+            char name[Groups::kNameCap];
+            char room[Groups::kRoomCap];
+            std::snprintf(name, sizeof(name), "%s", g->name);
+            std::snprintf(room, sizeof(room), "%s", g->room);
+            const bool visible = g->visible;
+            const std::uint8_t id = g->id;
+            if (g_groups->put(id, name, visible, room, members, n, clearing ? nullptr : argv[3]) < 0) {
+              say("could not store that group\n");
+              break;
+            }
+            persist_groups(*g_groups);
+            if (clearing) say("group %s: no icon\n", name);
+            else say("group %s: %s\n", name, argv[3]);
           } else if (std::strcmp(argv[1], "del") == 0) {
             if (argc != 3) { say("usage: group del <name>\n"); break; }
             const auto* g = by_name(argv[2]);
@@ -7673,7 +7837,8 @@ extern "C" void app_main(void) {
             run_group(disp, reg, g->id, op, t, "console");
             say("ok\n");
           } else {
-            say("usage: group [<name> on|off|toggle | add <name> <id_or_name> ... | del <name>]\n");
+            say("usage: group [<name> on|off|toggle | add <name> <id_or_name> ... | "
+                "icon <name> <slug|clear> | del <name>]\n");
           }
           break;
         }

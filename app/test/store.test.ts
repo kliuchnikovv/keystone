@@ -152,7 +152,7 @@ describe('a remote that is bound to nothing', () => {
     // exist, and never offers to bind it to one.
     const s = reduce(initialState, {
       ...snapshot(),
-      buttons: [{ entity: 0x0104, seen: ['on'], bound_to: 0, bind_pending: false, gestures: [] }],
+      buttons: [{ entity: 0x0104, seen: ['on'], bound_to: 0, bound_group: null, bind_pending: false, gestures: [] }],
     } as ServerMessage);
     expect(s.buttons[0]?.bound_to).toBeNull();
   });
@@ -160,7 +160,7 @@ describe('a remote that is bound to nothing', () => {
   it('keeps a real binding as it is', () => {
     const s = reduce(initialState, {
       ...snapshot(),
-      buttons: [{ entity: 0x0104, seen: ['on'], bound_to: 0x0103, bind_pending: false, gestures: [] }],
+      buttons: [{ entity: 0x0104, seen: ['on'], bound_to: 0x0103, bound_group: null, bind_pending: false, gestures: [] }],
     } as ServerMessage);
     expect(s.buttons[0]?.bound_to).toBe(0x0103);
   });

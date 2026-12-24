@@ -323,7 +323,7 @@ git commit -m "feat(app): groups in the client model"
 
 **Files:**
 - Create: `app/src/ui/GroupSheet.tsx`, `app/src/ui/GroupWidget.tsx`
-- Modify: `app/src/ui/DevicesScreen.tsx` (плитка группы в сетке, «+» → «New group»), `app/src/ui/ButtonSetupScreen.tsx` («несколько устройств»)
+- Modify: `app/src/ui/DevicesScreen.tsx` (плитка группы в сетке; «New group» открывается из меню «+» внизу экрана — `AddMenu.tsx`, строка Group, а не кнопкой под списком), `app/src/ui/ButtonSetupScreen.tsx` («несколько устройств»)
 - Modify/Create: `app/test/ui-groups.test.tsx`, `app/test/ui-buttons.test.tsx`
 
 **Interfaces:**

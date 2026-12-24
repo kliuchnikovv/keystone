@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { BackHandler, Platform, Pressable, SafeAreaView, StyleSheet, Text, View } from './kit';
+import { primarySwitch } from '../model/devices';
 import { prefetchAccessInfo } from '../hooks/useAccessInfo';
 import { useCommands } from '../hooks/useCommands';
 import { useHome, useHubClient, type HubConnection } from '../hooks/useHub';
@@ -118,6 +119,8 @@ export function HomeBody({
   const [setUpButton, setSetUpButton] = useState<number | null>(null);
   // The «+» menu: what can be added.
   const [adding, setAdding] = useState(false);
+  // The «+» menu asked for a new group: the devices screen opens the sheet.
+  const [addingGroup, setAddingGroup] = useState(false);
   // What the «+» menu opened: a device search, a new scene, a new automation.
   const [branch, setBranch] = useState<'none' | 'device' | 'scene' | 'automation'>('none');
   // The app's own preferences: the units it speaks and what Home shows.
@@ -235,6 +238,8 @@ export function HomeBody({
         showScenes={prefs.showScenes}
         openButton={setUpButton}
         onOpenedButton={() => setSetUpButton(null)}
+        openNewGroup={addingGroup}
+        onOpenedNewGroup={() => setAddingGroup(false)}
       />
     ) : tab === 'automations' ? (
       <AutomationsScreen home={home} commands={commands} />
@@ -283,6 +288,8 @@ export function HomeBody({
         onDevice={() => { setFindKey(k => k + 1); setBranch('device'); }}
         onScene={() => setBranch('scene')}
         onAutomation={() => setBranch('automation')}
+        onGroup={() => { setTab('home'); setAddingGroup(true); }}
+        canGroup={home.entities.some((e) => e.device !== 'phone' && primarySwitch(e) !== undefined)}
       />
     </SafeAreaView>
   );

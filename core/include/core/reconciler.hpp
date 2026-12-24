@@ -13,6 +13,14 @@
 //     last command: a human (button, app) changed it -> the desired follows
 //     (event Adopted). The human wins; we do not fight a physical toggle.
 //
+// One device is exempt from the correction: one a remote control is bound
+// straight to. Those presses never reach the hub — the radio switches the
+// device itself, which is the whole point of a direct binding — so after a gap
+// the hub's desired value is not "what the hub asked and somebody undid", it is
+// simply out of date, and correcting it switches the lamp back under the hand
+// that just switched it. The caller says which devices those are (`set_by_hand`)
+// and such a value is adopted instead.
+//
 // Time is injected; persistable (all-or-nothing load); radio-free and portable.
 #pragma once
 
@@ -157,6 +165,9 @@ class Reconciler {
   using EventFn = void (*)(void* ctx, Kind kind, std::uint16_t entity,
                            std::uint8_t attr, const hubproto::Value& actual,
                            const hubproto::Value& desired);
+  /** True when this attribute is switched by a hand the hub never hears from — a remote
+   *  bound straight to the device. Such a value is adopted, never corrected. */
+  using ByHandFn = bool (*)(void* ctx, std::uint16_t entity, std::uint8_t attr);
 
   struct Config {
     std::uint32_t adopt_grace_ms = 5000;  // after our own command, STATE lag is normal
@@ -168,6 +179,7 @@ class Reconciler {
       : Reconciler(disp, now_fn, now_ctx, Config{}) {}
 
   void on_event(EventFn fn, void* ctx) noexcept { ev_fn_ = fn; ev_ctx_ = ctx; }
+  void set_by_hand(ByHandFn fn, void* ctx) noexcept { hand_fn_ = fn; hand_ctx_ = ctx; }
 
   DesiredState<MaxEntries>& desired() noexcept { return desired_; }
   const DesiredState<MaxEntries>& desired() const noexcept { return desired_; }
@@ -201,7 +213,13 @@ class Reconciler {
     if (d == nullptr || d->value == actual) return;
     const std::uint32_t t = now();
     const hubproto::Value wanted = d->value;
-    if (!had_before) {
+    if (!had_before && by_hand(entity, attr)) {
+      // A remote switched it without telling us. The hand is the truth; the hub's old
+      // wish is not, so it follows rather than fights.
+      desired_.set(entity, attr, actual, t);
+      dirty_ = true;
+      emit(Kind::Adopted, entity, attr, actual, wanted);
+    } else if (!had_before) {
       std::uint16_t seq = 0;
       disp_.send(entity, attr, wanted, t, seq);
       desired_.set(entity, attr, wanted, t);  // restart the adopt grace
@@ -220,6 +238,9 @@ class Reconciler {
 
  private:
   std::uint32_t now() const noexcept { return now_fn_ != nullptr ? now_fn_(now_ctx_) : 0; }
+  bool by_hand(std::uint16_t e, std::uint8_t a) const noexcept {
+    return hand_fn_ != nullptr && hand_fn_(hand_ctx_, e, a);
+  }
   void emit(Kind k, std::uint16_t e, std::uint8_t a, const hubproto::Value& actual,
             const hubproto::Value& desired) noexcept {
     if (ev_fn_ != nullptr) ev_fn_(ev_ctx_, k, e, a, actual, desired);
@@ -233,6 +254,8 @@ class Reconciler {
   bool dirty_ = false;
   EventFn ev_fn_ = nullptr;
   void* ev_ctx_ = nullptr;
+  ByHandFn hand_fn_ = nullptr;
+  void* hand_ctx_ = nullptr;
 };
 
 }  // namespace core

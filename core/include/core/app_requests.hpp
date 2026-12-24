@@ -507,6 +507,50 @@ Outcome button_clear(const Reg& reg, Map& map, const Reader& r, int args) {
   return Outcome::done();
 }
 
+/** `button.bind {entity, group}` — hand the remote to a whole group, so one key switches every
+ *  member with no hub in the path. Every member must sit on the same radio as the remote (that
+ *  radio is what carries the binding), and the group must have at least one member.
+ *
+ *  The caller sends the BIND message to the coordinator; this only records the intent. */
+template <typename Reg, typename Map, typename Groups, typename Reader>
+Outcome button_bind_group(const Reg& reg, Map& map, const Groups& groups, const Reader& r,
+                          int args, std::uint8_t& gid_out) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  Outcome fail;
+  std::uint16_t button = 0;
+  if (!detail::button_entity(reg, r, args, button, fail)) return fail;
+  std::int64_t gid = 0;
+  if (!detail::get_int(r, args, "group", gid) || gid < 1 || gid > 255) {
+    return Outcome::fail(Err::BadArgs, "group");
+  }
+  const auto* g = groups.find_by_id(static_cast<std::uint8_t>(gid));
+  if (g == nullptr) return Outcome::fail(Err::NotFound, "no such group");
+  if (g->count == 0) return Outcome::fail(Err::BadArgs, "that group has nobody in it");
+  for (std::uint8_t i = 0; i < g->count; ++i) {
+    const auto* ent = reg.find(g->members[i]);
+    const AttrState* st = nullptr;
+    if (ent != nullptr) {
+      for (std::uint8_t k = 0; k < ent->attr_count; ++k) {
+        if (ent->attrs[k].attr_id == kOnOffAttr) { st = &ent->attrs[k]; break; }
+      }
+    }
+    if (st == nullptr || st->value_type != hubproto::ValueType::Bool ||
+        (st->flags & hubproto::kFlagWritable) == 0) {
+      return Outcome::fail(Err::NotFound, "a member of that group is gone");
+    }
+    // A radio binding reaches only what that radio owns, exactly as for a single device: the
+    // Zigbee coordinator cannot bind a remote to a Matter lamp. Refusing here keeps the
+    // remote alive — a binding the radio cannot make would leave it doing nothing at all.
+    if ((g->members[i] >> 8) != (button >> 8)) {
+      return Outcome::fail(Err::BadArgs, "that group is not all on this radio");
+    }
+  }
+  const auto err = map.bind_group(button, static_cast<std::uint8_t>(gid));
+  if (err != Map::Err::Ok) return detail::button_err<Map>(err);
+  gid_out = static_cast<std::uint8_t>(gid);
+  return Outcome::done();
+}
+
 /** `button.bind {entity, target}` — hand the remote to the device, so it keeps working with no
  *  hub. The caller sends the BIND message to the coordinator; this only records the intent. */
 template <typename Reg, typename Map, typename Reader>
@@ -984,10 +1028,13 @@ Outcome scene_apply(const Reg& reg, const Scenes& scenes, const Reader& r, int a
 
 // ---- groups ----------------------------------------------------------------------------------
 
-/** `group.put {id?, name?, visible, room?, members:[…]}` — create a group, or replace the one with
- *  that id (keeping the id, so keys pointing at it keep working). Every member must be a device
- *  with a writable on/off. A group the person can see must be named; one that belongs to a key
- *  (`visible: false`) has no name to give. The id chosen goes back in `id`. */
+/** `group.put {id?, name?, visible, room?, icon?, members:[…]}` — create a group, or replace the
+ *  one with that id (keeping the id, so keys pointing at it keep working). Every member must be a
+ *  device with a writable on/off. A group the person can see must be named; one that belongs to a
+ *  key (`visible: false`) has no name to give. `icon` is what the group is — the same purpose slug
+ *  a device carries; a request that leaves it out keeps the icon the group already had (renaming a
+ *  group must not take its picture away), and `null` or "" clears it. The id chosen goes back in
+ *  `id`. */
 template <typename Reg, typename Groups, typename Reader>
 Outcome group_put(const Reg& reg, Groups& groups, const Reader& r, int args, std::uint8_t& id) {
   if (args < 0) return Outcome::fail(Err::BadArgs, "args");
@@ -1025,6 +1072,20 @@ Outcome group_put(const Reg& reg, Groups& groups, const Reader& r, int args, std
     }
   }
 
+  char icon[core::kMaxIconSlugBytes + 2] = {};
+  const int ic = r.find(args, "icon");
+  if (ic >= 0 && !r.is(ic, Reader::Type::Null)) {
+    if (!r.get_string(ic, icon, sizeof(icon))) return Outcome::fail(Err::BadArgs, "icon");
+    if (icon[0] != '\0' && !core::valid_icon_slug(icon)) {
+      return Outcome::fail(Err::BadArgs, "icon: up to 15 characters, a-z 0-9 and -");
+    }
+  } else if (ic < 0 && replacing) {
+    // Silence keeps what is there: the app sends the whole group back when it renames one or
+    // changes its members, and a missing field must not quietly undo the picture.
+    const auto* had = groups.find_by_id(static_cast<std::uint8_t>(want));
+    if (had != nullptr && had->icon[0] != '\0') std::memcpy(icon, had->icon, std::strlen(had->icon));
+  }
+
   const int list = r.find(args, "members");
   if (list < 0 || !r.is(list, Reader::Type::Array) || r.count(list) < 1 ||
       static_cast<std::size_t>(r.count(list)) > Groups::kMaxMembers) {
@@ -1060,7 +1121,7 @@ Outcome group_put(const Reg& reg, Groups& groups, const Reader& r, int args, std
     }
   }
 
-  const int slot = groups.put(static_cast<std::uint8_t>(want), name, visible, room, members, n);
+  const int slot = groups.put(static_cast<std::uint8_t>(want), name, visible, room, members, n, icon);
   if (slot < 0) return Outcome::fail(Err::TableFull, "no room for another group");
   id = groups.id_at(slot);
   return Outcome::at(static_cast<std::int64_t>(id));

@@ -79,7 +79,16 @@ the WebSocket+JSON protocol in [../docs/app-protocol.md](../docs/app-protocol.md
   `node scripts/build-glyphs.mjs` from `glyphs/*.svg` (Tabler Icons 3.61.0, MIT —
   `glyphs/LICENSE.tabler` — plus the eleven we drew); the picker is `src/ui/PurposePicker.tsx`,
   reached from the device sheet, and `entityIcon()` in `src/model/devices.ts` is what every screen
-  calls to get the icon.
+  calls to get the icon. A group has a purpose of its own (`group.put` carries `icon`, so "the
+  lamps" are drawn with a lamp): `groupIcon()` in `src/model/groups.ts`, picked in `GroupSheet`
+  from the same picker.
+- Groups (`src/ui/GroupWidget.tsx`, `GroupSheet.tsx`, `NewGroupSheet.tsx`, `src/model/groups.ts`) —
+  several devices switched as one. A new group is made from the «+» menu (`AddMenu.tsx`), beside
+  a device, a scene and an automation; the tile stands in the room's grid among the devices, at a
+  plug's size, where its members would be. Its sheet switches each member on its own, opens that
+  member's own sheet (a device inside a group is still a device), and says what the group is. A
+  remote's key can be pointed at a group the person already made, or at a hidden one made for that
+  key by "Several devices" (`ButtonSetupScreen.tsx`).
 - `src/ui/theme.tsx` — the theme: three palettes (`sandstone` — follows the phone's light/dark,
   `ember` — the dark glass look, `paper` — the always-light look of the remote-access mock: cream
   page, white cards with a hairline, terracotta, green for what works) and the spacing/radius

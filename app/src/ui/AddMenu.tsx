@@ -13,6 +13,10 @@ export interface AddMenuProps {
   onScene(): void;
   /** A schedule, a timer, or a rule. */
   onAutomation(): void;
+  /** Several devices switched as one. */
+  onGroup(): void;
+  /** Hidden while there is nothing to group: a hub with no switchable device. */
+  canGroup?: boolean;
 }
 
 /** One row of the menu: an icon tile, a name, a hint, a chevron. */
@@ -47,7 +51,7 @@ function AddRow({
   );
 }
 
-export function AddMenu({ visible, onClose, onDevice, onScene, onAutomation }: AddMenuProps) {
+export function AddMenu({ visible, onClose, onDevice, onScene, onAutomation, onGroup, canGroup = true }: AddMenuProps) {
   const t = useTheme();
   return (
     <Sheet visible={visible} title="Add" onCancel={onClose}>
@@ -79,6 +83,17 @@ export function AddMenu({ visible, onClose, onDevice, onScene, onAutomation }: A
             onAutomation();
           }}
         />
+        {canGroup && (
+          <AddRow
+            glyph="group"
+            label="Group"
+            hint="Switch several devices as one"
+            onPress={() => {
+              onClose();
+              onGroup();
+            }}
+          />
+        )}
       </View>
     </Sheet>
   );

@@ -237,6 +237,7 @@ function buttonOf(v: unknown): Button | null {
     entity,
     seen,
     bound_to: num(b.bound_to),
+    bound_group: num(b.bound_group),
     bind_pending: b.bind_pending === true,
     gestures,
   };
@@ -255,6 +256,8 @@ function groupOf(v: unknown): Group | null {
   return {
     id, name: g.name,
     room: typeof g.room === 'string' && g.room !== '' ? g.room : null,
+    // What the group is. An older cache, or an older hub, has no such field.
+    icon: typeof g.icon === 'string' && g.icon !== '' ? g.icon : null,
     visible: g.visible !== false,
     members,
   };

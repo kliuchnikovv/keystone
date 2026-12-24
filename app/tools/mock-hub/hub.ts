@@ -725,6 +725,20 @@ export class MockHub {
         const op = args.op;
         if (!BUTTON_OPS.includes(op as ButtonOp)) return no('bad_args', 'op');
         const row: ButtonGesture = { gesture: g as GestureName, op: op as ButtonOp };
+        // A key can switch a whole group instead of one device: `group` takes the place of
+        // `target` for toggle and set (core/app_requests.hpp, button_set).
+        if ('group' in args && (op === 'toggle' || op === 'set')) {
+          const gid = args.group;
+          if (typeof gid !== 'number' || !this.groups.some((x) => x.id === gid)) {
+            return no('not_found', 'no such group');
+          }
+          if (op === 'set' && typeof args.value !== 'boolean') return no('bad_args', 'value: true or false');
+          row.group = gid;
+          if (op === 'set') row.value = args.value as Value;
+          b.gestures = [...rest, row];
+          this.resync();
+          return ok();
+        }
         if (op === 'scene') {
           const sc = this.scenes.find((x) => x.name === args.scene);
           if (!sc) return no('not_found', 'no such scene');
@@ -759,6 +773,7 @@ export class MockHub {
         if (b === null) return no('not_found', 'no such button');
         if (msg.op === 'button.unbind') {
           b.bound_to = null;
+          b.bound_group = null;
           b.bind_pending = false;
           this.resync();
           return ok();
@@ -768,12 +783,34 @@ export class MockHub {
         if (b.gestures.some((g) => g.gesture === 'double' || g.gesture === 'triple')) {
           return no('bad_args', 'its keys do something; clear them');
         }
+        // A whole group instead of one device: the radio binds the remote to every member,
+        // which is the same promise for a room full of lamps.
+        if ('group' in args) {
+          const gid = args.group;
+          if (typeof gid !== 'number') return no('bad_args', 'group');
+          const g = this.groups.find((x) => x.id === gid);
+          if (!g) return no('not_found', 'no such group');
+          if (g.members.length === 0) return no('bad_args', 'that group has nobody in it');
+          for (const m of g.members) {
+            const member = this.entities.find((x) => x.id === m);
+            if (!member || !member.attrs.some((a) => a.name === 'on_off' && a.flags.includes('w'))) {
+              return no('not_found', 'a member of that group is gone');
+            }
+            if ((m >> 8) !== (b.entity >> 8)) return no('bad_args', 'that group is not all on this radio');
+          }
+          b.bound_to = null;
+          b.bound_group = gid;
+          b.bind_pending = true;
+          this.resync();
+          return ok();
+        }
         const e = this.entities.find((x) => x.id === args.target);
         if (!e) return no('not_found', 'no such entity');
         if (!e.attrs.some((a) => a.name === 'on_off' && a.flags.includes('w'))) {
           return no('bad_args', 'target has no on/off switch');
         }
         b.bound_to = e.id;
+        b.bound_group = null;
         b.bind_pending = true;
         this.resync();
         return ok();
@@ -800,8 +837,16 @@ export class MockHub {
         const at = wanted !== 0 ? this.groups.findIndex((g) => g.id === wanted) : -1;
         if (wanted !== 0 && at < 0) return no('not_found', 'no such group');
         if (at < 0 && this.groups.length >= 16) return no('table_full', 'group table is full');
+        // What the group is. Saying nothing keeps what it had (a rename must not take the
+        // picture away); null takes it off. The same rule as the hub's.
+        let icon: string | null = at >= 0 ? (this.groups[at]?.icon ?? null) : null;
+        if ('icon' in args) {
+          if (args.icon === null) icon = null;
+          else if (typeof args.icon === 'string' && /^[a-z][a-z0-9-]{0,14}$/.test(args.icon)) icon = args.icon;
+          else return no('bad_args', 'icon: up to 15 characters, a-z 0-9 and -');
+        }
         const id = at >= 0 ? wanted : this.nextGroupId++;
-        const g: Group = { id, name: visible ? String(name) : '', room, visible, members };
+        const g: Group = { id, name: visible ? String(name) : '', room, icon, visible, members };
         if (at >= 0) this.groups[at] = g;
         else this.groups.push(g);
         this.resync();
@@ -812,7 +857,9 @@ export class MockHub {
       case 'group.del': {
         const i = this.groups.findIndex((g) => g.id === args.id);
         if (i < 0) return no('not_found', 'no such group');
-        const used = this.buttons.some((b) => b.gestures.some((x) => x.group === args.id));
+        const used = this.buttons.some(
+          (b) => b.bound_group === args.id || b.gestures.some((x) => x.group === args.id),
+        );
         if (used) return no('bad_args', 'a remote switches this group; clear that key first');
         this.groups.splice(i, 1);
         this.resync();
@@ -1215,7 +1262,7 @@ export class MockHub {
     if (!e || e.device !== 'button') return null;
     let b = this.buttons.find((x) => x.entity === e.id);
     if (b === undefined) {
-      b = { entity: e.id, seen: [], bound_to: null, bind_pending: false, gestures: [] };
+      b = { entity: e.id, seen: [], bound_to: null, bound_group: null, bind_pending: false, gestures: [] };
       this.buttons.push(b);
     }
     return b;

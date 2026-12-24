@@ -2,6 +2,8 @@
 // app has to work out for itself — how much of it is on, which room it belongs in, and
 // which devices it stands for in the grid.
 import type { Entity, Group } from '../protocol/messages';
+import { isApplianceGlyph } from './purposes';
+import type { GlyphName } from '../ui/Glyph';
 
 export type { Group };
 
@@ -59,17 +61,27 @@ export interface GroupDraft {
   id?: number;
   name?: string;
   room?: string | null;
+  /** What the group is. Left out, the hub keeps what it had; null takes the picture off. */
+  icon?: string | null;
   visible?: boolean;
   members: number[];
 }
 
 /** The args of `group.put`. A group that belongs to a key carries no name: the hub only
- *  demands one from a group a person can see. */
+ *  demands one from a group a person can see. `icon` only travels when the draft mentions
+ *  it — the hub keeps the group's own when the request is silent, so renaming a group does
+ *  not take its picture away. */
 export function groupPutRequest(d: GroupDraft): Record<string, unknown> {
   const visible = d.visible ?? true;
   const args: Record<string, unknown> = { visible, members: d.members };
   if (d.id !== undefined) args.id = d.id;
   if (visible && d.name !== undefined) args.name = d.name;
   if (d.room !== undefined && d.room !== null && d.room !== '') args.room = d.room;
+  if (d.icon !== undefined) args.icon = d.icon;
   return args;
+}
+
+/** The glyph a group is drawn with: what the person chose, else the general group mark. */
+export function groupIcon(g: Pick<Group, 'icon'>): GlyphName {
+  return isApplianceGlyph(g.icon) ? g.icon : 'group';
 }

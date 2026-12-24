@@ -30,7 +30,7 @@ const lamp: Entity = {
 };
 
 function button(over: Partial<Button> = {}): Button {
-  return { entity: 0x0102, seen: [], bound_to: null, bind_pending: false, gestures: [], ...over };
+  return { entity: 0x0102, seen: [], bound_to: null, bound_group: null, bind_pending: false, gestures: [], ...over };
 }
 
 function show(over: Partial<Parameters<typeof ButtonSetupScreen>[0]> = {}) {
@@ -266,7 +266,9 @@ describe('binding a remote straight to a device', () => {
     const request = vi.fn().mockResolvedValue({ ok: true });
     show({ button: button({ seen: ['on'], bound_to: 0x0100 }), request });
     fireEvent.click(screen.getByText(/disconnect it from/i));
-    expect(request).toHaveBeenCalledWith('button.unbind', { entity: 0x0102, target: 0x0100 });
+    // Only the remote: the hub knows what it was bound to, and a group binding has no
+    // target to name at all.
+    expect(request).toHaveBeenCalledWith('button.unbind', { entity: 0x0102 });
   });
 });
 
@@ -330,9 +332,84 @@ describe('a key that switches several devices', () => {
     expect(screen.getByLabelText('Add Hall to the group')).toBeTruthy();
   });
 
+  it('gives a key a group the person already made', async () => {
+    // Making a second, hidden group of the same lamps would leave two groups to keep in step;
+    // the key takes the id of the one on screen, so changing that group changes what the key does.
+    const request = vi.fn().mockResolvedValue({ ok: true });
+    show({
+      request,
+      button: button({ seen: ['on'] }),
+      groups: [{ id: 4, name: 'Lamps', room: 'Office', icon: 'lamp', visible: true, members: [0x0100, 0x0101] }],
+    });
+    fireEvent.click(screen.getByLabelText('the top button'));
+    fireEvent.click(await screen.findByLabelText('The group Lamps'));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith('button.set',
+        expect.objectContaining({ gesture: 'on', op: 'toggle', group: 4 })));
+    // No second group was made for it.
+    expect(request.mock.calls.some((c: unknown[]) => c[0] === 'group.put')).toBe(false);
+  });
+
+  it("does not offer a bound remote a group, nor the key's own hidden one", () => {
+    show({
+      button: button({ seen: ['on'], bound_to: 0x0100 }),
+      groups: [
+        { id: 4, name: 'Lamps', room: null, icon: null, visible: true, members: [0x0100, 0x0101] },
+        { id: 7, name: '', room: null, icon: null, visible: false, members: [0x0100, 0x0101] },
+      ],
+    });
+    fireEvent.click(screen.getByLabelText('the top button'));
+    expect(screen.queryByLabelText('The group Lamps')).toBeNull();
+  });
+
+  it("leaves a key's own hidden group out of the list", () => {
+    // It has no name to show, and it exists only because some key already points at it.
+    show({
+      button: button({ seen: ['on'] }),
+      groups: [{ id: 7, name: '', room: null, icon: null, visible: false, members: [0x0100, 0x0101] }],
+    });
+    fireEvent.click(screen.getByLabelText('the top button'));
+    expect(screen.queryByText(/\(group\)/)).toBeNull();
+  });
+
   it('does not offer several devices to a bound remote', () => {
     show({ button: button({ seen: ['on'], bound_to: 0x0100 }) });
     fireEvent.click(screen.getByLabelText('the top button'));
     expect(screen.queryByText(/several devices/i)).toBeNull();
+  });
+});
+
+describe('binding a remote straight to a group', () => {
+  const lamps = { id: 4, name: 'Lamps', room: 'Office', icon: 'lamp', visible: true, members: [0x0100, 0x0101] };
+
+  it('offers the group beside the devices and binds the remote to it', () => {
+    const request = vi.fn().mockResolvedValue({ ok: true });
+    show({ button: button({ seen: ['on'] }), groups: [lamps], request });
+    fireEvent.click(screen.getByText(/connect it straight to a device or a group/i));
+    fireEvent.click(screen.getByText('Lamps (group)'));
+    expect(request).toHaveBeenCalledWith('button.bind', { entity: 0x0102, group: 4 });
+  });
+
+  it('says what a remote bound to a group does, and lets it go again', () => {
+    // The hub reports a group binding as bound_to null plus the group's id: a client that
+    // does not know about them shows "not bound" instead of a device 65533.
+    const request = vi.fn().mockResolvedValue({ ok: true });
+    show({ button: button({ seen: ['on'], bound_group: 4 }), groups: [lamps], request });
+    expect(screen.getByText('Switches Lamps itself')).toBeTruthy();
+    expect(screen.getByText(/talks to Lamps directly/i)).toBeTruthy();
+    fireEvent.click(screen.getByText(/disconnect it from Lamps/i));
+    expect(request).toHaveBeenCalledWith('button.unbind', { entity: 0x0102 });
+  });
+
+  it('does not offer a group the radio could not reach', () => {
+    // A group whose members are not all switchable devices of this remote's own chip: the
+    // Zigbee coordinator cannot bind a remote to a Matter lamp, and a binding the radio
+    // cannot make leaves the remote doing nothing at all.
+    const elsewhere = { ...lamps, id: 5, name: 'Mixed', members: [0x0100, 0x0300] };
+    const hidden = { ...lamps, id: 6, name: '', visible: false };
+    show({ button: button({ seen: ['on'] }), groups: [elsewhere, hidden] });
+    fireEvent.click(screen.getByText(/connect it straight to a device/i));
+    expect(screen.queryByText(/Mixed/)).toBeNull();
+    expect(screen.queryByText(/\(group\)/)).toBeNull();
   });
 });

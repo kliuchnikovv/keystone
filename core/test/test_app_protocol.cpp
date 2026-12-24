@@ -759,7 +759,7 @@ TEST_CASE("a key that switches a group is written as a group, not as a device") 
 TEST_CASE("a group is written with its members") {
   core::GroupTable<4, 4> t;
   const std::uint16_t members[] = {0x0100, 0x0101};
-  const int slot = t.put(0, "Lamps", true, "Office", members, 2);
+  const int slot = t.put(0, "Lamps", true, "Office", members, 2, "lamp");
   REQUIRE(slot >= 0);
 
   char buf[512];
@@ -769,6 +769,7 @@ TEST_CASE("a group is written with its members") {
   CHECK(j.find("\"id\":1") != std::string::npos);
   CHECK(j.find("\"name\":\"Lamps\"") != std::string::npos);
   CHECK(j.find("\"room\":\"Office\"") != std::string::npos);
+  CHECK(j.find("\"icon\":\"lamp\"") != std::string::npos);
   CHECK(j.find("\"visible\":true") != std::string::npos);
   CHECK(j.find("\"members\":[256,257]") != std::string::npos);
 
@@ -784,6 +785,8 @@ TEST_CASE("a group is written with its members") {
   CHECK(h.find("\"visible\":false") != std::string::npos);
   CHECK(h.find("\"name\":\"\"") != std::string::npos);
   CHECK(h.find("\"room\":null") != std::string::npos);
+  // Nobody has said what that group is: the key is there, empty, like the room's.
+  CHECK(h.find("\"icon\":null") != std::string::npos);
 }
 
 TEST_CASE("the snapshot carries the groups") {

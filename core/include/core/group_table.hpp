@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "core/endian.hpp"
+#include "core/entity_icons.hpp"
 
 namespace core {
 
@@ -30,18 +31,26 @@ template <std::size_t MaxGroups = 16, std::size_t MaxMembers = 8>
 class GroupTable {
  public:
   static constexpr std::uint16_t kMagic = 0x4752;  // 'GR'
-  static constexpr std::uint8_t kVersion = 1;
+  // v2 added the icon. A v1 blob still loads (the groups keep the general group glyph): the
+  // alternative is a hub that forgets every group the first time it runs this firmware.
+  static constexpr std::uint8_t kVersion = 2;
+  static constexpr std::uint8_t kVersionNoIcon = 1;
   static constexpr std::size_t kHeaderSize = 6;  // magic u16, version u8, last id u8, count u16
   // 31 = the 30 bytes a name a person types may take (15 code points, which in Cyrillic is 30
   // bytes) plus the NUL. app_requests' valid_entity_name is the rule; a smaller cap here would
   // refuse a name the hub tells the person it allows.
   static constexpr std::size_t kNameCap = 31;    // NUL-padded on the wire
   static constexpr std::size_t kRoomCap = 31;
+  // What the group is: the same purpose slug a device carries (core/entity_icons.hpp), so the
+  // app draws "the lamps" with a lamp and need learn no second vocabulary.
+  static constexpr std::size_t kIconCap = kMaxIconSlugBytes + 1;
   static constexpr std::size_t kMaxGroups = MaxGroups;
   static constexpr std::size_t kMaxMembers = MaxMembers;
-  // id u8, visible u8, name, room, count u8, members u16 LE — fixed width, so a truncated blob
-  // is caught by its length alone.
-  static constexpr std::size_t kEntryWire = 1 + 1 + kNameCap + kRoomCap + 1 + MaxMembers * 2;
+  // id u8, visible u8, name, room, icon, count u8, members u16 LE — fixed width, so a truncated
+  // blob is caught by its length alone. The icon sits after the room, where v1 had the count.
+  static constexpr std::size_t kEntryWire =
+      1 + 1 + kNameCap + kRoomCap + kIconCap + 1 + MaxMembers * 2;
+  static constexpr std::size_t kEntryWireV1 = 1 + 1 + kNameCap + kRoomCap + 1 + MaxMembers * 2;
 
   struct Group {
     bool active = false;
@@ -49,6 +58,7 @@ class GroupTable {
     bool visible = true;
     char name[kNameCap] = {};
     char room[kRoomCap] = {};
+    char icon[kIconCap] = {};
     std::uint8_t count = 0;
     std::uint16_t members[MaxMembers] = {};
   };
@@ -57,7 +67,7 @@ class GroupTable {
    *  slot, or -1 when the name or room does not fit, a visible group has no name, the member
    *  list is empty or too long, `id` names no group, or the table is full. */
   int put(std::uint8_t id, const char* name, bool visible, const char* room,
-          const std::uint16_t* members, std::size_t n) noexcept {
+          const std::uint16_t* members, std::size_t n, const char* icon = nullptr) noexcept {
     if (members == nullptr || n == 0 || n > MaxMembers) return -1;
     for (std::size_t i = 0; i < n; ++i) {
       if (members[i] == 0) return -1;
@@ -71,6 +81,9 @@ class GroupTable {
     if (visible && name_len == 0) return -1;
     const std::size_t room_len = room == nullptr ? 0 : std::strlen(room);
     if (room_len >= kRoomCap) return -1;
+    const std::size_t icon_len = icon == nullptr ? 0 : std::strlen(icon);
+    if (icon_len >= kIconCap) return -1;
+    if (icon_len > 0 && !valid_icon_slug(icon)) return -1;
 
     int slot = -1;
     if (id != 0) {
@@ -94,6 +107,7 @@ class GroupTable {
     g.visible = visible;
     if (name_len > 0) std::memcpy(g.name, name, name_len);
     if (room_len > 0) std::memcpy(g.room, room, room_len);
+    if (icon_len > 0) std::memcpy(g.icon, icon, icon_len);
     g.count = static_cast<std::uint8_t>(n);
     for (std::size_t i = 0; i < n; ++i) g.members[i] = members[i];
     return slot;
@@ -189,9 +203,10 @@ class GroupTable {
       p[off + 1] = g.visible ? 1u : 0u;
       std::memcpy(p + off + 2, g.name, std::strlen(g.name));
       std::memcpy(p + off + 2 + kNameCap, g.room, std::strlen(g.room));
-      p[off + 2 + kNameCap + kRoomCap] = g.count;
+      std::memcpy(p + off + 2 + kNameCap + kRoomCap, g.icon, std::strlen(g.icon));
+      p[off + 2 + kNameCap + kRoomCap + kIconCap] = g.count;
       for (std::size_t i = 0; i < g.count; ++i) {
-        detail::put_u16_le(p + off + 3 + kNameCap + kRoomCap + i * 2, g.members[i]);
+        detail::put_u16_le(p + off + 3 + kNameCap + kRoomCap + kIconCap + i * 2, g.members[i]);
       }
       off += kEntryWire;
     }
@@ -204,37 +219,46 @@ class GroupTable {
   bool load(const void* in, std::size_t len) noexcept {
     if (in == nullptr || len < kHeaderSize) return false;
     const auto* p = static_cast<const std::uint8_t*>(in);
-    if (detail::get_u16_le(p) != kMagic || p[2] != kVersion) return false;
+    if (detail::get_u16_le(p) != kMagic) return false;
+    const bool has_icon = p[2] == kVersion;
+    if (!has_icon && p[2] != kVersionNoIcon) return false;
+    // A v1 entry is the same shape without the icon field, so one set of offsets with the
+    // icon's width set to zero reads both.
+    const std::size_t icon_cap = has_icon ? kIconCap : 0;
+    const std::size_t entry = has_icon ? kEntryWire : kEntryWireV1;
     const std::size_t n = detail::get_u16_le(p + 4);
-    if (n > MaxGroups || len < kHeaderSize + n * kEntryWire) return false;
+    if (n > MaxGroups || len < kHeaderSize + n * entry) return false;
 
     // Two passes over the buffer, not one pass into a staging array: all-or-nothing means
     // nothing may be written until the whole blob has been judged, and a table of this width
     // would be ~1.3 KB of stack in a task whose own stack is 8 KB.
-    for (std::size_t i = 0, off = kHeaderSize; i < n; ++i, off += kEntryWire) {
+    for (std::size_t i = 0, off = kHeaderSize; i < n; ++i, off += entry) {
       const std::uint8_t id = p[off];
       if (id == 0) return false;
       for (std::size_t k = 0; k < i; ++k) {
-        if (p[kHeaderSize + k * kEntryWire] == id) return false;
+        if (p[kHeaderSize + k * entry] == id) return false;
       }
       if (p[off + 1] > 1) return false;
       if (p[off + 2 + kNameCap - 1] != 0 || p[off + 2 + kNameCap + kRoomCap - 1] != 0) {
         return false;  // not NUL-terminated within its field
       }
+      if (has_icon && p[off + 2 + kNameCap + kRoomCap + kIconCap - 1] != 0) return false;
       if (p[off + 1] != 0 && p[off + 2] == '\0') return false;  // a visible group needs a name
-      const std::size_t count = p[off + 2 + kNameCap + kRoomCap];
+      const std::size_t count = p[off + 2 + kNameCap + kRoomCap + icon_cap];
       if (count == 0 || count > MaxMembers) return false;
       for (std::size_t m = 0; m < count; ++m) {
-        const std::uint16_t member = detail::get_u16_le(p + off + 3 + kNameCap + kRoomCap + m * 2);
+        const std::size_t at = off + 3 + kNameCap + kRoomCap + icon_cap + m * 2;
+        const std::uint16_t member = detail::get_u16_le(p + at);
         if (member == 0) return false;
         for (std::size_t k = 0; k < m; ++k) {
-          if (detail::get_u16_le(p + off + 3 + kNameCap + kRoomCap + k * 2) == member) return false;
+          const std::size_t other = off + 3 + kNameCap + kRoomCap + icon_cap + k * 2;
+          if (detail::get_u16_le(p + other) == member) return false;
         }
       }
     }
 
     clear();
-    for (std::size_t i = 0, off = kHeaderSize; i < n; ++i, off += kEntryWire) {
+    for (std::size_t i = 0, off = kHeaderSize; i < n; ++i, off += entry) {
       Group& g = items_[i];
       g = Group{};
       g.active = true;
@@ -242,9 +266,10 @@ class GroupTable {
       g.visible = p[off + 1] != 0;
       std::memcpy(g.name, p + off + 2, kNameCap);
       std::memcpy(g.room, p + off + 2 + kNameCap, kRoomCap);
-      g.count = p[off + 2 + kNameCap + kRoomCap];
+      if (has_icon) std::memcpy(g.icon, p + off + 2 + kNameCap + kRoomCap, kIconCap);
+      g.count = p[off + 2 + kNameCap + kRoomCap + icon_cap];
       for (std::size_t m = 0; m < g.count; ++m) {
-        g.members[m] = detail::get_u16_le(p + off + 3 + kNameCap + kRoomCap + m * 2);
+        g.members[m] = detail::get_u16_le(p + off + 3 + kNameCap + kRoomCap + icon_cap + m * 2);
       }
     }
     last_id_ = p[3];

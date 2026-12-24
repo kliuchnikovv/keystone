@@ -368,3 +368,74 @@ TEST_CASE("ButtonMap forgets the keys that switched a group that is gone") {
   // The key that switches a device is untouched.
   CHECK(b->gestures[static_cast<std::size_t>(core::Gesture::Off)].op == core::Op::Toggle);
 }
+
+TEST_CASE("a remote can be bound straight to a group, and the binding is not a device") {
+  Map m;
+  REQUIRE(m.bind_group(0x0100, 4) == Map::Err::Ok);
+  CHECK(m.is_bound(0x0100));
+  CHECK(m.bound_group(0x0100) == 4);
+  // A group is not one device: the remote belongs in the room, not in a device's menu.
+  CHECK(m.sole_target(0x0100) == 0);
+  CHECK(m.uses_group(4));
+  // Binding it to a device afterwards leaves no group behind.
+  REQUIRE(m.bind(0x0100, 0x0101) == Map::Err::Ok);
+  CHECK(m.bound_group(0x0100) == 0);
+  CHECK_FALSE(m.uses_group(4));
+  CHECK(m.sole_target(0x0100) == 0x0101);
+  // And back to a group, then loose.
+  REQUIRE(m.bind_group(0x0100, 4) == Map::Err::Ok);
+  m.unbind(0x0100);
+  CHECK_FALSE(m.is_bound(0x0100));
+  CHECK(m.bound_group(0x0100) == 0);
+  CHECK(m.bind_group(0x0100, 0) == Map::Err::NoButton);  // there is no group 0
+}
+
+TEST_CASE("a group that is gone takes the keys bound straight to it with it") {
+  Map m;
+  REQUIRE(m.bind_group(0x0100, 6) == Map::Err::Ok);
+  REQUIRE(m.bind(0x0101, 0x0200) == Map::Err::Ok);
+  CHECK(m.forget_group(6));
+  CHECK_FALSE(m.is_bound(0x0100));
+  CHECK(m.bound_group(0x0100) == 0);
+  CHECK(m.is_bound(0x0101));  // the one bound to a device is untouched
+}
+
+TEST_CASE("a group binding survives save and load, and an older table still loads") {
+  Map m;
+  m.note_seen(0x0100, hubproto::attr::ButtonEvent::On);
+  REQUIRE(m.bind_group(0x0100, 9) == Map::Err::Ok);
+  REQUIRE(m.bind(0x0101, 0x0200) == Map::Err::Ok);
+  std::uint8_t buf[Map::kHeaderSize + 4 * Map::kButtonWire] = {};
+  const std::size_t n = m.save(buf, sizeof(buf));
+  REQUIRE(n > 0);
+  Map back;
+  REQUIRE(back.load(buf, n));
+  CHECK(back.bound_group(0x0100) == 9);
+  CHECK(back.is_bound(0x0100));
+  CHECK(back.sole_target(0x0101) == 0x0200);
+
+  // A table written by the hub before groups could be bound: one button, bound to a device,
+  // and no group byte. It has to come back bound — the lamp it switches must keep switching.
+  std::uint8_t v1[Map::kHeaderSize + Map::kButtonWireV1] = {};
+  v1[0] = static_cast<std::uint8_t>(Map::kMagic & 0xFF);
+  v1[1] = static_cast<std::uint8_t>(Map::kMagic >> 8);
+  v1[2] = Map::kVersionNoGroup;
+  v1[4] = 1;
+  v1[Map::kHeaderSize] = 0x00;      // entity 0x0100
+  v1[Map::kHeaderSize + 1] = 0x01;
+  v1[Map::kHeaderSize + 4] = 0x00;  // bound to 0x0200
+  v1[Map::kHeaderSize + 5] = 0x02;
+  Map old;
+  REQUIRE(old.load(v1, sizeof(v1)));
+  CHECK(old.sole_target(0x0100) == 0x0200);
+  CHECK(old.bound_group(0x0100) == 0);
+
+  // Half a group binding is refused: a key that switches a group nobody named is worse than
+  // an error, because the app would say it works.
+  std::uint8_t half[Map::kHeaderSize + 4 * Map::kButtonWire] = {};
+  const std::size_t written = m.save(half, sizeof(half));
+  REQUIRE(written > 0);
+  half[Map::kHeaderSize + 6] = 0;  // the group id, gone; bound_to still says "a group"
+  Map broken;
+  CHECK_FALSE(broken.load(half, written));
+}

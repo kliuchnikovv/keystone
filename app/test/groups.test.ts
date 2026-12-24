@@ -16,7 +16,7 @@ function sw(id: number, on: boolean | null, room = 'Office'): Entity {
 }
 
 function group(over: Partial<Group> = {}): Group {
-  return { id: 3, name: 'Lamps', room: 'Office', visible: true, members: [0x0100, 0x0101], ...over };
+  return { id: 3, name: 'Lamps', room: 'Office', icon: null, visible: true, members: [0x0100, 0x0101], ...over };
 }
 
 describe('what a group is doing', () => {
@@ -85,7 +85,7 @@ describe('a device that is inside a group', () => {
 
 describe('a key that switches a group', () => {
   const remote: Button = {
-    entity: 0x0104, seen: ['on'], bound_to: null, bind_pending: false,
+    entity: 0x0104, seen: ['on'], bound_to: null, bound_group: null, bind_pending: false,
     gestures: [{ gesture: 'on', op: 'toggle', group: 3 }],
   };
 
@@ -122,6 +122,25 @@ describe('the request that saves a group', () => {
   });
 });
 
+describe('what a group is', () => {
+  it('draws the purpose the person chose, and the group mark when there is none', async () => {
+    const { groupIcon } = await import('../src/model/groups');
+    expect(groupIcon(group({ icon: 'lamp' }))).toBe('lamp');
+    expect(groupIcon(group())).toBe('group');
+    // A slug this build has no picture for must not reach Glyph as a name it cannot draw.
+    expect(groupIcon(group({ icon: 'teleporter' }))).toBe('group');
+  });
+
+  it('only sends the icon when the draft says something about it', async () => {
+    const { groupPutRequest } = await import('../src/model/groups');
+    const base = { id: 3, name: 'Lamps', members: [0x0100] };
+    // Silence keeps what the hub has: renaming a group must not take its picture away.
+    expect('icon' in groupPutRequest(base)).toBe(false);
+    expect(groupPutRequest({ ...base, icon: 'lamp' }).icon).toBe('lamp');
+    expect(groupPutRequest({ ...base, icon: null }).icon).toBeNull();
+  });
+});
+
 describe('the cache', () => {
   it('keeps the groups, so a room still reads right before the hub answers', async () => {
     const { decodeCache, encodeCache } = await import('../src/protocol/cache');
@@ -129,6 +148,13 @@ describe('the cache', () => {
     const raw = encodeCache({ ...initialState, groups: [group()] }, 'wss://hub/ws', 1000);
     const back = decodeCache(raw);
     expect(back?.groups).toEqual([group()]);
+  });
+
+  it('keeps what the group is', async () => {
+    const { decodeCache, encodeCache } = await import('../src/protocol/cache');
+    const { initialState } = await import('../src/protocol/store');
+    const raw = encodeCache({ ...initialState, groups: [group({ icon: 'lamp' })] }, 'wss://hub/ws', 1000);
+    expect(decodeCache(raw)?.groups[0]?.icon).toBe('lamp');
   });
 
   it('drops a group that makes no sense instead of losing the rest', async () => {

@@ -389,7 +389,15 @@ constexpr std::uint32_t kBindWaitMs = 120'000;
 struct PendingBind {
   bool used = false;
   std::uint16_t button = 0;  // the remote
-  std::uint16_t target = 0;  // the device it should drive
+  std::uint16_t target = 0;  // the device it should drive, or kBindGroupTarget for a group
+  // A binding to a whole group: every member gets its own entry in the remote's binding
+  // table. The radio can also carry one binding to a group *address*, which would be one
+  // radio message per press instead of several — but this SDK's ZDO bind takes only the
+  // 64-bit address mode ("Other address mode will support later"), so a group address cannot
+  // be asked for yet. A handful of unicast bindings is what a remote's table is for.
+  std::uint8_t group = 0;    // the hub's group id, when this is a group binding
+  std::uint8_t members = 0;
+  std::uint16_t member[hubproto::kBindGroupMaxMembers] = {};
   bool bind = true;          // bind, or undo one
   std::uint16_t seq = 0;     // the brain's seq, to echo in CmdAck
   std::uint32_t since_ms = 0;
@@ -1011,18 +1019,41 @@ void on_uart_message(void* /*ctx*/, const hubproto::Header& h,
     case hubproto::MsgType::Bind: {
       hubproto::BindOp op{};
       std::uint16_t target_id = 0;
-      if (!hubproto::decode_bind(payload, len, op, target_id)) {
+      std::uint8_t group_id = 0;
+      std::uint16_t members[hubproto::kBindGroupMaxMembers] = {};
+      std::size_t member_count = 0;
+      const bool to_group = hubproto::bind_is_group(payload, len);
+      if (to_group) {
+        if (!hubproto::decode_bind_group(payload, len, op, group_id, members, member_count)) {
+          send_ack(h, h.entity_id, hubproto::CmdAckStatus::Unsupported);
+          break;
+        }
+        target_id = hubproto::kBindGroupTarget;
+      } else if (!hubproto::decode_bind(payload, len, op, target_id)) {
         send_ack(h, h.entity_id, hubproto::CmdAckStatus::Unsupported);
         break;
       }
       ZbEntity* remote = find_by_entity(h.entity_id);
-      ZbEntity* target = find_by_entity(target_id);
+      ZbEntity* target = to_group ? remote : find_by_entity(target_id);
       if (remote == nullptr || target == nullptr) {
         ESP_LOGW(kTag, "bind: %s 0x%04x is not a device of mine",
                  remote == nullptr ? "remote" : "target",
                  static_cast<unsigned>(remote == nullptr ? h.entity_id : target_id));
         send_ack(h, h.entity_id, hubproto::CmdAckStatus::Unreachable);
         break;
+      }
+      // Every member has to be a device of mine: half a group is worse than none, because
+      // the person is told the key switches the group and one lamp quietly stays out of it.
+      if (to_group) {
+        for (std::size_t i = 0; i < member_count; ++i) {
+          if (find_by_entity(members[i]) != nullptr) continue;
+          ESP_LOGW(kTag, "bind: group member 0x%04x is not a device of mine",
+                   static_cast<unsigned>(members[i]));
+          send_ack(h, h.entity_id, hubproto::CmdAckStatus::Unreachable);
+          member_count = 0;
+          break;
+        }
+        if (member_count == 0) break;
       }
       // Keyed by the pair, not by the remote: moving a remote from one device to another is
       // an unbind of the old pair followed by a bind of the new one, and both have to survive
@@ -1043,6 +1074,9 @@ void on_uart_message(void* /*ctx*/, const hubproto::Header& h,
         // device whose id happened to be left in the slot before.
         slot->button = h.entity_id;
         slot->target = target_id;
+        slot->group = group_id;
+        slot->members = static_cast<std::uint8_t>(to_group ? member_count : 0);
+        for (std::size_t i = 0; i < member_count; ++i) slot->member[i] = members[i];
         slot->bind = doing_bind;
         slot->seq = h.seq;
         slot->since_ms = now_ms();
@@ -1054,9 +1088,17 @@ void on_uart_message(void* /*ctx*/, const hubproto::Header& h,
         send_ack(h, h.entity_id, hubproto::CmdAckStatus::Unreachable);
         break;
       }
-      ESP_LOGI(kTag, "queued: %s remote 0x%04x %s device 0x%04x — waiting for it to wake up",
-               doing_bind ? "bind" : "unbind", static_cast<unsigned>(h.entity_id),
-               doing_bind ? "to" : "from", static_cast<unsigned>(target_id));
+      if (to_group) {
+        ESP_LOGI(kTag, "queued: %s remote 0x%04x %s group %u (%u device(s)) — waiting for it "
+                       "to wake up",
+                 doing_bind ? "bind" : "unbind", static_cast<unsigned>(h.entity_id),
+                 doing_bind ? "to" : "from", static_cast<unsigned>(group_id),
+                 static_cast<unsigned>(member_count));
+      } else {
+        ESP_LOGI(kTag, "queued: %s remote 0x%04x %s device 0x%04x — waiting for it to wake up",
+                 doing_bind ? "bind" : "unbind", static_cast<unsigned>(h.entity_id),
+                 doing_bind ? "to" : "from", static_cast<unsigned>(target_id));
+      }
       break;
     }
     case hubproto::MsgType::Command: {
@@ -1109,6 +1151,90 @@ void bind_cluster(const ZbEntity& s, std::uint16_t cluster_id,
     esp_zb_zdo_device_unbind_req(&bind, nullptr, nullptr);
   } else {
     esp_zb_zdo_device_bind_req(&bind, nullptr, nullptr);
+  }
+}
+
+// ---- binding a remote to a whole group ------------------------------------------------
+//
+// One binding entry per member makes the remote send one unicast command per lamp, each with
+// its own acknowledgement and retries: the lamps switch a second or several apart, and one
+// that needs a route discovery may not switch at all. A *group* binding is one radio message
+// for all of them, so they act together — which is what a person pressing one key expects.
+//
+// Two steps, both of them the radio's own machinery: every member joins a Zigbee group (the
+// Groups cluster, which every mains On/Off device carries), and the remote gets a single
+// binding to that group's address.
+constexpr std::uint16_t kZbGroupBase = 0x4B00;  // 'K': our group ids live well clear of 0
+std::uint16_t zb_group_addr(std::uint8_t gid) {
+  return static_cast<std::uint16_t>(kZbGroupBase | gid);
+}
+
+void member_group(const ZbEntity& m, std::uint16_t group_addr, bool add) {
+  esp_zb_zcl_groups_add_group_cmd_t cmd{};
+  cmd.zcl_basic_cmd.dst_addr_u.addr_short = m.short_addr;
+  cmd.zcl_basic_cmd.dst_endpoint = m.endpoint;
+  cmd.zcl_basic_cmd.src_endpoint = kCoordEndpoint;
+  cmd.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+  cmd.group_id = group_addr;
+  if (add) {
+    esp_zb_zcl_groups_add_group_cmd_req(&cmd);
+  } else {
+    esp_zb_zcl_groups_remove_group_cmd_req(&cmd);
+  }
+}
+
+// Bind (or unbind) a cluster of the remote to a group address instead of one device.
+void bind_cluster_to_group(const ZbEntity& remote, std::uint16_t cluster_id,
+                           std::uint16_t group_addr, bool unbind,
+                           esp_zb_zdo_bind_callback_t cb, void* ctx) {
+  esp_zb_zdo_bind_req_param_t bind{};
+  std::memcpy(bind.src_address, remote.ieee, sizeof(esp_zb_ieee_addr_t));
+  bind.src_endp = remote.endpoint;
+  bind.cluster_id = cluster_id;
+  bind.dst_addr_mode = ESP_ZB_ZDO_BIND_DST_ADDR_MODE_16_BIT_GROUP;
+  bind.dst_address_u.addr_short = group_addr;
+  bind.req_dst_addr = remote.short_addr;
+  if (unbind) {
+    esp_zb_zdo_device_unbind_req(&bind, cb, ctx);
+  } else {
+    esp_zb_zdo_device_bind_req(&bind, cb, ctx);
+  }
+}
+
+// What a group bind was asked to do, kept so the answer can be judged — and so the old way
+// can still be used if this SDK turns out not to carry a group address after all (its own
+// header says the ZDO bind "ONLY supports 64 bit extended address's address mode").
+struct GroupBindAttempt {
+  bool busy = false;
+  std::uint16_t remote = 0;
+  std::uint8_t gid = 0;
+  std::uint8_t count = 0;
+  std::uint16_t member[hubproto::kBindGroupMaxMembers] = {};
+};
+GroupBindAttempt g_group_bind;
+
+void apply_bind(const ZbEntity& remote, const ZbEntity& target, bool bind);
+
+void group_bind_answer(esp_zb_zdp_status_t status, void* /*ctx*/) {
+  if (!g_group_bind.busy) return;
+  const GroupBindAttempt a = g_group_bind;
+  g_group_bind.busy = false;
+  if (status == ESP_ZB_ZDP_STATUS_SUCCESS) {
+    ESP_LOGI(kTag, "remote 0x%04x now switches group %u in one message (group 0x%04x)",
+             static_cast<unsigned>(a.remote), static_cast<unsigned>(a.gid),
+             static_cast<unsigned>(zb_group_addr(a.gid)));
+    return;
+  }
+  // The group address was refused. Fall back to what certainly works: one binding per
+  // member. The lamps will switch a moment apart, which is worse, but they will switch.
+  ESP_LOGW(kTag, "remote 0x%04x: the radio refused a group binding (zdo status %d) — "
+                 "falling back to one binding per device",
+           static_cast<unsigned>(a.remote), static_cast<int>(status));
+  ZbEntity* r = find_by_entity(a.remote);
+  if (r == nullptr) return;
+  for (std::uint8_t i = 0; i < a.count; ++i) {
+    ZbEntity* m = find_by_entity(a.member[i]);
+    if (m != nullptr) apply_bind(*r, *m, true);
   }
 }
 
@@ -1843,6 +1969,40 @@ bool raw_command_cb(std::uint8_t bufid) {
     portEXIT_CRITICAL(&g_bind_mux);
     if (!pb.used) break;
 
+    if (pb.target == hubproto::kBindGroupTarget) {
+      const std::uint16_t addr = zb_group_addr(pb.group);
+      std::uint8_t done_n = 0;
+      for (std::uint8_t i = 0; i < pb.members; ++i) {
+        ZbEntity* m = find_by_entity(pb.member[i]);
+        if (m == nullptr) continue;  // left the network; the hub drops it from the group too
+        member_group(*m, addr, pb.bind);
+        // Any unicast binding to this member from an earlier attempt has to go, or one press
+        // would reach the lamp twice — once by the group, once by the old entry — and a
+        // "toggle" key would cancel itself out.
+        apply_bind(*e, *m, false);
+        ++done_n;
+      }
+      if (done_n == 0) {
+        send_ack_seq(pb.button, pb.seq, hubproto::CmdAckStatus::Unreachable);
+        continue;
+      }
+      g_group_bind = GroupBindAttempt{};
+      if (pb.bind) {
+        g_group_bind.busy = true;
+        g_group_bind.remote = pb.button;
+        g_group_bind.gid = pb.group;
+        g_group_bind.count = pb.members;
+        for (std::uint8_t i = 0; i < pb.members; ++i) g_group_bind.member[i] = pb.member[i];
+      }
+      bind_cluster_to_group(*e, zcl::cluster::kOnOff, addr, !pb.bind,
+                            pb.bind ? &group_bind_answer : nullptr, nullptr);
+      ESP_LOGI(kTag, "%s remote 0x%04x %s group %u (0x%04x), %u device(s) in it",
+               pb.bind ? "bound" : "unbound", static_cast<unsigned>(pb.button),
+               pb.bind ? "to" : "from", static_cast<unsigned>(pb.group),
+               static_cast<unsigned>(addr), static_cast<unsigned>(done_n));
+      send_ack_seq(pb.button, pb.seq, hubproto::CmdAckStatus::Ok);
+      continue;
+    }
     ZbEntity* target = find_by_entity(pb.target);
     if (target != nullptr) {
       apply_bind(*e, *target, pb.bind);

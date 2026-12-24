@@ -102,7 +102,7 @@ describe('the grid', () => {
 
 describe('a remote in the grid', () => {
   const remote = (over: Partial<Button> = {}): Button => ({
-    entity: 0x0102, seen: ['on'], bound_to: null, bind_pending: false, gestures: [], ...over,
+    entity: 0x0102, seen: ['on'], bound_to: null, bound_group: null, bind_pending: false, gestures: [], ...over,
   });
   const remoteEntity: Entity = {
     id: 0x0102, chip: 1, device: 'button', name: 'Remote', room: null,
@@ -144,7 +144,7 @@ describe('a remote whose keys are only partly in use', () => {
     attrs: [{ id: 0x60, name: 'event', vt: 'u8', flags: ['r'], value: 0 }],
   };
   const remote = (gestures: Button['gestures']): Button => ({
-    entity: 0x0102, seen: ['on', 'off'], bound_to: null, bind_pending: false, gestures,
+    entity: 0x0102, seen: ['on', 'off'], bound_to: null, bound_group: null, bind_pending: false, gestures,
   });
   const at = (gesture: GestureName, target: number) =>
     ({ gesture, op: 'toggle' as const, target });

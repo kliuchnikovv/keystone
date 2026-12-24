@@ -669,6 +669,57 @@ bool decode_bind(const std::uint8_t* in, std::size_t len, BindOp& op,
   return true;
 }
 
+EncodeResult encode_bind_group(BindOp op, std::uint8_t group, const std::uint16_t* members,
+                               std::size_t count, std::uint8_t* out, std::size_t cap) noexcept {
+  if (out == nullptr || members == nullptr) return {false, 0};
+  if (op != BindOp::Bind && op != BindOp::Unbind) return {false, 0};
+  if (group == 0 || count == 0 || count > kBindGroupMaxMembers) return {false, 0};
+  const std::size_t need = kBindGroupHeader + count * 2;
+  if (cap < need) return {false, 0};
+  for (std::size_t i = 0; i < count; ++i) {
+    if (members[i] == 0) return {false, 0};
+  }
+  out[0] = static_cast<std::uint8_t>(op);
+  out[1] = static_cast<std::uint8_t>(kBindGroupTarget & 0xFF);
+  out[2] = static_cast<std::uint8_t>((kBindGroupTarget >> 8) & 0xFF);
+  out[3] = group;
+  out[4] = static_cast<std::uint8_t>(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    out[kBindGroupHeader + i * 2] = static_cast<std::uint8_t>(members[i] & 0xFF);
+    out[kBindGroupHeader + i * 2 + 1] = static_cast<std::uint8_t>((members[i] >> 8) & 0xFF);
+  }
+  return {true, need};
+}
+
+bool bind_is_group(const std::uint8_t* in, std::size_t len) noexcept {
+  if (in == nullptr || len < kBindGroupHeader) return false;
+  return static_cast<std::uint16_t>(in[1] | (in[2] << 8)) == kBindGroupTarget;
+}
+
+bool decode_bind_group(const std::uint8_t* in, std::size_t len, BindOp& op, std::uint8_t& group,
+                       std::uint16_t* members, std::size_t& count) noexcept {
+  if (in == nullptr || members == nullptr || len < kBindGroupHeader) return false;
+  if (in[0] != static_cast<std::uint8_t>(BindOp::Bind) &&
+      in[0] != static_cast<std::uint8_t>(BindOp::Unbind)) {
+    return false;
+  }
+  if (static_cast<std::uint16_t>(in[1] | (in[2] << 8)) != kBindGroupTarget) return false;
+  const std::uint8_t g = in[3];
+  const std::size_t n = in[4];
+  if (g == 0 || n == 0 || n > kBindGroupMaxMembers) return false;
+  if (len != kBindGroupHeader + n * 2) return false;
+  for (std::size_t i = 0; i < n; ++i) {
+    const auto m = static_cast<std::uint16_t>(in[kBindGroupHeader + i * 2] |
+                                              (in[kBindGroupHeader + i * 2 + 1] << 8));
+    if (m == 0) return false;
+    members[i] = m;
+  }
+  op = static_cast<BindOp>(in[0]);
+  group = g;
+  count = n;
+  return true;
+}
+
 // ---- MatterShare / MatterShareCode ------------------------------------------
 
 EncodeResult encode_matter_share(std::uint16_t seconds, std::uint32_t req_id,

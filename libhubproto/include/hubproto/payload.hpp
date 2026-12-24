@@ -550,13 +550,40 @@ bool decode_identify(const std::uint8_t* in, std::size_t len,
 // The remote is header.entity_id (as Identify does); the payload says what to do
 // and to which device. Entity 0 is refused in both directions: there is no
 // device 0, and "stop being bound" is BindOp::Unbind, not a bind to nothing.
+//
+// A remote can also be bound to a *group* of devices, which is the same promise for a room
+// full of lamps: one key, every lamp, no hub in the path. The radio does that with a group
+// address, so the payload carries both the group's id (the hub's, 1..255 — the chip derives
+// the radio's group address from it) and the members, because the coordinator does not know
+// what a group is: it has to put each member in the radio's group before the remote's
+// binding can reach them, and take them out again when the binding goes.
+//
+// Two shapes, told apart by length:
+//   a device: op u8 | target u16 LE                                      (3 bytes)
+//   a group:  op u8 | 0xFFFD u16 LE | group u8 | count u8 | members u16 LE[count]
+// 0xFFFD (core::kGroupTarget) is the reserved "this is a group" target; it is not an entity,
+// so no device binding can be mistaken for a group one.
 enum class BindOp : std::uint8_t { Bind = 0, Unbind = 1 };
 inline constexpr std::size_t kBindSize = 3;  // op u8, target_entity u16 LE
+inline constexpr std::uint16_t kBindGroupTarget = 0xFFFD;
+inline constexpr std::size_t kBindGroupHeader = 5;  // op u8, 0xFFFD u16 LE, group u8, count u8
+inline constexpr std::size_t kBindGroupMaxMembers = 8;
+inline constexpr std::size_t kBindGroupMaxSize = kBindGroupHeader + kBindGroupMaxMembers * 2;
 
 EncodeResult encode_bind(BindOp op, std::uint16_t target, std::uint8_t* out,
                          std::size_t cap) noexcept;
 bool decode_bind(const std::uint8_t* in, std::size_t len, BindOp& op,
                  std::uint16_t& target) noexcept;
+
+/** The group shape. `members` must hold 1..8 entity ids, none of them 0. */
+EncodeResult encode_bind_group(BindOp op, std::uint8_t group, const std::uint16_t* members,
+                               std::size_t count, std::uint8_t* out, std::size_t cap) noexcept;
+/** Reads the group shape. `members` must have room for `kBindGroupMaxMembers`. False when the
+ *  payload is the device shape or malformed — call `decode_bind` for the device shape. */
+bool decode_bind_group(const std::uint8_t* in, std::size_t len, BindOp& op, std::uint8_t& group,
+                       std::uint16_t* members, std::size_t& count) noexcept;
+/** True when this payload is a group binding (so the caller knows which decoder to use). */
+bool bind_is_group(const std::uint8_t* in, std::size_t len) noexcept;
 
 // ---- MatterShare / MatterShareCode ------------------------------------------
 // Open a commissioning window so another controller (Apple Home, Google Home, …)

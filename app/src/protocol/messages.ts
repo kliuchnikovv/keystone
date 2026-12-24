@@ -114,6 +114,9 @@ export interface Button {
   entity: number;
   seen: GestureName[];
   bound_to: number | null;
+  /** Bound straight to a whole group instead of one device: the radio switches every member,
+   *  so one key still works with the hub down. Null unless the remote is bound to a group. */
+  bound_group: number | null;
   /** The hub has told the chip to bind and the chip is waiting for the remote to wake up. */
   bind_pending: boolean;
   gestures: ButtonGesture[];
@@ -126,6 +129,8 @@ export interface Group {
   id: number;
   name: string;
   room: string | null;
+  /** What the group is — the same purpose slug a device carries, or null when nobody said. */
+  icon?: string | null;
   visible: boolean;
   members: number[];
 }

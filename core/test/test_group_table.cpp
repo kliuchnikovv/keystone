@@ -242,7 +242,7 @@ TEST_CASE("GroupTable load rejects a bad blob and leaves the table empty") {
   refused(bad, len);
 
   std::memcpy(bad, buf, len);
-  bad[Table::kHeaderSize + 2 + Table::kNameCap + Table::kRoomCap] = 99;  // count > MaxMembers
+  bad[Table::kHeaderSize + 2 + Table::kNameCap + Table::kRoomCap + Table::kIconCap] = 99;  // count > MaxMembers
   refused(bad, len);
 
   std::memcpy(bad, buf, len);
@@ -256,6 +256,85 @@ TEST_CASE("GroupTable load rejects a bad blob and leaves the table empty") {
   bad[2] = 99;
   CHECK_FALSE(t.load(bad, len));
   CHECK(t.active_count() == 1);
+}
+
+TEST_CASE("GroupTable keeps what the group is, and refuses a slug it could not give back") {
+  Table t;
+  std::uint16_t m[] = {0x0100, 0x0101};
+  REQUIRE(t.put(0, "Lamps", true, "Office", m, 2, "lamp") >= 0);
+  const auto* g = t.get(0);
+  REQUIRE(g != nullptr);
+  CHECK(std::strcmp(g->icon, "lamp") == 0);
+
+  // The same rule the devices' icons follow: a slug that needs quoting anywhere is refused here,
+  // not stored and handed back as something the app cannot draw.
+  CHECK(t.put(0, "Bad", true, "", m, 2, "Lamp") < 0);
+  CHECK(t.put(0, "Bad", true, "", m, 2, "christmas tree") < 0);
+  CHECK(t.put(0, "Bad", true, "", m, 2, "washing-machine-x") < 0);
+  CHECK(t.active_count() == 1);
+
+  // Nothing said is "no picture", not an error: a group made before anyone chose one.
+  REQUIRE(t.put(0, "Plain", true, "", m, 2) >= 0);
+  CHECK(t.get(1)->icon[0] == '\0');
+}
+
+TEST_CASE("GroupTable carries the icon through save and load") {
+  Table t;
+  std::uint16_t m[] = {0x0100};
+  REQUIRE(t.put(0, "Lamps", true, "Office", m, 1, "lamp") >= 0);
+  REQUIRE(t.put(0, "Tree", true, "Hall", m, 1, "christmas-tree") >= 0);
+
+  std::uint8_t buf[Table::kHeaderSize + 16 * Table::kEntryWire];
+  const std::size_t len = t.save(buf, sizeof(buf));
+  REQUIRE(len > 0);
+
+  Table back;
+  REQUIRE(back.load(buf, len));
+  REQUIRE(back.active_count() == 2);
+  CHECK(std::strcmp(back.get(0)->icon, "lamp") == 0);
+  CHECK(std::strcmp(back.get(1)->icon, "christmas-tree") == 0);
+}
+
+TEST_CASE("GroupTable still loads a blob written before groups had an icon") {
+  // Hand-built v1 blob: the same entry without the icon field. A hub that updates must keep the
+  // groups it had — losing them would also break the remote keys that point at their ids.
+  constexpr std::size_t kEntry = Table::kEntryWireV1;
+  std::uint8_t buf[Table::kHeaderSize + 2 * kEntry] = {};
+  buf[0] = 0x52;  // 'GR', little-endian
+  buf[1] = 0x47;
+  buf[2] = Table::kVersionNoIcon;
+  buf[3] = 7;  // the last id handed out
+  buf[4] = 1;  // one group
+  std::size_t off = Table::kHeaderSize;
+  buf[off] = 7;
+  buf[off + 1] = 1;  // visible
+  std::memcpy(buf + off + 2, "Lamps", 5);
+  std::memcpy(buf + off + 2 + Table::kNameCap, "Office", 6);
+  buf[off + 2 + Table::kNameCap + Table::kRoomCap] = 1;  // one member
+  buf[off + 3 + Table::kNameCap + Table::kRoomCap] = 0x00;
+  buf[off + 4 + Table::kNameCap + Table::kRoomCap] = 0x01;  // 0x0100
+
+  Table t;
+  REQUIRE(t.load(buf, Table::kHeaderSize + kEntry));
+  REQUIRE(t.active_count() == 1);
+  const auto* g = t.get(0);
+  REQUIRE(g != nullptr);
+  CHECK(g->id == 7);
+  CHECK(std::strcmp(g->name, "Lamps") == 0);
+  CHECK(std::strcmp(g->room, "Office") == 0);
+  CHECK(g->count == 1);
+  CHECK(g->members[0] == 0x0100);
+  CHECK(g->icon[0] == '\0');  // nobody had chosen one yet
+
+  // And it is written back in the new shape, icon and all.
+  std::uint16_t m[] = {0x0100};
+  REQUIRE(t.put(7, "Lamps", true, "Office", m, 1, "lamp") >= 0);
+  std::uint8_t out[Table::kHeaderSize + 16 * Table::kEntryWire];
+  const std::size_t len = t.save(out, sizeof(out));
+  REQUIRE(len == Table::kHeaderSize + Table::kEntryWire);
+  Table back;
+  REQUIRE(back.load(out, len));
+  CHECK(std::strcmp(back.get(0)->icon, "lamp") == 0);
 }
 
 // ---- which way a group goes, and who hears about it ------------------------------------------

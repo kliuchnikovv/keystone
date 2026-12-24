@@ -28,10 +28,10 @@ function sw(id: number, name: string, on: boolean): Entity {
 const lamps = [sw(0x0100, 'Table', true), sw(0x0101, 'Floor', false), sw(0x0102, 'Shelf', false)];
 
 function group(over: Partial<Group> = {}): Group {
-  return { id: 3, name: 'Lamps', room: 'Office', visible: true, members: [0x0100, 0x0101], ...over };
+  return { id: 3, name: 'Lamps', room: 'Office', icon: null, visible: true, members: [0x0100, 0x0101], ...over };
 }
 
-function show(groups: Group[], over: Record<string, unknown> = {}) {
+function show(groups: Group[], over: Record<string, unknown> = {}, openNewGroup = false) {
   const request = vi.fn().mockResolvedValue({ ok: true });
   const send = vi.fn().mockResolvedValue(undefined);
   const commands = {
@@ -39,7 +39,12 @@ function show(groups: Group[], over: Record<string, unknown> = {}) {
     tone: 'good' as const, notify: vi.fn(), dismiss: vi.fn(), ...over,
   };
   const home = { ...initialState, status: 'ready' as const, entities: lamps, groups };
-  return { ...render(<DevicesScreen home={home} commands={commands} onFindDevices={() => {}} />), request, send, commands };
+  return {
+    ...render(
+      <DevicesScreen home={home} commands={commands} onFindDevices={() => {}} openNewGroup={openNewGroup} />,
+    ),
+    request, send, commands,
+  };
 }
 
 afterEach(() => {
@@ -75,6 +80,34 @@ describe('a group in the room', () => {
     expect(send).toHaveBeenCalledWith(0x0100, 0x01, false);
   });
 
+  it('opens a member from inside the group, so its own sheet is reachable', async () => {
+    // A device that joined a group left the room's grid: without this the only thing left to
+    // do with it was switch it — no brightness, no rename, no removing it from the hub.
+    show([group()]);
+    await longPress(screen.getByLabelText('Group Lamps'));
+    fireEvent.click(await screen.findByLabelText('Open Table'));
+    // The group's sheet steps aside and the device's own is in front.
+    expect(await screen.findByLabelText('Rename Table')).toBeTruthy();
+    expect(screen.queryByLabelText('Delete group')).toBeNull();
+  });
+
+  it('says what the group is, and the tile draws it', async () => {
+    const { request } = show([group()]);
+    await longPress(screen.getByLabelText('Group Lamps'));
+    fireEvent.click(await screen.findByLabelText('Say what Lamps is'));
+    fireEvent.click(await screen.findByLabelText('Lamp'));
+    // The whole group goes back with the icon; the hub keeps the id, so keys still work.
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith('group.put', {
+        id: 3, visible: true, name: 'Lamps', room: 'Office', members: [0x0100, 0x0101], icon: 'lamp',
+      }));
+  });
+
+  it('draws the group with the purpose the hub reports', () => {
+    show([group({ icon: 'lamp' })]);
+    expect(screen.getByLabelText('Group Lamps')).toBeTruthy();
+  });
+
   it("says why a group a remote uses cannot be deleted, in the hub's words", async () => {
     const request = vi.fn().mockResolvedValue(null);
     const notify = vi.fn();
@@ -88,9 +121,9 @@ describe('a group in the room', () => {
     await waitFor(() => expect(screen.getByLabelText('Group Lamps')).toBeTruthy());
   });
 
-  it('makes a group from the plus on the devices screen', async () => {
-    const { request } = show([]);
-    fireEvent.click(screen.getByLabelText('New group'));
+  it('makes a group when the plus menu asks for one', async () => {
+    // The «+» menu is where a group is made; the devices screen only opens the sheet.
+    const { request } = show([], {}, true);
     fireEvent.click(await screen.findByLabelText('Add Table to the group'));
     fireEvent.click(screen.getByLabelText('Add Floor to the group'));
     fireEvent.change(screen.getByLabelText('Group name'), { target: { value: 'Lamps' } });

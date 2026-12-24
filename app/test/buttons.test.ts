@@ -8,7 +8,7 @@ import { deviceShape, gridItems } from '../src/model/grid';
 import type { Entity, Scene } from '../src/protocol/messages';
 
 function remote(over: Partial<Button> = {}): Button {
-  return { entity: 0x0102, seen: [], bound_to: null, bind_pending: false, gestures: [], ...over };
+  return { entity: 0x0102, seen: [], bound_to: null, bound_group: null, bind_pending: false, gestures: [], ...over };
 }
 
 const plug: Entity = {

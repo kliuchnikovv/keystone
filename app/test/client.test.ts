@@ -581,6 +581,57 @@ describe('management requests', () => {
   });
 });
 
+describe('a group over the wire', () => {
+  it('carries what it is, keeps it through a rename, and lets null clear it', async () => {
+    // The same rule the hub follows (core/app_requests.hpp, group_put): silence keeps the
+    // icon, null takes it off, and a slug the hub could not hand back is refused.
+    const a = client();
+    const b = client();
+    a.connect();
+    b.connect();
+    await Promise.all([ready(a), ready(b)]);
+    const made = await a.req('group.put', { name: 'Lamps', visible: true, members: [0x0100], icon: 'lamp' });
+    const id = (made as { index: number }).index;
+    const iconAt = (c: HubClient) => c.getSnapshot().groups.find((g) => g.id === id)?.icon ?? null;
+    await until(() => iconAt(b) === 'lamp', 'the icon reaches the other client');
+
+    await a.req('group.put', { id, name: 'Lights', visible: true, members: [0x0100] });
+    await until(() => b.getSnapshot().groups.find((g) => g.id === id)?.name === 'Lights', 'renamed');
+    expect(iconAt(b)).toBe('lamp');
+
+    await a.req('group.put', { id, name: 'Lights', visible: true, members: [0x0100], icon: null });
+    await until(() => iconAt(b) === null, 'the icon is cleared');
+
+    for (const icon of ['Lamp', 'tea kettle', 'washing-machine-x', '-lamp']) {
+      await expect(a.req('group.put', { id, name: 'Lights', visible: true, members: [0x0100], icon }))
+        .rejects.toMatchObject({ code: 'bad_args' });
+    }
+    await a.req('group.del', { id });
+  });
+
+  it("gives a remote's key a group that already exists", async () => {
+    // The key stores the group's id; the hub has to take `group` where a device would go.
+    const remote = 0x0110;
+    hub.simulateJoin(remote, 'remote1', 'button');
+    const a = client();
+    a.connect();
+    await ready(a);
+    hub.press(remote, 5);  // the hub only knows a remote's keys once it has heard one
+    await until(() => a.getSnapshot().buttons.some((b) => b.entity === remote), 'the remote is known');
+    const made = await a.req('group.put', { name: 'Lamps', visible: true, members: [0x0100, 0x0101] });
+    const id = (made as { index: number }).index;
+    await a.req('button.set', { entity: remote, gesture: 'double', op: 'toggle', group: id });
+    await until(
+      () => a.getSnapshot().buttons.some((b) => b.entity === remote &&
+        b.gestures.some((g) => g.gesture === 'double' && g.group === id)),
+      'the key switches the group');
+    await expect(a.req('button.set', { entity: remote, gesture: 'double', op: 'toggle', group: 250 }))
+      .rejects.toMatchObject({ code: 'not_found' });
+    await a.req('button.clear', { entity: remote, gesture: 'double' });
+    await a.req('group.del', { id });
+  });
+});
+
 describe('a connection that went silent', () => {
   it('is dropped and re-made when nothing arrives for staleAfterMs, though the socket never closed', async () => {
     let freeze = false;
@@ -880,5 +931,33 @@ describe('the cached state', () => {
     expect(c.isHandedOver).toBe(false);
     c.handOver();
     expect(c.isHandedOver).toBe(true);
+  });
+});
+
+describe('a remote bound straight to a group', () => {
+  it('binds, is reported as a group binding, and goes again', async () => {
+    const a = client();
+    a.connect();
+    await ready(a);
+    const remote = 0x0111;
+    hub.simulateJoin(remote, 'remote2', 'button');
+    hub.press(remote, 5);
+    await until(() => a.getSnapshot().buttons.some((b) => b.entity === remote), 'the remote is known');
+    const made = await a.req('group.put', { name: 'Lamps', visible: true, members: [0x0100, 0x0101] });
+    const id = (made as { index: number }).index;
+
+    await a.req('button.bind', { entity: remote, group: id });
+    await until(() => a.getSnapshot().buttons.find((b) => b.entity === remote)?.bound_group === id,
+      'bound to the group');
+    // bound_to stays null: the group is no device, and a client that does not know about
+    // group bindings must not go looking for one.
+    expect(a.getSnapshot().buttons.find((b) => b.entity === remote)?.bound_to).toBeNull();
+    // The group may not be deleted while a key is bound to it: ids are handed out again.
+    await expect(a.req('group.del', { id })).rejects.toMatchObject({ code: 'bad_args' });
+
+    await a.req('button.unbind', { entity: remote });
+    await until(() => a.getSnapshot().buttons.find((b) => b.entity === remote)?.bound_group === null,
+      'loose again');
+    await a.req('group.del', { id });
   });
 });
