@@ -93,6 +93,7 @@ export function defaultEntities(): Entity[] {
       id: DEVICE_FIRST_ENTITY,
       name: 'plug1',
       room: null,
+      icon: null,
       chip: 1,
       device: 'switch',
       attrs: [
@@ -105,6 +106,7 @@ export function defaultEntities(): Entity[] {
       id: DEVICE_FIRST_ENTITY + 1,
       name: 'lamp',
       room: null,
+      icon: null,
       chip: 1,
       device: 'light',
       attrs: [
@@ -116,6 +118,7 @@ export function defaultEntities(): Entity[] {
       id: DEVICE_FIRST_ENTITY + 2,
       name: null,
       room: null,
+      icon: null,
       chip: 1,
       device: 'occupancy',
       attrs: [attr(0x50, 'occupied', 'bool', ['r', 'rep'], false)],
@@ -124,6 +127,7 @@ export function defaultEntities(): Entity[] {
       id: DEVICE_FIRST_ENTITY + 3,
       name: 'Climate',
       room: 'Bedroom',
+      icon: null,
       chip: 1,
       device: 'sensor',
       attrs: [
@@ -279,7 +283,7 @@ export class MockHub {
   /** A device joining while the network is open: it appears in every client's list. */
   simulateJoin(id: number, name: string | null = null): void {
     this.entities.push({
-      id, name, room: null, chip: 1, device: 'switch',
+      id, name, room: null, icon: null, chip: 1, device: 'switch',
       attrs: [attr(0x01, 'on_off', 'bool', ['r', 'w', 'rep'], false)],
     });
     this.resync();
@@ -476,6 +480,7 @@ export class MockHub {
         id: 0x0200 + i,
         name: null,
         room: null,
+        icon: null,
         chip: 1,
         device: 'switch',
         attrs: [attr(0x01, 'on_off', 'bool', ['r', 'w', 'rep'], false)],
@@ -564,6 +569,29 @@ export class MockHub {
         const e = this.entities.find((x) => x.id === args.entity);
         if (!e) return no('not_found', 'entity');
         e.room = null;
+        this.broadcast({ type: 'entity', op: 'add', entity: e });
+        return ok();
+      }
+      case 'icon.set': {
+        if (typeof args.entity !== 'number') return no('bad_args', 'entity');
+        const e = this.entities.find((x) => x.id === args.entity);
+        if (!e) return no('not_found', 'entity');
+        if (typeof args.icon !== 'string') return no('bad_args', 'icon');
+        // The hub's rule (core/entity_icons.hpp::valid_icon_slug): a-z first, then
+        // a-z 0-9 and '-', no trailing dash, at most 15 bytes. The hub stores a slug
+        // it has never heard of as it came — the picture is the app's business.
+        if (!/^[a-z][a-z0-9-]{0,14}$/.test(args.icon) || args.icon.endsWith('-')) {
+          return no('bad_args', 'icon: up to 15 characters, a-z 0-9 and -');
+        }
+        e.icon = args.icon;
+        this.broadcast({ type: 'entity', op: 'add', entity: e });
+        return ok();
+      }
+      case 'icon.clear': {
+        if (typeof args.entity !== 'number') return no('bad_args', 'entity');
+        const e = this.entities.find((x) => x.id === args.entity);
+        if (!e) return no('not_found', 'entity');
+        e.icon = null;
         this.broadcast({ type: 'entity', op: 'add', entity: e });
         return ok();
       }
@@ -774,6 +802,7 @@ export class MockHub {
             id: entity,
             name,
             room: null,
+            icon: null,
             chip: 0xfe,
             device: 'phone',
             attrs: [attr(0x52, 'home', 'bool', ['r', 'rep'], home)],

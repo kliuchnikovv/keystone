@@ -10,9 +10,9 @@ import { attrLabel, formatValue } from '../model/format';
 import {
   attrOf,
   colorAttr,
-  deviceIcon,
   deviceLabel,
   deviceTitle,
+  entityIcon,
   isKnownOff,
   isPowered,
   meterAttrs,
@@ -29,6 +29,8 @@ import { Button, ErrorText, Input } from './controls';
 import { ColorSheet } from './ColorSheet';
 import { FirmwareUpdatePanel, OtaProgress } from './FirmwareUpdatePanel';
 import { Glyph } from './Glyph';
+import { PurposePicker } from './PurposePicker';
+import { purposeLabel } from '../model/purposes';
 import { Sheet, SheetRow } from './Sheet';
 import { Slider } from './Slider';
 import { useTheme } from './theme';
@@ -47,6 +49,9 @@ export interface DeviceSheetProps {
   onSetRoom?(room: string | null): Promise<boolean>;
   /** The rooms the picker offers: the ones in the home, and the ones a name can name. */
   roomOptions?: string[];
+  /** Say what the device is for ("kettle"), or go back to the icon of its type (null).
+   * Resolves true when the hub accepted. */
+  onSetPurpose?(slug: string | null): Promise<boolean>;
   /** Zigbee devices only: blink the device so it can be found / take it off the network. */
   onIdentify?(): Promise<boolean>;
   /** Zigbee devices only: push a vendor firmware file to the device. Resolves true when the hub accepted it. */
@@ -73,6 +78,7 @@ export function DeviceSheet({
   onRename,
   onSetRoom,
   roomOptions,
+  onSetPurpose,
   onIdentify,
   onStartUpdate,
   ota,
@@ -84,6 +90,7 @@ export function DeviceSheet({
   const t = useTheme();
   const [renaming, setRenaming] = useState(false);
   const [changingRoom, setChangingRoom] = useState(false);
+  const [changingPurpose, setChangingPurpose] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [confirmingRemove, setConfirmingRemove] = useState(false);
   const sw = primarySwitch(entity);
@@ -127,7 +134,7 @@ export function DeviceSheet({
           onPress={() => send(sw.id, !powered)}
           style={[styles.toggle, { borderColor: t.border, backgroundColor: t.fill, opacity: reachable ? 1 : 0.5 }]}
         >
-          <Glyph name={deviceIcon(entity.device)} size={20} color={powered ? t.accent : t.muted} filled={powered} />
+          <Glyph name={entityIcon(entity)} size={20} color={powered ? t.accent : t.muted} filled={powered} />
           <Text style={[styles.toggleText, { color: t.text }]}>{powered ? 'Turn off' : 'Turn on'}</Text>
           {isPending(sw.id) && <ActivityIndicator size="small" color={t.accent} />}
         </Pressable>
@@ -242,6 +249,21 @@ export function DeviceSheet({
         </View>
       )}
 
+      {changingPurpose && onSetPurpose !== undefined && (
+        <PurposePicker
+          current={entity.icon ?? null}
+          typeLabel={deviceLabel(entity.device)}
+          onCancel={() => setChangingPurpose(false)}
+          onPick={async (slug) => {
+            const ok = await onSetPurpose(slug);
+            if (ok) {
+              notify?.(slug === null ? 'Back to the icon of its type' : `Now a ${purposeLabel(slug).toLowerCase()}`);
+            }
+            return ok;
+          }}
+        />
+      )}
+
       <View style={[styles.rows, { borderTopColor: t.border }]}>
         <SheetRow
           label="Rename"
@@ -256,7 +278,15 @@ export function DeviceSheet({
             glyph={<Glyph name="room" size={18} color={t.muted} />}
             onPress={() => setChangingRoom(true)}
           />
-        )}        {onIdentify ? (
+        )}        {onSetPurpose !== undefined && (
+          <SheetRow
+            label={entity.icon ? `What it is: ${purposeLabel(entity.icon)}` : 'Say what this is'}
+            a11y={entity.icon ? `Change what ${title} is (now ${purposeLabel(entity.icon)})` : `Say what ${title} is`}
+            glyph={<Glyph name={entityIcon(entity)} size={18} color={t.muted} />}
+            onPress={() => setChangingPurpose(true)}
+          />
+        )}
+        {onIdentify ? (
           <SheetRow
             label="Blink"
             a11y={`Identify ${title}`}
@@ -290,6 +320,7 @@ export function DeviceSheet({
               // still dismissing.
               setRenaming(false);
               setChangingRoom(false);
+              setChangingPurpose(false);
               setUpdating(false);
               setConfirmingRemove(true);
             }}

@@ -1097,6 +1097,7 @@ enum ReqKind { REQ_HOME, REQ_GET, REQ_SETONOFF, REQ_TIMER, REQ_TIMERS, REQ_CANCE
                REQ_TIME, REQ_TZ,
                REQ_NAME_SET, REQ_NAME_CLEAR, REQ_NAMES_LIST,
                REQ_ROOM_SET, REQ_ROOM_CLEAR, REQ_ROOMS_LIST,
+               REQ_ICON_SET, REQ_ICON_CLEAR, REQ_ICONS_LIST,
                REQ_RULE, REQ_DESIRED, REQ_SCENE, REQ_INJECT, REQ_DEV_OTA,
                REQ_PLUGIN };
 
@@ -1279,6 +1280,43 @@ void restore_rooms(core::EntityRegistry<>::Rooms& rooms) {
       if (rooms.load(buf, sz)) {
         ESP_LOGI(kTag, "restored %u room assignment(s) from NVS",
                  static_cast<unsigned>(rooms.size()));
+      }
+    }
+  }
+  nvs_close(h);
+}
+
+// The icons blob: what each device is *for* ("kettle"), id + a short slug. Its own
+// key — choosing an icon must not rewrite the names or the rooms.
+constexpr std::size_t kIconsBlobMax =
+    core::EntityRegistry<>::Icons::kHeaderSize +
+    core::EntityRegistry<>::Icons::kEntryWireSize * core::EntityRegistry<>::Icons::kMaxEntities;
+
+void persist_icons(const core::EntityRegistry<>::Icons& icons) {
+  nvs_handle_t h;
+  if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return;
+  static EXT_RAM_BSS_ATTR std::uint8_t buf[kIconsBlobMax];
+  std::size_t written = icons.save(buf, sizeof(buf));
+  if (written > 0) {
+    nvs_set_blob(h, "ent_icons", buf, written);
+    nvs_commit(h);
+  } else {
+    nvs_erase_key(h, "ent_icons");
+    nvs_commit(h);
+  }
+  nvs_close(h);
+}
+
+void restore_icons(core::EntityRegistry<>::Icons& icons) {
+  nvs_handle_t h;
+  if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return;
+  std::size_t sz = 0;
+  if (nvs_get_blob(h, "ent_icons", nullptr, &sz) == ESP_OK && sz <= kIconsBlobMax) {
+    static EXT_RAM_BSS_ATTR std::uint8_t buf[kIconsBlobMax];
+    if (nvs_get_blob(h, "ent_icons", buf, &sz) == ESP_OK) {
+      if (icons.load(buf, sz)) {
+        ESP_LOGI(kTag, "restored %u device icon(s) from NVS",
+                 static_cast<unsigned>(icons.size()));
       }
     }
   }
@@ -2908,6 +2946,45 @@ int cmd_room(int argc, char** argv) {
   return 1;
 }
 
+// icon <id_or_name> <slug> | icon clear <id_or_name> | icon   - what a device is for
+int cmd_icon(int argc, char** argv) {
+  if (argc < 2) {
+    char buf[640];
+    Req r{};
+    r.kind = REQ_ICONS_LIST;
+    r.out = buf;
+    r.out_cap = sizeof(buf);
+    printf(submit(r) ? "%s" : "timeout\n", buf);
+    return 0;
+  }
+  if (argc == 3 && std::strcmp(argv[1], "clear") == 0) {
+    char buf[128];
+    Req r{};
+    r.kind = REQ_ICON_CLEAR;
+    r.target = argv[2];
+    r.out = buf;
+    r.out_cap = sizeof(buf);
+    printf(submit(r) ? "%s" : "timeout\n", buf);
+    return 0;
+  }
+  if (argc == 3) {
+    char buf[128];
+    Req r{};
+    r.kind = REQ_ICON_SET;
+    r.target = argv[1];  // id_or_name
+    r.name = argv[2];    // the slug
+    r.out = buf;
+    r.out_cap = sizeof(buf);
+    printf(submit(r) ? "%s" : "timeout\n", buf);
+    return 0;
+  }
+  printf("usage:\n"
+         "  icon                       - list what the devices are for\n"
+         "  icon <id_or_name> <slug>   - say what a device is (kettle, garland, fan)\n"
+         "  icon clear <id_or_name>    - back to the icon of its type\n");
+  return 1;
+}
+
 // ota <chip> <url> <sha256> | ota status | ota abort. Not routed through the
 // request queue: OtaJob is self-contained and thread-safe.
 fw::OtaJob* g_ota = nullptr;
@@ -3229,6 +3306,7 @@ void start_console() {
   reg_cmd("rule", "rule [add|del] ... - persistent if-then rules (see `rule help`)", &cmd_rule);
   reg_cmd("name", "name [<id> <name> | clear <id_or_name>] - manage entity names", &cmd_name);
   reg_cmd("room", "room [<id> <room> | clear <id_or_name>] - where a device lives", &cmd_room);
+  reg_cmd("icon", "icon [<id_or_name> <slug> | clear <id_or_name>] - what a device is for", &cmd_icon);
   reg_cmd("relay", "relay [<secret> | <host> <secret> | clear] - remote access tunnel", &cmd_relay);
   reg_cmd("led", "led [on|off] - status LED (green=healthy, amber=degraded, red=offline)", &cmd_led);
 
@@ -3456,7 +3534,8 @@ struct AppSource {
     switch (s) {
       case core::app::Section::Entities:
         core::app::write_entity(w, *ents[i], reg.name_of(ents[i]->entity_id),
-                                reg.room_of(ents[i]->entity_id));
+                                reg.room_of(ents[i]->entity_id),
+                                reg.icon_of(ents[i]->entity_id));
         break;
       case core::app::Section::Chips:
         core::app::write_chip(w, app_chip_view(chips[i], reg, coord));
@@ -3508,6 +3587,8 @@ struct AppSource {
       if (name != nullptr) mix(name, std::strlen(name) + 1);
       const char* room = reg.room_of(e.entity_id);
       if (room != nullptr) mix(room, std::strlen(room) + 1);
+      const char* icon = reg.icon_of(e.entity_id);
+      if (icon != nullptr) mix(icon, std::strlen(icon) + 1);
     }
     char tmp[512];
     for (std::size_t i = 0; i < rules.rule_count(); ++i) {
@@ -3628,20 +3709,22 @@ void note_unpair(std::uint16_t entity, std::uint32_t now) {
   if (free_slot != nullptr) *free_slot = PendingUnpair{true, entity, now};
 }
 
-// The hub's own memory of a Matter device dies with it: the desired values, the name and
-// the room. The entity ids of the Matter pseudo-chip (0x03xx) are handed to the next node
+// The hub's own memory of a Matter device dies with it: the desired values, the name,
+// the room and the icon. The entity ids of the Matter pseudo-chip (0x03xx) are handed to the next node
 // that joins, so a stale entry would attach itself to a different device. (Zigbee names are
 // kept on purpose: a re-paired device gets its id back and should get its name back too.)
 void forget_matter_entities(const std::uint16_t* ids, std::size_t n) {
   if (ids == nullptr || n == 0) return;
   bool names_changed = false;
   bool rooms_changed = false;
+  bool icons_changed = false;
   {
     xSemaphoreTakeRecursive(g_rec_mu, portMAX_DELAY);
     for (std::size_t i = 0; i < n; ++i) {
       if (g_rec->desired().clear_entity(ids[i]) > 0) g_rec->note_dirty();
       if (g_reg->names().clear_name(ids[i])) names_changed = true;
       if (g_reg->rooms().clear_room(ids[i])) rooms_changed = true;
+      if (g_reg->icons().clear_icon(ids[i])) icons_changed = true;
       readings_forget(ids[i]);
     }
     xSemaphoreGiveRecursive(g_rec_mu);
@@ -3649,6 +3732,7 @@ void forget_matter_entities(const std::uint16_t* ids, std::size_t n) {
   persist_desired();
   if (names_changed) persist_names(g_reg->names());
   if (rooms_changed) persist_rooms(g_reg->rooms());
+  if (icons_changed) persist_icons(g_reg->icons());
 }
 
 
@@ -3798,7 +3882,8 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
           char b[512];
           core::JsonWriter w(b, sizeof(b));
           core::app::encode_entity_event(w, *ent, reg.name_of(static_cast<std::uint16_t>(renamed)),
-                                       reg.room_of(static_cast<std::uint16_t>(renamed)));
+                                       reg.room_of(static_cast<std::uint16_t>(renamed)),
+                                       reg.icon_of(static_cast<std::uint16_t>(renamed)));
           if (w.ok()) hub_broadcast(b, w.size());
         }
       }
@@ -3816,7 +3901,8 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
           char b[512];
           core::JsonWriter w(b, sizeof(b));
           core::app::encode_entity_event(w, *ent, reg.name_of(static_cast<std::uint16_t>(renamed)),
-                                       reg.room_of(static_cast<std::uint16_t>(renamed)));
+                                       reg.room_of(static_cast<std::uint16_t>(renamed)),
+                                       reg.icon_of(static_cast<std::uint16_t>(renamed)));
           if (w.ok()) hub_broadcast(b, w.size());
         }
       }
@@ -3832,7 +3918,8 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
           char b[512];
           core::JsonWriter w(b, sizeof(b));
           core::app::encode_entity_event(w, *ent, reg.name_of(static_cast<std::uint16_t>(eid)),
-                                       reg.room_of(static_cast<std::uint16_t>(eid)));
+                                       reg.room_of(static_cast<std::uint16_t>(eid)),
+                                       reg.icon_of(static_cast<std::uint16_t>(eid)));
           if (w.ok()) hub_broadcast(b, w.size());
         }
       }
@@ -3848,7 +3935,26 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
           char b[512];
           core::JsonWriter w(b, sizeof(b));
           core::app::encode_entity_event(w, *ent, reg.name_of(static_cast<std::uint16_t>(eid)),
-                                       reg.room_of(static_cast<std::uint16_t>(eid)));
+                                       reg.room_of(static_cast<std::uint16_t>(eid)),
+                                       reg.icon_of(static_cast<std::uint16_t>(eid)));
+          if (w.ok()) hub_broadcast(b, w.size());
+        }
+      }
+    }
+  } else if (!std::strcmp(op, "icon.set") || !std::strcmp(op, "icon.clear")) {
+    const bool setting = op[5] == 's';
+    o = setting ? icon_set(reg, reader, m.args) : icon_clear(reg, reader, m.args);
+    if (o.ok) {
+      persist_icons(reg.icons());
+      std::int64_t eid = 0;
+      if (reader.get_i64(reader.find(m.args, "entity"), eid) && eid >= 0 && eid <= 0xFFFF) {
+        const auto* ent = reg.find(static_cast<std::uint16_t>(eid));
+        if (ent != nullptr) {
+          char b[512];
+          core::JsonWriter w(b, sizeof(b));
+          core::app::encode_entity_event(w, *ent, reg.name_of(static_cast<std::uint16_t>(eid)),
+                                       reg.room_of(static_cast<std::uint16_t>(eid)),
+                                       reg.icon_of(static_cast<std::uint16_t>(eid)));
           if (w.ok()) hub_broadcast(b, w.size());
         }
       }
@@ -5154,6 +5260,7 @@ extern "C" void app_main(void) {
   static EXT_RAM_BSS_ATTR Registry reg;
   restore_names(reg.names());
   restore_rooms(reg.rooms());
+  restore_icons(reg.icons());
   // The phones that report where their owners are (core/presence.hpp). They are
   // entities right away, so a rule that points at one still points at something
   // before the phone has said anything — its presence is simply unknown until
@@ -6499,6 +6606,65 @@ extern "C" void app_main(void) {
               const std::size_t n = std::strlen(r->out);
               if (n < r->out_cap) std::snprintf(r->out + n, r->out_cap - n, ")\n");
             }
+          }
+          break;
+        }
+        case REQ_ICON_SET: {
+          std::uint16_t id = 0;
+          if (!reg.resolve(r->target, id)) {
+            std::snprintf(r->out, r->out_cap, "invalid target: %s\n", r->target);
+            break;
+          }
+          if (reg.find(id) == nullptr) {
+            std::snprintf(r->out, r->out_cap, "0x%04x: not found\n", static_cast<unsigned>(id));
+            break;
+          }
+          if (reg.set_icon(id, r->name)) {
+            persist_icons(reg.icons());
+            std::snprintf(r->out, r->out_cap, "0x%04x is a \"%s\"\n",
+                          static_cast<unsigned>(id), r->name);
+          } else {
+            std::snprintf(r->out, r->out_cap,
+                          "failed: a slug is up to 15 characters of a-z, 0-9 and -"
+                          " (or the table is full)\n");
+          }
+          break;
+        }
+        case REQ_ICON_CLEAR: {
+          std::uint16_t id = 0;
+          if (!reg.resolve(r->target, id)) {
+            std::snprintf(r->out, r->out_cap, "%s: not found\n", r->target);
+            break;
+          }
+          if (reg.clear_icon(id)) {
+            persist_icons(reg.icons());
+            std::snprintf(r->out, r->out_cap, "cleared the icon of 0x%04x\n",
+                          static_cast<unsigned>(id));
+          } else {
+            std::snprintf(r->out, r->out_cap, "0x%04x has no icon of its own\n",
+                          static_cast<unsigned>(id));
+          }
+          break;
+        }
+        case REQ_ICONS_LIST: {
+          const auto& icons = reg.icons();
+          if (icons.size() == 0) {
+            std::snprintf(r->out, r->out_cap, "no device icons yet\n");
+            break;
+          }
+          std::size_t off = 0;
+          off += static_cast<std::size_t>(std::snprintf(
+              r->out + off, r->out_cap - off, "%u device(s) with an icon:\n",
+              static_cast<unsigned>(icons.size())));
+          for (std::size_t i = 0; i < icons.size() && off < r->out_cap; ++i) {
+            std::uint16_t id = 0;
+            const char* icon = nullptr;
+            if (!icons.entry_at(i, id, icon)) break;
+            const char* name = reg.name_of(id);
+            off += static_cast<std::size_t>(std::snprintf(
+                r->out + off, r->out_cap - off, "  0x%04x -> %s%s%s%s\n",
+                static_cast<unsigned>(id), icon, name != nullptr ? " (" : "",
+                name != nullptr ? name : "", name != nullptr ? ")" : ""));
           }
           break;
         }

@@ -5,7 +5,7 @@ import {
   type AttrOption,
 } from '../model/automation';
 import { formatCountdown } from '../model/automation';
-import { attrOf, deviceIcon, deviceTitle, primarySwitch } from '../model/devices';
+import { attrOf, deviceTitle, entityIcon, primarySwitch } from '../model/devices';
 import type { Action, Days, Entity, Scene, Weekday } from '../protocol/messages';
 import { Button, Chip, ChipRow, ErrorText, Field, Input, Picker } from './controls';
 import { DurationWheel } from './DurationWheel';
@@ -345,7 +345,7 @@ export function SceneForm({ entities, busy, onSubmit, onCancel }: { entities: En
               style={[styles.sceneRow, { backgroundColor: t.card, borderColor: t.border }]}
             >
               <View style={[styles.sceneTile, { backgroundColor: on ? t.accent : t.fill }]}>
-                <Glyph name={deviceIcon(e.device)} size={18} color={on ? t.onAccent : t.muted} />
+                <Glyph name={entityIcon(e)} size={18} color={on ? t.onAccent : t.muted} />
               </View>
               <View style={styles.sceneText}>
                 <Text style={[styles.sceneName, { color: t.text }]} numberOfLines={1}>

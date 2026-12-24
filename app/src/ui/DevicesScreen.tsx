@@ -134,6 +134,13 @@ export function DevicesScreen({
             return ok;
           }}
           roomOptions={roomChoices(home.entities)}
+          onSetPurpose={async (slug) => {
+            // What the device is *for* lives in the hub next to its name and room,
+            // so every phone sees the same picture.
+            const ok =
+              (await commands.request(slug === null ? 'icon.clear' : 'icon.set', slug === null ? { entity: open.id } : { entity: open.id, icon: slug })) !== null;
+            return ok;
+          }}
           {...(canIdentifyDevice(home, open)
             ? {
                 onIdentify: async () => (await commands.request('identify', { entity: open.id })) !== null,

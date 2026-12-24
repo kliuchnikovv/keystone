@@ -87,7 +87,7 @@ a client must treat part 0 as "start over" at any time:
 ```jsonc
 { "type": "snapshot", "part": 0, "last": true,
   "entities": [
-    { "id": 256, "name": "plug1", "room": "Kitchen", "chip": 1, "device": "switch",
+    { "id": 256, "name": "plug1", "room": "Kitchen", "icon": "kettle", "chip": 1, "device": "switch",
       "attrs": [
         { "id": 1,  "name": "on_off",    "vt": "bool", "flags": ["r","w","rep"], "value": true },
         { "id": 19, "name": "power_w",   "vt": "u16",  "flags": ["r","rep"],     "value": 3 },
@@ -111,6 +111,14 @@ independent: a room is shared by as many devices as the person likes, it is not
 unique, and it is set by `room.set` (§5) — not by the name. A client that
 finds `room: null` may fall back to the room a name suggests (`kitchen_plug`),
 but the hub never does.
+
+`icon` is what the device is *for* — a smart socket is a socket to the radio, but
+to the person it is the kettle or the Christmas lights. It is a slug
+(`icon.set`, §5), `null` when the person never said, and the hub attaches **no
+meaning to it**: it stores whatever slug came and hands it back. Turning a slug
+into a picture and a word is the client's business, so the set can grow in the
+app alone — a client that does not know a slug draws the icon of `device`
+instead of drawing nothing.
 
 Incremental events (no `id`, pushed as they happen):
 
@@ -172,6 +180,7 @@ so they also update the desired state (reconciler).
 | op | args | notes |
 |---|---|---|
 | `name.set` / `name.clear` | `entity`, `name` | names `[a-z][a-z0-9_]{0,22}` (start with a letter, so never mistaken for a numeric id), unique; chips cannot be named |
+| `icon.set` / `icon.clear` | `entity`, `icon` | what the device is for: a slug of up to 15 bytes, `a-z` first and then `a-z 0-9 -`, no trailing dash (`bad_args` otherwise). The hub does not know what the slugs mean and accepts one it has never seen, so a newer app needs no firmware change; two devices may hold the same one. Kept in NVS next to the names and rooms, so it survives a reboot and a chip resync, and it is dropped only when the device is unpaired. Chips are not devices (`not_found`). `icon.clear` takes only `entity`, and clearing a device that had none is `ok` |
 | `room.set` / `room.clear` | `entity`, `room` | where the device lives: up to 15 characters, letters, digits, single spaces and a little punctuation (`- _ . , & ' ( )`), at least one letter, no space at either edge (`bad_args` names the field); the same room may be given to any number of devices, and a device keeps the room it was in when it is renamed. Kept in NVS, so it survives a reboot and a re-pairing. Chips are not devices, so they have no room (`not_found`) — a Matter device does, and it hangs off the pseudo-chip like any other. `room.clear` takes only `entity`; taking a device out of a room it was not in is `ok` |
 | `rule.add` | rule (§6) | `res.result.index`. `then` must be writable (`read_only` otherwise); `when` and `and` may be any attribute, a chip's telemetry included; values are checked against the attribute's type and range |
 | `rule.del` | `index` | later rules shift down |

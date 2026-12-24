@@ -1,14 +1,24 @@
 import Svg, { Path, Circle, Rect } from 'react-native-svg';
 import type { ReactNode } from 'react';
 
+import { APPLIANCE_GLYPHS, isApplianceGlyph, type ApplianceGlyph } from './applianceGlyphs';
+
 // Real icons: one component per device kind, tab and marker, drawn with the same
 // lucide geometry as the design mockups (24×24 grid, round caps, 2 px stroke).
-export type GlyphName =
+//
+// Beside these there are the appliance glyphs — what a socket is *for*, which the
+// person picks per device (applianceGlyphs.ts, generated from app/glyphs/*.svg).
+// They are drawn from a path table rather than written out here, because they come
+// from Tabler and from our own pen in the same geometry and there are forty of them.
+export type UiGlyphName =
   | 'light' | 'switch' | 'sensor' | 'occupancy' | 'contact' | 'cover' | 'lock' | 'climate' | 'button'
   | 'phone'
   | 'home' | 'automation' | 'hub' | 'history' | 'plus' | 'pencil' | 'chevron' | 'back' | 'play' | 'check'
   | 'bolt' | 'chip' | 'signal' | 'eye' | 'eyeOff' | 'battery' | 'humidity' | 'plug'
   | 'settings' | 'chevronRight' | 'trash' | 'wifi' | 'timer' | 'schedule' | 'rule' | 'scene' | 'room' | 'qr';
+
+export type { ApplianceGlyph };
+export type GlyphName = UiGlyphName | ApplianceGlyph;
 
 export interface GlyphProps {
   name: GlyphName;
@@ -52,6 +62,12 @@ export function Glyph({ name, size = 20, color, filled = false }: GlyphProps) {
 }
 
 function icon(name: GlyphName, c: Stroke, on: Solid): ReactNode {
+  // What a device is for: a path table, stroke only. These say "this socket is the
+  // kettle", and the tile behind them already says whether it is on, so they are not
+  // filled the way the device-type glyphs are.
+  if (isApplianceGlyph(name)) {
+    return APPLIANCE_GLYPHS[name].map((d, i) => <Path key={i} d={d} {...c} />);
+  }
   switch (name) {
     /* ---- devices ---- */
     case 'light':

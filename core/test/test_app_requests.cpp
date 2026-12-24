@@ -71,6 +71,8 @@ struct Home {
   Outcome name_clear(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::name_clear(reg, r, g); }); }
   Outcome room_set(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::room_set(reg, r, g); }); }
   Outcome room_clear(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::room_clear(reg, r, g); }); }
+  Outcome icon_set(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::icon_set(reg, r, g); }); }
+  Outcome icon_clear(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::icon_clear(reg, r, g); }); }
   Outcome rule_add(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::rule_add(reg, scenes, rules, r, g); }); }
   Outcome rule_del(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::rule_del(rules, r, g); }); }
   Outcome sched_add(const std::string& a, std::int32_t today = 0) { return call(a, [&](Reader& r, int g) { return core::app::schedule_add(reg, scenes, sched, r, g, today); }); }
@@ -209,6 +211,66 @@ TEST_CASE("room.set rejects bad rooms and unknown or chip entities") {
   CHECK(h.room_clear(R"({"entity":4660})").err == Err::NotFound);
   // A chip is a radio, not a device: it is not in a room either.
   CHECK(h.room_clear(R"({"entity":1})").err == Err::NotFound);
+}
+
+// ---- icons -----------------------------------------------------------------------------
+
+TEST_CASE("icon.set says what a device is for, icon.clear forgets it") {
+  Home h;
+  auto o = h.icon_set(R"({"entity":256,"icon":"kettle"})");
+  CHECK(o.ok);
+  CHECK(std::string(h.reg.icon_of(0x0100)) == "kettle");
+
+  // Two sockets may hold the same kind of thing.
+  CHECK(h.icon_set(R"({"entity":257,"icon":"kettle"})").ok);
+  CHECK(std::string(h.reg.icon_of(0x0101)) == "kettle");
+
+  // The person plugs something else in.
+  CHECK(h.icon_set(R"({"entity":256,"icon":"air-conditioner"})").ok);
+  CHECK(std::string(h.reg.icon_of(0x0100)) == "air-conditioner");
+
+  CHECK(h.icon_clear(R"({"entity":256})").ok);
+  CHECK(h.reg.icon_of(0x0100) == nullptr);
+  CHECK(std::string(h.reg.icon_of(0x0101)) == "kettle");
+}
+
+TEST_CASE("icon.set takes a slug the hub has never heard of") {
+  // The set of glyphs grows in the app, not in the firmware: an unknown slug is
+  // stored as it came and an older app falls back to the device type.
+  Home h;
+  CHECK(h.icon_set(R"({"entity":256,"icon":"sous-vide"})").ok);
+  CHECK(std::string(h.reg.icon_of(0x0100)) == "sous-vide");
+}
+
+TEST_CASE("icon.set rejects what is not a slug, and unknown or chip entities") {
+  Home h;
+  struct Case { const char* args; Err err; };
+  const Case bad[] = {
+      {R"({"entity":256,"icon":""})", Err::BadArgs},
+      {R"({"entity":256,"icon":"Kettle"})", Err::BadArgs},        // upper case
+      {R"({"entity":256,"icon":"tea kettle"})", Err::BadArgs},    // a space
+      {R"({"entity":256,"icon":"3d-printer"})", Err::BadArgs},    // starts with a digit
+      {R"({"entity":256,"icon":"kettle-"})", Err::BadArgs},       // trailing dash
+      {R"({"entity":256,"icon":"чайник"})", Err::BadArgs},        // not ASCII
+      {R"({"entity":256,"icon":"washing-machine-x"})", Err::BadArgs},  // too long
+      {R"({"entity":256,"icon":7})", Err::BadArgs},
+      {R"({"entity":256})", Err::BadArgs},
+      {R"({"icon":"kettle"})", Err::BadArgs},
+      {R"({"entity":99999,"icon":"kettle"})", Err::BadArgs},
+      {R"({"entity":4660,"icon":"kettle"})", Err::NotFound},
+      {R"({"entity":1,"icon":"kettle"})", Err::NotFound},   // chips are not devices
+  };
+  for (const auto& c : bad) {
+    CAPTURE(std::string(c.args));
+    const auto o = h.icon_set(c.args);
+    CHECK_FALSE(o.ok);
+    CHECK(o.err == c.err);
+  }
+  CHECK(h.reg.icon_of(0x0100) == nullptr);
+
+  // Clearing an entity the hub does not have is not found either.
+  CHECK(h.icon_clear(R"({"entity":4660})").err == Err::NotFound);
+  CHECK(h.icon_clear(R"({"entity":1})").err == Err::NotFound);
 }
 
 TEST_CASE("room.set puts a Matter device in a room") {

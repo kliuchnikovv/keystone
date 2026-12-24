@@ -369,6 +369,31 @@ if (process.argv.includes('--mutate')) {
       ];
       return JSON.stringify(got) === JSON.stringify(['bad_args', 'bad_args', 'bad_args', 'not_found', 'bad_args']) ? true : got.join(',');
     });
+    await check('icon.set says what a device is, the hub pushes it, icon.clear forgets it', async () => {
+      const origIcon = c.getSnapshot().entities.find((e) => e.id === ent)?.icon ?? null;
+      const iconOf = () => c.getSnapshot().entities.find((e) => e.id === ent)?.icon ?? null;
+      try {
+        await c.req('icon.set', { entity: ent, icon: 'kettle' });
+        if (!(await waitFor(() => iconOf() === 'kettle'))) return 'icon not pushed';
+        await c.req('icon.clear', { entity: ent });
+        return (await waitFor(() => iconOf() === null)) ? true : 'icon not cleared';
+      } finally {
+        if (origIcon !== null) await c.req('icon.set', { entity: ent, icon: origIcon });
+        await waitFor(() => iconOf() === origIcon);
+      }
+    });
+    await check('icon.set rejects what is not a slug, and unknown or chip entities', async () => {
+      const got = [
+        await code(c.req('icon.set', { entity: ent, icon: 'Kettle' })),
+        await code(c.req('icon.set', { entity: ent, icon: 'tea kettle' })),
+        await code(c.req('icon.set', { entity: ent, icon: 'washing-machine-x' })),
+        await code(c.req('icon.set', { entity: ent, icon: '' })),
+        await code(c.req('icon.set', { entity: 65000, icon: 'kettle' })),
+        await code(c.req('icon.set', { entity: ent })),
+      ];
+      const want = ['bad_args', 'bad_args', 'bad_args', 'bad_args', 'not_found', 'bad_args'];
+      return JSON.stringify(got) === JSON.stringify(want) ? true : got.join(',');
+    });
     await check('schedule.add returns its index, shows up for everyone, schedule.del removes it', async () => {
       const r = await c.req('schedule.add', { time: '03:33', days: 'weekdays', entity: ent, action: 'off' });
       const idx = r.index as number;

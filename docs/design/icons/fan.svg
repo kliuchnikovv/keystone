@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <!-- keystone, drawn by hand in the Tabler geometry -->
+  <path d="M12 9m-6.5 0a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0" />
+  <path d="M12 9C12.2 6.4 13.4 4.7 15 4.6C15.6 7 14 8.5 12 9z" />
+  <path d="M12 9C14.15 10.47 15.02 12.36 14.31 13.8C11.93 13.12 11.43 10.98 12 9z" />
+  <path d="M12 9C9.65 10.13 7.58 9.94 6.69 8.6C8.47 6.88 10.57 7.52 12 9z" />
+  <path d="M12 9m-1.1 0a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0 -2.2 0" />
+  <path d="M12 15.5v4" />
+  <path d="M9 21h6" />
+</svg>

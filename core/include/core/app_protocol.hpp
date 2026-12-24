@@ -794,7 +794,8 @@ inline void encode_device_ota(JsonWriter& w, std::uint16_t entity, const char* p
 
 // Attribute and entity objects. `Entity` is core::EntityT<N>.
 template <typename Entity>
-void write_entity(JsonWriter& w, const Entity& e, const char* name, const char* room = nullptr) noexcept {
+void write_entity(JsonWriter& w, const Entity& e, const char* name, const char* room = nullptr,
+                  const char* icon = nullptr) noexcept {
   w.begin_object().kv("id", static_cast<std::int64_t>(e.entity_id));
   w.key("name");
   if (name != nullptr) w.str(name);
@@ -803,6 +804,11 @@ void write_entity(JsonWriter& w, const Entity& e, const char* name, const char* 
   // falls back to the room its name suggests.
   w.key("room");
   if (room != nullptr) w.str(room);
+  else w.null();
+  // What the device is for ("kettle", "garland"), or null when the person never
+  // said. The app draws its icon from this and falls back to the device type.
+  w.key("icon");
+  if (icon != nullptr) w.str(icon);
   else w.null();
   w.kv("chip", static_cast<std::int64_t>(e.chip_id)).kv("device", device_name(e.device_type));
   w.key("attrs").begin_array();
@@ -830,9 +836,10 @@ void write_entity(JsonWriter& w, const Entity& e, const char* name, const char* 
 }
 
 template <typename Entity>
-void encode_entity_event(JsonWriter& w, const Entity& e, const char* name, const char* room = nullptr) noexcept {
+void encode_entity_event(JsonWriter& w, const Entity& e, const char* name, const char* room = nullptr,
+                         const char* icon = nullptr) noexcept {
   w.begin_object().kv("type", "entity").kv("op", "add").key("entity");
-  write_entity(w, e, name, room);
+  write_entity(w, e, name, room, icon);
   w.end_object();
 }
 

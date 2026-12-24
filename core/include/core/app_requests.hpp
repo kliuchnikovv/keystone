@@ -338,6 +338,54 @@ Outcome room_clear(Reg& reg, const Reader& r, int args) {
   return Outcome::done();
 }
 
+// ---- icons -------------------------------------------------------------------------------
+//
+// An icon says what a device is *for* ("kettle", "garland"). A smart socket is a socket
+// to the radio; to the person it is the kettle. It is not free text but a slug the app
+// picked from its own set, so a hub that has never heard of a slug keeps it unchanged
+// and an older app that does not know it falls back to the icon of the device type.
+
+template <typename Reg, typename Reader>
+Outcome icon_set(Reg& reg, const Reader& r, int args) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  std::int64_t e = 0;
+  if (!detail::get_int(r, args, "entity", e) || e < 0 || e > 0xFFFF) {
+    return Outcome::fail(Err::BadArgs, "entity");
+  }
+  const auto id = static_cast<std::uint16_t>(e);
+  // A chip is a radio, not a device: it is not for anything. Everything else the
+  // registry knows (a Matter device on the pseudo-chip included) is.
+  const auto* ent = reg.find(id);
+  if (ent == nullptr || ent->device_type == hubproto::DeviceType::Chip) {
+    return Outcome::fail(Err::NotFound, "no such entity");
+  }
+  char icon[core::kMaxIconSlugBytes + 2];
+  if (!r.get_string(r.find(args, "icon"), icon, sizeof(icon))) {
+    return Outcome::fail(Err::BadArgs, "icon");
+  }
+  if (!core::valid_icon_slug(icon)) {
+    return Outcome::fail(Err::BadArgs, "icon: up to 15 characters, a-z 0-9 and -");
+  }
+  if (!reg.set_icon(id, icon)) return Outcome::fail(Err::TableFull, "no room for more icons");
+  return Outcome::done();
+}
+
+template <typename Reg, typename Reader>
+Outcome icon_clear(Reg& reg, const Reader& r, int args) {
+  if (args < 0) return Outcome::fail(Err::BadArgs, "args");
+  std::int64_t e = 0;
+  if (!detail::get_int(r, args, "entity", e) || e < 0 || e > 0xFFFF) {
+    return Outcome::fail(Err::BadArgs, "entity");
+  }
+  const auto id = static_cast<std::uint16_t>(e);
+  const auto* ent = reg.find(id);
+  if (ent == nullptr || ent->device_type == hubproto::DeviceType::Chip) {
+    return Outcome::fail(Err::NotFound, "no such entity");
+  }
+  reg.clear_icon(id);
+  return Outcome::done();
+}
+
 // ---- history -------------------------------------------------------------------------
 
 // `history`: {"before": seq, "limit": n, "entity": id}, every member optional. `before` pages back

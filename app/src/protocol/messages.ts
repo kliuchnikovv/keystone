@@ -24,6 +24,10 @@ export interface Entity {
   name: string | null;
   /** The room the person put the device in, or null. */
   room: string | null;
+  /** What the person says the device is for ("kettle", "garland"), or null. A slug
+   * the hub stores as it came: a build with no glyph for it falls back to the
+   * icon of the device type. */
+  icon?: string | null;
   chip: number;
   device: string;
   attrs: Attr[];

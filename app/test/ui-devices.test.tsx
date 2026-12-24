@@ -151,3 +151,88 @@ describe('device sheet', () => {
     expect(screen.getByText('90 %')).toBeTruthy();
   });
 });
+
+describe('saying what a device is', () => {
+  const plug = (icon?: string | null): Entity => ({
+    ...entity('switch', 'plug1', [attr(0x01, 'on_off', 'bool', true, ['r', 'w', 'rep'])]),
+    icon: icon ?? null,
+  });
+
+  function sheetWithPurpose(e: Entity, onSetPurpose = vi.fn(async () => true)) {
+    render(
+      <DeviceSheet
+        entity={e}
+        status="online"
+        reachable
+        visible
+        isPending={() => false}
+        onSet={() => {}}
+        onClose={() => {}}
+        onRename={async () => true}
+        onSetPurpose={onSetPurpose}
+      />,
+    );
+    return onSetPurpose;
+  }
+
+  it('offers the question when the device has no purpose yet', () => {
+    sheetWithPurpose(plug());
+    expect(screen.getByText('Say what this is')).toBeTruthy();
+  });
+
+  it('names the purpose once it has one', () => {
+    sheetWithPurpose(plug('kettle'));
+    expect(screen.getByText('What it is: Kettle')).toBeTruthy();
+  });
+
+  it('shows an unknown purpose as the hub sent it, so it can be changed', () => {
+    sheetWithPurpose(plug('sous-vide'));
+    expect(screen.getByText('What it is: sous-vide')).toBeTruthy();
+  });
+
+  it('picks one from the grid and sends the slug', async () => {
+    const onSetPurpose = sheetWithPurpose(plug());
+    fireEvent.click(screen.getByText('Say what this is'));
+    expect(screen.getByText('What is plugged in here?')).toBeTruthy();
+    // Grouped by category until you search.
+    expect(screen.getByText('KITCHEN')).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('Kettle'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(onSetPurpose).toHaveBeenCalledWith('kettle');
+  });
+
+  it('searches by a word a person would use', () => {
+    sheetWithPurpose(plug());
+    fireEvent.click(screen.getByText('Say what this is'));
+    fireEvent.change(screen.getByLabelText('Search what this device is'), { target: { value: 'fairy' } });
+    expect(screen.getByLabelText('String lights')).toBeTruthy();
+    expect(screen.queryByLabelText('Kettle')).toBeNull();
+    expect(screen.queryByText('KITCHEN')).toBeNull();
+  });
+
+  it('goes back to the icon of its type', async () => {
+    const onSetPurpose = sheetWithPurpose(plug('kettle'));
+    fireEvent.click(screen.getByText('What it is: Kettle'));
+    // The chosen one is marked, and the default is one tap away.
+    expect(screen.getByLabelText('Kettle (what it is now)')).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('Default (Plug)'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(onSetPurpose).toHaveBeenCalledWith(null);
+  });
+
+  it('is not offered at all when the hub cannot store it', () => {
+    render(
+      <DeviceSheet
+        entity={plug()}
+        status="online"
+        reachable
+        visible
+        isPending={() => false}
+        onSet={() => {}}
+        onClose={() => {}}
+        onRename={async () => true}
+      />,
+    );
+    expect(screen.queryByText('Say what this is')).toBeNull();
+  });
+});

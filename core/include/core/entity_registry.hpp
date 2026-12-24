@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "core/entity_icons.hpp"
 #include "core/entity_names.hpp"
 #include "core/entity_rooms.hpp"
 #include "hubproto/payload.hpp"
@@ -40,6 +41,7 @@ class EntityRegistry {
   using Entity = EntityT<MaxAttrs>;
   using Names = EntityNames<MaxEntities, MaxNameLen>;
   using Rooms = EntityRooms<MaxEntities>;
+  using Icons = EntityIcons<MaxEntities>;
 
   /** How many entities the table holds. A caller that needs a buffer for them
    * (the radio coordinator, when it reports the entities it drops) sizes it
@@ -100,6 +102,18 @@ class EntityRegistry {
     return rooms_.get_room(entity_id);
   }
 
+  // Icons: what a device is for ("kettle", "garland"). A slug the app turns into
+  // a picture; the hub only remembers the person's choice.
+  Icons& icons() noexcept { return icons_; }
+  const Icons& icons() const noexcept { return icons_; }
+  bool set_icon(std::uint16_t entity_id, const char* icon) noexcept {
+    return icons_.set_icon(entity_id, icon);
+  }
+  bool clear_icon(std::uint16_t entity_id) noexcept { return icons_.clear_icon(entity_id); }
+  const char* icon_of(std::uint16_t entity_id) const noexcept {
+    return icons_.get_icon(entity_id);
+  }
+
   const char* name_of(std::uint16_t entity_id) const noexcept {
     return names_.get_name(entity_id);
   }
@@ -131,7 +145,7 @@ class EntityRegistry {
                  hubproto::Value& out) const noexcept;
 
   // Remove every entity owned by `chip_id` (boot_id resync). Returns the count.
-  // Note: user-assigned entity names are NOT cleared on chip resync.
+  // Note: user-assigned entity names, rooms and icons are NOT cleared on chip resync.
   std::size_t clear_chip(std::uint8_t chip_id) noexcept;
 
   // Remove one entity. Returns true if it was there. Used when a device re-describes
@@ -145,6 +159,7 @@ class EntityRegistry {
   Entity entities_[MaxEntities] = {};
   Names  names_{};
   Rooms  rooms_{};
+  Icons  icons_{};
 };
 
 // ---- implementation -------------------------------------------------------

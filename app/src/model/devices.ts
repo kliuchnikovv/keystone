@@ -1,5 +1,6 @@
 // Presenting entities as devices: titles, glyphs, which attribute is the main switch.
 import type { GlyphName } from '../ui/Glyph';
+import { isApplianceGlyph } from '../ui/applianceGlyphs';
 import { brightnessPercent, formatValue } from './format';
 import type { Attr, DeviceOtaPhase, DeviceOtaStatus, Entity } from '../protocol/messages';
 import type { HomeState } from '../protocol/store';
@@ -38,6 +39,13 @@ export function deviceLabel(device: string): string {
 }
 export function deviceIcon(device: string): GlyphName {
   return DEVICE_GLYPHS[device] ?? 'chip';
+}
+/** The icon to draw for a device: what the person said it is for, else what its
+ * type makes it. A purpose this build has no glyph for (a newer app set it) falls
+ * back to the type rather than drawing nothing. */
+export function entityIcon(e: Pick<Entity, 'device'> & { icon?: string | null }): GlyphName {
+  if (isApplianceGlyph(e.icon)) return e.icon;
+  return deviceIcon(e.device);
 }
 export function deviceTitle(e: Entity): string {
   return e.name ?? `${deviceLabel(e.device)} ${hexId(e.id)}`;

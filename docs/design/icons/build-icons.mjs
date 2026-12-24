@@ -9,7 +9,7 @@
 // fill-opacity="0.22"; a stroke-only shape stays fill="none". Colour comes from
 // currentColor, so the same file works in light and dark.
 
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -76,6 +76,27 @@ for (const name of names) {
   );
 }
 
+// The appliance glyphs — what a socket is *for* — are not written out in Glyph.tsx:
+// they are vendored SVGs (app/glyphs, Tabler MIT plus the ones we drew) that the app
+// turns into a path table. Copy them in as they are, so the sheet shows the whole set.
+const applianceDir = join(repo, 'app', 'glyphs');
+const appliances = readdirSync(applianceDir).filter((f) => f.endsWith('.svg')).sort();
+for (const file of appliances) {
+  const svg = readFileSync(join(applianceDir, file), 'utf8');
+  writeFileSync(join(here, file), svg);
+  const body = svg
+    .slice(svg.indexOf('>') + 1, svg.lastIndexOf('</svg>'))
+    .split('\n')
+    .filter((l) => l.trim() !== '' && !l.trim().startsWith('<!--'))
+    .map((l) => '  ' + l)
+    .join('\n');
+  symbols.push(
+    `  <symbol id="i-${file.slice(0, -4)}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">\n` +
+      body +
+      '\n  </symbol>',
+  );
+}
+
 writeFileSync(
   join(here, 'sprite.svg'),
   [
@@ -86,4 +107,7 @@ writeFileSync(
   ].join('\n'),
 );
 
-console.log(`${names.length} icons written to ${here}: ${names.join(', ')}`);
+console.log(
+  `${names.length} icons written to ${here}: ${names.join(', ')}\n` +
+    `${appliances.length} appliance glyphs copied from ${applianceDir}`,
+);

@@ -2,7 +2,7 @@
 // Pure functions; the hook (useHistory) does the fetching.
 import type { Entity, HistoryEvent, HistoryPage, Value } from '../protocol/messages';
 import type { HomeState } from '../protocol/store';
-import { deviceIcon, deviceTitle, hexId } from './devices';
+import { deviceTitle, entityIcon, hexId } from './devices';
 import type { GlyphName } from '../ui/Glyph';
 import { attrLabel, formatUptime, formatValue } from './format';
 
@@ -217,7 +217,8 @@ function actionWords(e: HistoryEvent, h: Home): string {
 
 export function describeEvent(e: HistoryEvent, h: Home): Described {
   const device = e.entity !== undefined ? entityName(e.entity, h.entities) : '';
-  const icon = e.entity !== undefined ? deviceIcon(h.entities.find((x) => x.id === e.entity)?.device ?? '') : null;
+  const subject = e.entity !== undefined ? h.entities.find((x) => x.id === e.entity) : undefined;
+  const icon = e.entity !== undefined ? entityIcon(subject ?? { device: '' }) : null;
   const name = e.entity !== undefined && e.attr !== undefined ? attrName(e.entity, e.attr, h.entities) : '';
   switch (e.kind) {
     case 'boot':
