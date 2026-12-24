@@ -13,9 +13,14 @@
 // collide with what is handed out afterwards.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace core {
+
+// Room for a name of 15 code points (Cyrillic counts one each) plus the
+// terminator — the same ceiling core::valid_entity_name puts on a device name.
+inline constexpr std::size_t kAutomationNameCap = 31;
 
 class IdSpace {
  public:

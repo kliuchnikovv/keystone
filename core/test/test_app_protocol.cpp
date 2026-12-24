@@ -319,7 +319,7 @@ TEST_CASE("rules, schedules and timers are encoded like the console lists them")
   {
     Rule r{};
     r.trigger_entity = 1; r.trigger_attr = 0x70; r.match = nullptr; r.op = CmpOp::Always;
-    r.action_entity = 256; r.action_attr = 1; r.action_value = Value::make_bool(true);
+    r.actions.first().entity = 256; r.actions.first().attr = 1; r.actions.first().value = Value::make_bool(true);
     r.window_start = 22 * 60; r.window_end = 6 * 60; r.cooldown_s = 300;
     r.has_cond = true; r.cond_entity = 257; r.cond_attr = 0x13; r.cond_op = CmpOp::Gt; r.cond_operand = Value::make_u16(1000);
     JsonWriter w(buf, sizeof(buf));
@@ -331,7 +331,7 @@ TEST_CASE("rules, schedules and timers are encoded like the console lists them")
   {
     Rule r{};
     r.trigger_entity = 256; r.trigger_attr = 0x13; r.match = nullptr; r.op = CmpOp::Gt; r.operand = Value::make_u16(1500);
-    r.action_entity = 256; r.action_attr = 1; r.action_value = Value::make_bool(false);
+    r.actions.first().entity = 256; r.actions.first().attr = 1; r.actions.first().value = Value::make_bool(false);
     JsonWriter w(buf, sizeof(buf));
     write_rule(w, 3, r);
     CHECK(std::string(w.c_str()) ==

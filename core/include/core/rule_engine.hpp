@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "core/action_list.hpp"
+#include "core/automation_id.hpp"
 #include "core/endian.hpp"
 #include "core/sun.hpp"
 #include "hubproto/payload.hpp"
@@ -93,12 +95,16 @@ inline bool value_matches(const hubproto::Value& v, CmpOp op,
 inline constexpr std::uint16_t kNoWindow = 0xFFFF;  // Rule::window_start: no time window
 
 struct Rule {
+  // Identity. The app addresses an automation by id and shows it by name, so a
+  // rule deleted beside this one cannot turn this one into something else.
+  std::uint8_t    id = 0;          // handed out by IdSpace; 0 = not numbered yet
+  char            name[kAutomationNameCap] = {};  // "" = the app words it itself
+  bool            enabled = true;  // switched off: the rule stays quiet
+
   std::uint16_t   trigger_entity;
   std::uint8_t    trigger_attr;
   Predicate       match;
-  std::uint16_t   action_entity;
-  std::uint8_t    action_attr;
-  hubproto::Value action_value;
+  ActionList      actions{};       // every step, each with its own delay
   CmpOp           op = CmpOp::Always;
   hubproto::Value operand{};
 
@@ -127,11 +133,15 @@ class RuleEngine {
   using ReadFn = bool (*)(void* ctx, std::uint16_t entity, std::uint8_t attr,
                           hubproto::Value& out);
 
-  // Offered every action before it is dispatched; return true to say "handled" (the engine then
-  // sends nothing). The brain uses it for rules whose action is a scene, which is not a command to
-  // one entity. Called from whatever context evaluates the rules, so keep it quick and thread-safe.
-  using ActionFn = bool (*)(void* ctx, std::uint16_t entity, std::uint8_t attr, const hubproto::Value& value,
-                            std::uint32_t now);
+  // Handed the whole list when a rule fires, instead of the engine sending one
+  // command. The brain queues it for the main loop: a delayed action, a scene
+  // and a group are none of them "a command to one entity", and rules are
+  // evaluated on the UART task, which must not touch the registry. Without a
+  // hook the engine falls back to dispatching the actions that have no delay.
+  // Called from whatever context evaluates the rules: keep it quick and
+  // thread-safe.
+  using ActionsFn = void (*)(void* ctx, const Rule& rule, const ActionList& actions,
+                             std::uint32_t now);
 
   RuleEngine(Dispatcher& dispatcher, NowFn now_fn, void* now_ctx) noexcept
       : disp_(dispatcher), now_fn_(now_fn), now_ctx_(now_ctx) {}
@@ -141,7 +151,7 @@ class RuleEngine {
 
   void set_clock(MinuteFn fn, void* ctx) noexcept { clock_fn_ = fn; clock_ctx_ = ctx; }
   void set_sun(SunFn fn, void* ctx) noexcept { sun_fn_ = fn; sun_ctx_ = ctx; }
-  void set_action_hook(ActionFn fn, void* ctx) noexcept { action_fn_ = fn; action_ctx_ = ctx; }
+  void set_actions_hook(ActionsFn fn, void* ctx) noexcept { actions_fn_ = fn; actions_ctx_ = ctx; }
 
   // Told that rule `slot` is about to act (every constraint passed, cool-down over), before its
   // action is dispatched. For the event history; same context rules are evaluated in.
@@ -193,14 +203,53 @@ class RuleEngine {
     return true;
   }
 
+  // Rule with this id, or nullptr. Id 0 means "not numbered" and matches nothing.
+  const Rule* find_by_id(std::uint8_t id) const noexcept {
+    if (id == 0) return nullptr;
+    for (int i = 0; i < count_; ++i) {
+      if (rules_[i].id == id) return &rules_[i];
+    }
+    return nullptr;
+  }
+
+  // Edit in place, keeping the slot's cool-down bookkeeping: editing a rule
+  // must not hand it a fresh cool-down it never served.
+  bool replace_by_id(std::uint8_t id, const Rule& r) noexcept {
+    if (id == 0) return false;
+    for (int i = 0; i < count_; ++i) {
+      if (rules_[i].id != id) continue;
+      rules_[i] = r;
+      rules_[i].id = id;
+      return true;
+    }
+    return false;
+  }
+
+  bool remove_by_id(std::uint8_t id) noexcept {
+    if (id == 0) return false;
+    for (int i = 0; i < count_; ++i) {
+      if (rules_[i].id == id) return remove_rule(static_cast<std::size_t>(i));
+    }
+    return false;
+  }
+
   // ---- persistence (data rules only: those without a `match` function) -----
   static constexpr std::uint16_t kMagic = 0x5255;  // 'UR'
-  // v2 appends the optional constraints to every entry; v1 blobs (19-byte entries,
-  // no constraints) are still loaded.
-  static constexpr std::uint8_t  kVersion = 2;
+  // v3 gives every rule an id, a name, a switch and a LIST of actions, which
+  // makes its entries variable length. v1 (19-byte entries, no constraints) and
+  // v2 (36-byte entries, one action) are still read: a firmware update that
+  // silently dropped the person's automations would be worse than no update.
+  static constexpr std::uint8_t  kVersion = 3;
   static constexpr std::size_t   kHeaderSize = 6;
   static constexpr std::size_t   kEntryWireSizeV1 = 19;
-  static constexpr std::size_t   kEntryWireSize = 36;
+  static constexpr std::size_t   kEntryWireSizeV2 = 36;
+  // Everything up to and including the action count; the actions follow it.
+  static constexpr std::size_t   kEntryFixedV3 = 61;
+
+  // The id counter travels in the blob header, so numbers are not reused after
+  // a reboot either.
+  std::uint8_t id_counter() const noexcept { return id_counter_; }
+  void set_id_counter(std::uint8_t v) noexcept { id_counter_ = v; }
 
   std::size_t stored_count() const noexcept {
     std::size_t n = 0;
@@ -208,8 +257,16 @@ class RuleEngine {
     return n;
   }
 
+  static std::size_t entry_size(const Rule& r) noexcept {
+    return kEntryFixedV3 + static_cast<std::size_t>(r.actions.count) * kActionWireSize;
+  }
+
   std::size_t serialized_size() const noexcept {
-    return kHeaderSize + stored_count() * kEntryWireSize;
+    std::size_t n = kHeaderSize;
+    for (int i = 0; i < count_; ++i) {
+      if (rules_[i].match == nullptr) n += entry_size(rules_[i]);
+    }
+    return n;
   }
 
   // Returns bytes written, or 0 if `cap` is too small.
@@ -218,7 +275,7 @@ class RuleEngine {
     auto* p = static_cast<std::uint8_t*>(out);
     detail::put_u16_le(p, kMagic);
     p[2] = kVersion;
-    p[3] = 0;
+    p[3] = id_counter_;
     detail::put_u16_le(p + 4, static_cast<std::uint16_t>(stored_count()));
     std::size_t off = kHeaderSize;
     for (int i = 0; i < count_; ++i) {
@@ -228,18 +285,24 @@ class RuleEngine {
       p[off + 2] = r.trigger_attr;
       p[off + 3] = static_cast<std::uint8_t>(r.op);
       put_value(p + off + 4, r.operand);
-      detail::put_u16_le(p + off + 10, r.action_entity);
-      p[off + 12] = r.action_attr;
-      put_value(p + off + 13, r.action_value);
-      detail::put_u16_le(p + off + 19, r.window_start);
-      detail::put_u16_le(p + off + 21, r.window_end);
-      detail::put_u16_le(p + off + 23, r.cooldown_s);
-      p[off + 25] = r.has_cond ? 1 : 0;
-      detail::put_u16_le(p + off + 26, r.cond_entity);
-      p[off + 28] = r.cond_attr;
-      p[off + 29] = static_cast<std::uint8_t>(r.cond_op);
-      put_value(p + off + 30, r.cond_operand);
-      off += kEntryWireSize;
+      detail::put_u16_le(p + off + 10, r.window_start);
+      detail::put_u16_le(p + off + 12, r.window_end);
+      detail::put_u16_le(p + off + 14, r.cooldown_s);
+      p[off + 16] = r.has_cond ? 1 : 0;
+      detail::put_u16_le(p + off + 17, r.cond_entity);
+      p[off + 19] = r.cond_attr;
+      p[off + 20] = static_cast<std::uint8_t>(r.cond_op);
+      put_value(p + off + 21, r.cond_operand);
+      p[off + 27] = r.id;
+      p[off + 28] = r.enabled ? 1 : 0;
+      std::memcpy(p + off + 29, r.name, kAutomationNameCap);
+      p[off + 29 + kAutomationNameCap - 1] = 0;
+      p[off + 60] = r.actions.count;
+      for (std::uint8_t k = 0; k < r.actions.count; ++k) {
+        put_action(p + off + kEntryFixedV3 + static_cast<std::size_t>(k) * kActionWireSize,
+                   r.actions.items[k]);
+      }
+      off += entry_size(r);
     }
     return off;
   }
@@ -247,56 +310,121 @@ class RuleEngine {
   // Replace the stored (data) rules with those in the buffer; in-code rules with
   // a `match` function are kept. All-or-nothing: a corrupt or oversized buffer
   // changes nothing and returns false.
-  bool load(const void* in, std::size_t len) noexcept {
+  //
+  // `ids`, when given, is the space shared with the other automation tables, so
+  // a rule and a schedule can never end up with the same number. Without it the
+  // table numbers its own migrated rules from its own counter, which is what a
+  // test of this table alone sees.
+  bool load(const void* in, std::size_t len, IdSpace* ids = nullptr) noexcept {
     if (in == nullptr || len < kHeaderSize) return false;
     const auto* p = static_cast<const std::uint8_t*>(in);
-    if (detail::get_u16_le(p) != kMagic || (p[2] != kVersion && p[2] != 1)) return false;
-    const std::size_t esz = p[2] == 1 ? kEntryWireSizeV1 : kEntryWireSize;
+    const std::uint8_t ver = p[2];
+    if (detail::get_u16_le(p) != kMagic || (ver != 1 && ver != 2 && ver != 3)) return false;
     const std::size_t n = detail::get_u16_le(p + 4);
-    if (len < kHeaderSize + n * esz) return false;
+    if (n > MaxRules) return false;
     std::size_t kept = 0;
     for (int i = 0; i < count_; ++i) if (rules_[i].match != nullptr) ++kept;
     if (kept + n > MaxRules) return false;
 
+    std::uint8_t next = ids != nullptr ? ids->last() : id_counter_;
+    if (ver == 3 && p[3] > next) next = p[3];
+
     Rule loaded[MaxRules];
+    std::size_t off = kHeaderSize;
     for (std::size_t i = 0; i < n; ++i) {
-      const std::uint8_t* e = p + kHeaderSize + i * esz;
       Rule& r = loaded[i];
+      r = Rule{};
+      if (ver != 3) {
+        const std::size_t esz = ver == 1 ? kEntryWireSizeV1 : kEntryWireSizeV2;
+        if (len < off + esz) return false;
+        const std::uint8_t* e = p + off;
+        r.trigger_entity = detail::get_u16_le(e);
+        r.trigger_attr = e[2];
+        if (e[3] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
+        r.op = static_cast<CmpOp>(e[3]);
+        r.match = nullptr;
+        if (!get_value(e + 4, r.operand)) return false;
+        Action a{};
+        a.entity = detail::get_u16_le(e + 10);
+        a.attr = e[12];
+        if (!get_value(e + 13, a.value)) return false;
+        r.actions.add(a);
+        if (ver == 2) {
+          r.window_start = detail::get_u16_le(e + 19);
+          r.window_end = detail::get_u16_le(e + 21);
+          if (!window_ok(r)) return false;
+          r.cooldown_s = detail::get_u16_le(e + 23);
+          if (e[25] > 1) return false;
+          r.has_cond = e[25] == 1;
+          r.cond_entity = detail::get_u16_le(e + 26);
+          r.cond_attr = e[28];
+          if (e[29] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
+          r.cond_op = static_cast<CmpOp>(e[29]);
+          if (r.has_cond && !get_value(e + 30, r.cond_operand)) return false;
+        }
+        // Everything a v1/v2 rule does not carry: it is on, it has no name of
+        // its own, and it gets the next free number.
+        r.enabled = true;
+        next = static_cast<std::uint8_t>(next + 1);
+        if (next == 0) next = 1;
+        r.id = next;
+        off += esz;
+        continue;
+      }
+      if (len < off + kEntryFixedV3) return false;
+      const std::uint8_t* e = p + off;
       r.trigger_entity = detail::get_u16_le(e);
       r.trigger_attr = e[2];
       if (e[3] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
       r.op = static_cast<CmpOp>(e[3]);
       r.match = nullptr;
       if (!get_value(e + 4, r.operand)) return false;
-      r.action_entity = detail::get_u16_le(e + 10);
-      r.action_attr = e[12];
-      if (!get_value(e + 13, r.action_value)) return false;
-      if (esz == kEntryWireSize) {
-        r.window_start = detail::get_u16_le(e + 19);
-        r.window_end = detail::get_u16_le(e + 21);
-        if (r.window_start != kNoWindow &&
-            (!valid_point(r.window_start) || !valid_point(r.window_end) || r.window_start == r.window_end)) {
-          return false;
-        }
-        r.cooldown_s = detail::get_u16_le(e + 23);
-        if (e[25] > 1) return false;
-        r.has_cond = e[25] == 1;
-        r.cond_entity = detail::get_u16_le(e + 26);
-        r.cond_attr = e[28];
-        if (e[29] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
-        r.cond_op = static_cast<CmpOp>(e[29]);
-        if (r.has_cond && !get_value(e + 30, r.cond_operand)) return false;
+      r.window_start = detail::get_u16_le(e + 10);
+      r.window_end = detail::get_u16_le(e + 12);
+      if (!window_ok(r)) return false;
+      r.cooldown_s = detail::get_u16_le(e + 14);
+      if (e[16] > 1) return false;
+      r.has_cond = e[16] == 1;
+      r.cond_entity = detail::get_u16_le(e + 17);
+      r.cond_attr = e[19];
+      if (e[20] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
+      r.cond_op = static_cast<CmpOp>(e[20]);
+      if (r.has_cond && !get_value(e + 21, r.cond_operand)) return false;
+      r.id = e[27];
+      if (e[28] > 1) return false;
+      r.enabled = e[28] == 1;
+      std::memcpy(r.name, e + 29, kAutomationNameCap);
+      r.name[kAutomationNameCap - 1] = '\0';
+      const std::uint8_t cnt = e[60];
+      if (cnt > kMaxActions) return false;
+      if (len < off + kEntryFixedV3 + static_cast<std::size_t>(cnt) * kActionWireSize) return false;
+      for (std::uint8_t k = 0; k < cnt; ++k) {
+        Action a{};
+        if (!get_action(e + kEntryFixedV3 + static_cast<std::size_t>(k) * kActionWireSize, a)) return false;
+        r.actions.add(a);
       }
+      if (r.id > next) next = r.id;
+      off += entry_size(r);
     }
     int w = 0;
     for (int i = 0; i < count_; ++i) if (rules_[i].match != nullptr) rules_[w++] = rules_[i];
     for (std::size_t i = 0; i < n; ++i) rules_[w++] = loaded[i];
     count_ = w;
     for (int i = 0; i < count_; ++i) fired_[i] = false;  // cool-downs restart
+    id_counter_ = next;
+    if (ids != nullptr) ids->observe(next);
     return true;
   }
 
+
  private:
+  // A window is either absent or two different, resolvable time points.
+  static bool window_ok(const Rule& r) noexcept {
+    if (r.window_start == kNoWindow) return true;
+    return valid_point(r.window_start) && valid_point(r.window_end) &&
+           r.window_start != r.window_end;
+  }
+
   static void put_value(std::uint8_t* p, const hubproto::Value& v) noexcept {
     p[0] = static_cast<std::uint8_t>(v.type);
     p[1] = v.len;
@@ -324,14 +452,15 @@ class RuleEngine {
   void* read_ctx_ = nullptr;
   SunFn sun_fn_ = nullptr;
   void* sun_ctx_ = nullptr;
-  ActionFn action_fn_ = nullptr;
-  void* action_ctx_ = nullptr;
+  ActionsFn actions_fn_ = nullptr;
+  void* actions_ctx_ = nullptr;
   FireFn fire_fn_ = nullptr;
   void* fire_ctx_ = nullptr;
   Rule rules_[MaxRules];
   bool fired_[MaxRules] = {};                // cool-down bookkeeping, not persisted
   std::uint32_t last_fire_ms_[MaxRules] = {};
   int count_ = 0;
+  std::uint8_t id_counter_ = 0;
 };
 
 // ---- implementation -------------------------------------------------------
@@ -350,6 +479,7 @@ void RuleEngine<Dispatcher, MaxRules>::evaluate(
     const hubproto::Value& value) noexcept {
   for (int i = 0; i < count_; ++i) {
     const Rule& r = rules_[i];
+    if (!r.enabled) continue;
     if (r.trigger_entity != entity_id || r.trigger_attr != attr_id) continue;
     if (r.match != nullptr) {
       if (!r.match(value)) continue;
@@ -379,9 +509,16 @@ void RuleEngine<Dispatcher, MaxRules>::evaluate(
       continue;
     }
     if (fire_fn_ != nullptr) fire_fn_(fire_ctx_, static_cast<std::size_t>(i), r);
-    std::uint16_t seq = 0;
-    if (action_fn_ == nullptr || !action_fn_(action_ctx_, r.action_entity, r.action_attr, r.action_value, now)) {
-      disp_.send(r.action_entity, r.action_attr, r.action_value, now, seq);
+    if (actions_fn_ != nullptr) {
+      actions_fn_(actions_ctx_, r, r.actions, now);
+    } else {
+      // No hook: the engine can still do the immediate part on its own.
+      for (std::uint8_t k = 0; k < r.actions.count; ++k) {
+        const Action& a = r.actions.items[k];
+        if (a.delay_s != 0) continue;
+        std::uint16_t seq = 0;
+        disp_.send(a.entity, a.attr, a.value, now, seq);
+      }
     }
     fired_[i] = true;
     last_fire_ms_[i] = now;

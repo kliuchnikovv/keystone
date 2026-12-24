@@ -47,7 +47,28 @@ struct ActionList {
     items[count++] = a;
     return true;
   }
+
+  // The one step of a single-step automation. Reading it on an empty list gives
+  // the zeroed slot; writing through it makes the list one step long.
+  Action& first() noexcept {
+    if (count == 0) count = 1;
+    return items[0];
+  }
+  const Action& first() const noexcept { return items[0]; }
 };
+
+inline ActionList one_action(std::uint16_t entity, std::uint8_t attr,
+                             const hubproto::Value& v,
+                             std::uint32_t delay_s = 0) noexcept {
+  ActionList l{};
+  Action a{};
+  a.entity = entity;
+  a.attr = attr;
+  a.value = v;
+  a.delay_s = delay_s;
+  l.add(a);
+  return l;
+}
 
 inline void put_action(std::uint8_t* p, const Action& a) noexcept {
   detail::put_u16_le(p, a.entity);

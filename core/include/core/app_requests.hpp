@@ -807,12 +807,12 @@ Outcome rule_add(Reg& reg, const Scenes& scenes, Engine& rules, const Reader& r,
     if (r.find(then, "entity") >= 0 || r.find(then, "attr") >= 0 || r.find(then, "value") >= 0) {
       return Outcome::fail(Err::BadArgs, "then: scene excludes entity/attr/value");
     }
-    if (!detail::action_target(reg, scenes, r, then, ru.action_entity, ru.action_attr, ru.action_value, fail)) return fail;
+    if (!detail::action_target(reg, scenes, r, then, ru.actions.first().entity, ru.actions.first().attr, ru.actions.first().value, fail)) return fail;
   } else {
     const AttrState* ts = nullptr;
-    if (!detail::lookup(reg, r, then, false, ru.action_entity, ru.action_attr, ts, fail, "then")) return fail;
+    if (!detail::lookup(reg, r, then, false, ru.actions.first().entity, ru.actions.first().attr, ts, fail, "then")) return fail;
     if ((ts->flags & hubproto::kFlagWritable) == 0) return Outcome::fail(Err::ReadOnly, "then: attribute is read-only");
-    if (!to_value(read_scalar(r, r.find(then, "value")), ts->value_type, ru.action_value)) {
+    if (!to_value(read_scalar(r, r.find(then, "value")), ts->value_type, ru.actions.first().value)) {
       return Outcome::fail(Err::BadArgs, "then.value does not fit the attribute");
     }
   }

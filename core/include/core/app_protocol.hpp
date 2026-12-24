@@ -911,11 +911,11 @@ inline void write_rule(JsonWriter& w, std::size_t index, const Rule& r, const ch
   }
   w.end_object();
   w.key("then").begin_object();
-  if (r.action_entity == kSceneTarget) {
+  if (r.actions.first().entity == kSceneTarget) {
     w.kv("scene", scene != nullptr ? scene : "?");
   } else {
-    w.kv("entity", static_cast<std::int64_t>(r.action_entity)).kv("attr", static_cast<std::int64_t>(r.action_attr)).key("value");
-    write_value(w, r.action_value);
+    w.kv("entity", static_cast<std::int64_t>(r.actions.first().entity)).kv("attr", static_cast<std::int64_t>(r.actions.first().attr)).key("value");
+    write_value(w, r.actions.first().value);
   }
   w.end_object();
   if (r.window_start != kNoWindow) {

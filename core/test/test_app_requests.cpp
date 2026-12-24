@@ -342,8 +342,8 @@ TEST_CASE("rule.add builds the rule with every constraint") {
   CHECK((r->trigger_entity == 258 && r->trigger_attr == 0x50));
   CHECK(r->op == CmpOp::Eq);
   CHECK(r->operand == Value::make_bool(true));
-  CHECK((r->action_entity == 257 && r->action_attr == 1));
-  CHECK(r->action_value == Value::make_bool(true));
+  CHECK((r->actions.first().entity == 257 && r->actions.first().attr == 1));
+  CHECK(r->actions.first().value == Value::make_bool(true));
   CHECK((r->window_start == 18 * 60 && r->window_end == 23 * 60));
   CHECK(r->has_cond);
   CHECK((r->cond_entity == 256 && r->cond_attr == 0x13 && r->cond_op == CmpOp::Gt));
@@ -358,7 +358,7 @@ TEST_CASE("rule.add: a bare 'any' rule, extra fields ignored, chip telemetry as 
   const Rule* r = h.rules.rule_at(0);
   CHECK(r->op == CmpOp::Always);
   CHECK(r->operand.type == ValueType::U32);  // typed after the trigger attribute
-  CHECK(r->action_value == Value::make_u8(200));
+  CHECK(r->actions.first().value == Value::make_u8(200));
   CHECK(r->window_start == kNoWindow);
   CHECK_FALSE(r->has_cond);
   CHECK(r->cooldown_s == 0);
@@ -839,8 +839,8 @@ TEST_CASE("a rule can apply a scene") {
   REQUIRE(o.ok);
   const auto* r = h.rules.rule_at(static_cast<std::size_t>(o.index));
   REQUIRE(r != nullptr);
-  CHECK(r->action_entity == core::kSceneTarget);
-  CHECK(r->action_attr == id);
+  CHECK(r->actions.first().entity == core::kSceneTarget);
+  CHECK(r->actions.first().attr == id);
 
   for (const char* bad : {R"({"when":{"entity":258,"attr":80,"op":"any"},"then":{"scene":"nope"}})",
                           R"({"when":{"entity":258,"attr":80,"op":"any"},"then":{"scene":"evening","entity":257}})",

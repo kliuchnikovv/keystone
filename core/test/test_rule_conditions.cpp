@@ -54,9 +54,9 @@ core::Rule base_rule() {
   r.match = nullptr;
   r.op = core::CmpOp::Eq;
   r.operand = Value::make_bool(true);
-  r.action_entity = 0x20;
-  r.action_attr = 0x01;
-  r.action_value = Value::make_bool(true);
+  r.actions.first().entity = 0x20;
+  r.actions.first().attr = 0x01;
+  r.actions.first().value = Value::make_bool(true);
   return r;
 }
 
@@ -240,7 +240,7 @@ TEST_CASE("constraints round-trip through save/load") {
 
   std::uint8_t buf[256];
   const std::size_t n = a.save(buf, sizeof(buf));
-  REQUIRE(n == Engine::kHeaderSize + 2 * Engine::kEntryWireSize);
+  REQUIRE(n == a.serialized_size());
 
   Engine b{disp, &now_fn, &env};
   REQUIRE(b.load(buf, n));
@@ -286,13 +286,13 @@ TEST_CASE("a v1 blob (rules stored by older firmware) still loads, without const
   REQUIRE(eng.rule_count() == 1);
   const core::Rule* r = eng.rule_at(0);
   CHECK(r->trigger_entity == 0x10);
-  CHECK(r->action_entity == 0x20);
+  CHECK(r->actions.first().entity == 0x20);
   CHECK(r->window_start == core::kNoWindow);
   CHECK(r->cooldown_s == 0);
   CHECK_FALSE(r->has_cond);
 }
 
-TEST_CASE("v2 load rejects bad constraints and leaves the rules untouched") {
+TEST_CASE("load rejects bad constraints and leaves the rules untouched") {
   FakeDisp disp;
   Env env;
   Engine a{disp, &now_fn, &env};
@@ -317,23 +317,23 @@ TEST_CASE("v2 load rejects bad constraints and leaves the rules untouched") {
   std::uint8_t bad[128];
 
   std::memcpy(bad, good, n);
-  core::detail::put_u16_le(bad + e + 21, 1440);  // window_end out of range
+  core::detail::put_u16_le(bad + e + 12, 1440);  // window_end out of range
   CHECK_FALSE(b.load(bad, n));
 
   std::memcpy(bad, good, n);
-  core::detail::put_u16_le(bad + e + 21, 60);  // start == end
+  core::detail::put_u16_le(bad + e + 12, 60);  // start == end
   CHECK_FALSE(b.load(bad, n));
 
   std::memcpy(bad, good, n);
-  bad[e + 25] = 2;  // has_cond not a bool
+  bad[e + 16] = 2;  // has_cond not a bool
   CHECK_FALSE(b.load(bad, n));
 
   std::memcpy(bad, good, n);
-  bad[e + 29] = 99;  // unknown cond op
+  bad[e + 20] = 99;  // unknown cond op
   CHECK_FALSE(b.load(bad, n));
 
   std::memcpy(bad, good, n);
-  bad[e + 30] = 0x7E;  // unknown cond value type
+  bad[e + 21] = 0x7E;  // unknown cond value type
   CHECK_FALSE(b.load(bad, n));
 
   CHECK_FALSE(b.load(good, n - 1));  // truncated
@@ -346,50 +346,56 @@ TEST_CASE("v2 load rejects bad constraints and leaves the rules untouched") {
 namespace {
 struct Hook {
   int calls = 0;
-  std::uint16_t entity = 0;
-  std::uint8_t attr = 0;
-  bool handle = true;
+  core::ActionList list{};
 };
-bool hook_fn(void* c, std::uint16_t e, std::uint8_t a, const Value&, std::uint32_t) {
+void hook_fn(void* c, const core::Rule&, const core::ActionList& l, std::uint32_t) {
   auto* h = static_cast<Hook*>(c);
   ++h->calls;
-  h->entity = e;
-  h->attr = a;
-  return h->handle;
+  h->list = l;
 }
 }  // namespace
 
-TEST_CASE("the action hook can take over an action; without one, or when it declines, the engine dispatches") {
+TEST_CASE("the actions hook is handed the whole list; without one the engine sends what has no delay") {
   Fixture f;
   Hook hook;
-  f.eng.set_action_hook(&hook_fn, &hook);
+  f.eng.set_actions_hook(&hook_fn, &hook);
   core::Rule r = base_rule();
-  r.action_entity = 0xFFFE;  // a scene target
-  r.action_attr = 3;
+  r.actions.first().entity = 0xFFFE;  // a scene target
+  r.actions.first().attr = 3;
   REQUIRE(f.eng.add_rule(r));
   trigger(f.eng);
   CHECK(hook.calls == 1);
-  CHECK(hook.entity == 0xFFFE);
-  CHECK(hook.attr == 3);
-  CHECK(f.disp.sent == 0);  // handled: nothing sent
+  REQUIRE(hook.list.count == 1);
+  CHECK(hook.list.items[0].entity == 0xFFFE);
+  CHECK(hook.list.items[0].attr == 3);
+  CHECK(f.disp.sent == 0);  // the hook owns it: the engine sends nothing
 
-  hook.handle = false;  // declined: normal dispatch
-  f.env.now_ms += 1000;
-  trigger(f.eng);
-  CHECK(hook.calls == 2);
-  CHECK(f.disp.sent == 1);
+  Fixture bare;  // no hook at all
+  core::Rule plain = base_rule();
+  REQUIRE(bare.eng.add_rule(plain));
+  trigger(bare.eng);
+  CHECK(bare.disp.sent == 1);
 }
 
-TEST_CASE("a handled action still starts the cool-down") {
+TEST_CASE("an action the hook took still starts the cool-down") {
   Fixture f;
   Hook hook;
-  f.eng.set_action_hook(&hook_fn, &hook);
+  f.eng.set_actions_hook(&hook_fn, &hook);
   core::Rule r = base_rule();
   r.cooldown_s = 60;
   REQUIRE(f.eng.add_rule(r));
   trigger(f.eng);
   trigger(f.eng);  // inside the cool-down
   CHECK(hook.calls == 1);
+}
+
+TEST_CASE("a delayed action is not sent by the engine itself") {
+  Fixture f;  // no hook: only the immediate part is the engine's business
+  core::Rule r = base_rule();
+  r.actions.first().delay_s = 1800;
+  REQUIRE(f.eng.add_rule(r));
+  trigger(f.eng);
+  CHECK(f.disp.sent == 0);
 }
 
 // ---- sun-relative windows -------------------------------------------------------------------
