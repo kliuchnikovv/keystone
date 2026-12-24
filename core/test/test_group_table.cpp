@@ -125,6 +125,25 @@ TEST_CASE("GroupTable does not hand out the id of the group deleted last") {
   CHECK(back.id_at(add(back, "after reboot", {0x0102})) != only);
 }
 
+TEST_CASE("an empty table still remembers which ids it has handed out") {
+  // The hub writes the blob whenever the table changes, the last group included. If an empty
+  // table saved nothing, the next boot would start handing out ids from the beginning, and a
+  // key still holding the old id would switch the first group made after that.
+  Table t;
+  const std::uint8_t first = t.id_at(add(t, "one", {0x0100}));
+  REQUIRE(t.remove(first));
+  REQUIRE(t.active_count() == 0);
+
+  std::uint8_t buf[Table::kHeaderSize + 16 * Table::kEntryWire];
+  const std::size_t len = t.save(buf, sizeof(buf));
+  REQUIRE(len == Table::kHeaderSize);
+
+  Table back;
+  REQUIRE(back.load(buf, len));
+  CHECK(back.active_count() == 0);
+  CHECK(back.id_at(add(back, "after reboot", {0x0100})) != first);
+}
+
 TEST_CASE("GroupTable drops a device from every group") {
   Table t;
   const std::uint8_t a = t.id_at(add(t, "one", {0x0100, 0x0101}));

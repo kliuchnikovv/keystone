@@ -1782,13 +1782,12 @@ void persist_groups(const Groups& groups) {
   std::uint8_t buf[kGroupBlobMax];
   const std::size_t written = groups.save(buf, sizeof(buf));
   esp_err_t err = ESP_OK;
-  if (groups.active_count() > 0 && written > 0) {
+  // An empty table is written too, not erased: its six-byte header carries the id counter, and
+  // starting it over would hand the id of a deleted group to the next one made — whereupon a key
+  // still holding that id switches a group its owner never chose. Not written when the stored
+  // copy was never read: an empty table here would then be a loss, not the truth.
+  if (written > 0 && (groups.active_count() > 0 || g_groups_known)) {
     err = nvs_set_blob(h, "groups", buf, written);
-  } else if (g_groups_known) {
-    // Empty because the last group was deleted. NOT when the stored copy was never read: an
-    // empty table would then erase the only copy of every group in the house.
-    err = nvs_erase_key(h, "groups");
-    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
   } else {
     nvs_close(h);
     return;
@@ -2606,11 +2605,15 @@ void on_button_event(std::uint16_t entity, std::uint8_t raw) {
 bool forget_device_in_groups(std::uint16_t entity) {
   if (g_groups == nullptr || !g_groups->drop_member(entity)) return false;
   if (g_buttons != nullptr && g_btn_mu != nullptr) {
+    bool keys_changed = false;
     xSemaphoreTake(g_btn_mu, portMAX_DELAY);
     for (std::uint8_t id = 1; id != 0; ++id) {
-      if (g_groups->find_by_id(id) == nullptr) g_buttons->forget_group(id);
+      if (g_groups->find_by_id(id) == nullptr) keys_changed = g_buttons->forget_group(id) || keys_changed;
     }
     xSemaphoreGive(g_btn_mu);
+    // Written before the groups, and written at all: a key cleared only in RAM comes back
+    // after a reboot pointing at an id the next group made will inherit.
+    if (keys_changed) persist_buttons(*g_buttons);
   }
   return true;
 }
@@ -5233,6 +5236,10 @@ void persist_webplain(bool on) {
 constexpr const char* kFactoryResetKeys[] = {
     "rules", "ent_names", "schedules", "timers", "scenes", "desired",
     kWebTokenKey, kWebPlainKey, "relay_url", "relay_sec", "location",
+    // Everything else a person put into this hub. A factory reset that leaves the remotes'
+    // functions, the rooms, the groups and the phones behind hands the next owner the last
+    // one's home.
+    "groups", "buttons", "ent_rooms", "presence",
 };
 
 void factory_reset() {

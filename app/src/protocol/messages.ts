@@ -96,6 +96,8 @@ export interface ButtonFunction {
   value?: Value;
   /** For `scene`. */
   scene?: string;
+  /** For `toggle` and `set` when the key switches a whole group, instead of `target`. */
+  group?: number;
 }
 
 export interface ButtonGesture extends ButtonFunction {
@@ -111,6 +113,17 @@ export interface Button {
   /** The hub has told the chip to bind and the chip is waiting for the remote to wake up. */
   bind_pending: boolean;
   gestures: ButtonGesture[];
+}
+
+/** Several devices switched as one (`group.*`). A group a person made is `visible` and belongs in
+ *  its room's grid, standing for its members; one that belongs to a remote's key is invisible and
+ *  has an empty name. Groups arrive with the snapshot. */
+export interface Group {
+  id: number;
+  name: string;
+  room: string | null;
+  visible: boolean;
+  members: number[];
 }
 
 /** A named group of actions applied together (`scene.apply`). Scenes arrive with the snapshot. */
