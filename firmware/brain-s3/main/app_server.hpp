@@ -14,6 +14,8 @@
 #include <cstdint>
 
 #include "core/app_protocol.hpp"
+#include "core/crypto.hpp"
+#include "core/device_keys.hpp"
 
 namespace appsrv {
 
@@ -38,6 +40,10 @@ struct Inbound {
   // Req only: a malloc'd copy of the frame (the main loop parses it, then free()s it).
   char* text;
   std::size_t len;
+  // Whose device key opened this channel (Connected only; all zeros on the
+  // legacy token path). This is the identity the main loop names in the event
+  // log and matches against the allowed list.
+  std::uint8_t peer_pub[32];
 };
 
 // Fills the `welcome` hub object; called in the server task. Strings must stay valid
@@ -61,6 +67,22 @@ void set_setup_code(const char* code);
 Mode mode();
 void stop();
 bool running();
+
+// The hub's own channel key, the responder's static key in the Noise handshake
+// (design doc §5.1). Without it the socket cannot speak Noise and refuses every
+// sealed frame. Set it before start().
+void set_identity(const core::crypto::X25519Key& priv, const core::crypto::X25519Key& pub);
+
+// Who may open a channel. The server only READS this table; the main loop owns
+// it, saves it and edits it. A null pointer means nobody is allowed yet, which
+// is how a brand-new hub starts.
+void set_allowed(const core::DeviceKeys* keys);
+
+// Accept the old unsealed token path from a hub that already has device keys.
+// Off by default: a debugging escape, not a fallback (design doc §12). A hub
+// with no device keys at all accepts it regardless — that is how the first
+// phone is enrolled, and there is nothing to protect yet.
+void set_legacy_token_allowed(bool on);
 
 // Main loop side.
 bool next(Inbound& out);                              // non-blocking

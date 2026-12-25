@@ -16,6 +16,7 @@
 #include "lwip/sockets.h"
 
 #include "core/json.hpp"
+#include "core/noise.hpp"
 #include "core/setup_mode.hpp"
 #include "core/sha256.hpp"
 
@@ -44,6 +45,13 @@ constexpr std::size_t kSlots = kMaxClients + 1;  // + one connection that is sti
 struct Client {
   int fd = -1;
   bool authed = false;
+  // The Noise channel. `sealed` means the handshake finished and every frame
+  // in either direction is encrypted from here on. Only the server task ever
+  // touches a Session: request handlers and queued work both run there, so the
+  // two counters need no lock of their own.
+  core::noise::Session noise;
+  bool sealed = false;
+  std::uint8_t peer_pub[32] = {};
   bool setup_only = false;        // authenticated with the setup code
   std::uint32_t gen = 0;          // bumped on every accept: stale queued frames are dropped
   std::uint32_t deadline_ms = 0;  // handshake deadline
@@ -66,6 +74,34 @@ char g_setup_code[core::kSetupCodeLen + 1] = {};
 Client g_clients[kSlots];
 Lock g_locks[4];
 std::uint32_t g_gen = 0;
+
+// The hub's channel identity and the list of devices allowed to use it.
+core::crypto::X25519Key g_id_priv{}, g_id_pub{};
+bool g_have_identity = false;
+const core::DeviceKeys* g_allowed = nullptr;
+bool g_legacy_ok = false;
+
+// An IK responder spends four X25519 operations — about 700 ms on this chip
+// (design doc §5.4) — BEFORE it knows who called, so an unwanted caller costs
+// exactly as much as a welcome one. The bad-token lockout cannot help here: it
+// runs after a handshake that would never happen. The budget therefore sits on
+// the handshake itself, and checking it is free.
+constexpr std::uint32_t kHandshakeWindowMs = 10000;
+constexpr int kHandshakesPerWindow = 5;
+std::uint32_t g_hs_window_ms = 0;
+int g_hs_in_window = 0;
+
+// Call with the lock held. True when this connection may spend the hub's
+// processor on a handshake.
+bool handshake_budget_locked(std::uint32_t now) {
+  if (now - g_hs_window_ms >= kHandshakeWindowMs) {
+    g_hs_window_ms = now;
+    g_hs_in_window = 0;
+  }
+  if (g_hs_in_window >= kHandshakesPerWindow) return false;
+  ++g_hs_in_window;
+  return true;
+}
 
 std::uint32_t now_ms() { return static_cast<std::uint32_t>(esp_timer_get_time() / 1000); }
 
@@ -226,6 +262,33 @@ struct Work {
   char data[1];
 };
 
+// Seals a frame for a client whose channel is up.
+//
+// Returns true when the client is sealed — and then `buf` holds the bytes to
+// send, or is null if they could not be produced. A null buffer with a true
+// return means "send nothing": a sealed channel must never fall back to clear
+// text, because that fallback is exactly what an attacker would try to force.
+bool seal_frame(int fd, const char* data, std::size_t len, std::uint8_t** buf, std::size_t* out_len) {
+  *buf = nullptr;
+  *out_len = 0;
+  Guard g;
+  Client* c = find_locked(fd);
+  if (c == nullptr || !c->sealed) return false;
+
+  const std::size_t cap = len + core::noise::kOverhead;
+  auto* sealed = static_cast<std::uint8_t*>(std::malloc(cap));
+  if (sealed == nullptr) return true;
+  std::size_t n = 0;
+  if (c->noise.seal(reinterpret_cast<const std::uint8_t*>(data), len, sealed, cap, n) !=
+      core::noise::Status::Ok) {
+    std::free(sealed);
+    return true;
+  }
+  *buf = sealed;
+  *out_len = n;
+  return true;
+}
+
 void work_fn(void* arg) {  // runs in the httpd task
   auto* w = static_cast<Work*>(arg);
   bool current = false;
@@ -239,14 +302,23 @@ void work_fn(void* arg) {  // runs in the httpd task
     if (w->close_only) {
       httpd_sess_trigger_close(w->h, w->fd);
     } else if (httpd_ws_get_fd_info(w->h, w->fd) == HTTPD_WS_CLIENT_WEBSOCKET) {
-      httpd_ws_frame_t f{};
-      f.type = HTTPD_WS_TYPE_TEXT;
-      f.payload = reinterpret_cast<std::uint8_t*>(w->data);
-      f.len = w->len;
-      if (httpd_ws_send_frame_async(w->h, w->fd, &f) != ESP_OK) {
-        ESP_LOGW(kTag, "send to fd=%d failed, dropping the client", w->fd);
+      std::uint8_t* sealed = nullptr;
+      std::size_t sealed_len = 0;
+      const bool is_sealed = seal_frame(w->fd, w->data, w->len, &sealed, &sealed_len);
+      if (is_sealed && sealed == nullptr) {
+        ESP_LOGW(kTag, "fd=%d: could not seal a frame, dropping the client", w->fd);
         httpd_sess_trigger_close(w->h, w->fd);
+      } else {
+        httpd_ws_frame_t f{};
+        f.type = is_sealed ? HTTPD_WS_TYPE_BINARY : HTTPD_WS_TYPE_TEXT;
+        f.payload = is_sealed ? sealed : reinterpret_cast<std::uint8_t*>(w->data);
+        f.len = is_sealed ? sealed_len : w->len;
+        if (httpd_ws_send_frame_async(w->h, w->fd, &f) != ESP_OK) {
+          ESP_LOGW(kTag, "send to fd=%d failed, dropping the client", w->fd);
+          httpd_sess_trigger_close(w->h, w->fd);
+        }
       }
+      std::free(sealed);
     }
   }
   std::free(w);
@@ -270,11 +342,19 @@ bool queue(int fd, std::uint32_t gen, bool close_only, const char* data, std::si
 
 // A frame to the client's socket from inside its own handler (synchronous).
 esp_err_t reply(httpd_req_t* req, const core::JsonWriter& w) {
+  const int fd = httpd_req_to_sockfd(req);
+  std::uint8_t* sealed = nullptr;
+  std::size_t sealed_len = 0;
+  const bool is_sealed = seal_frame(fd, w.c_str(), w.size(), &sealed, &sealed_len);
+  if (is_sealed && sealed == nullptr) return ESP_FAIL;
+
   httpd_ws_frame_t f{};
-  f.type = HTTPD_WS_TYPE_TEXT;
-  f.payload = reinterpret_cast<std::uint8_t*>(const_cast<char*>(w.c_str()));
-  f.len = w.size();
-  return httpd_ws_send_frame(req, &f);
+  f.type = is_sealed ? HTTPD_WS_TYPE_BINARY : HTTPD_WS_TYPE_TEXT;
+  f.payload = is_sealed ? sealed : reinterpret_cast<std::uint8_t*>(const_cast<char*>(w.c_str()));
+  f.len = is_sealed ? sealed_len : w.size();
+  const esp_err_t err = httpd_ws_send_frame(req, &f);
+  std::free(sealed);
+  return err;
 }
 
 // A reply to an authenticated client goes through the server task's queue, like every other frame to it. Writing it
@@ -326,9 +406,20 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
       reply(req, w);
       return ESP_FAIL;
     }
+    bool sealed_now = false;
+    {
+      Guard g;
+      if (Client* c = find_locked(fd)) sealed_now = c->sealed;
+    }
+
     bool good = false;
     bool via_setup = false;
-    if (m.token_ok) {
+    if (sealed_now) {
+      // The Noise handshake already proved which device this is, and its key
+      // was matched against the allowed list before the channel came up.
+      // Asking for a token on top would add nothing to check.
+      good = true;
+    } else if (m.token_ok) {
       Guard g;
       good = g_token[0] != '\0' && ct_equal(m.token, g_token);
       if (!good && g_setup_code[0] != '\0') {
@@ -364,6 +455,10 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
     in.kind = Inbound::Kind::Connected;
     in.fd = fd;
     in.setup_only = via_setup;
+    {
+      Guard g;
+      if (Client* c = find_locked(fd)) std::memcpy(in.peer_pub, c->peer_pub, 32);
+    }
     xQueueSend(g_in_q, &in, 0);
     ESP_LOGI(kTag, "client fd=%d authenticated%s (%u/%u), heap free %u", fd, via_setup ? " with the setup code" : "",
              static_cast<unsigned>(client_count()), static_cast<unsigned>(kMaxClients),
@@ -441,6 +536,99 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
   }
 }
 
+// A hub with no device keys yet has nothing to protect and no other way in:
+// unsealed frames are how the very first phone is enrolled. Once one key is
+// on the list, the clear-text path is gone unless a console command puts it
+// back for debugging (design doc §12).
+bool legacy_text_allowed() {
+  Guard g;
+  if (g_legacy_ok) return true;
+  return g_allowed == nullptr || g_allowed->count() == 0;
+}
+
+// Message 1 of the handshake. Everything expensive happens outside the lock:
+// four X25519 operations take about 700 ms on this chip, and the main loop
+// waits on the same mutex.
+esp_err_t handshake(httpd_req_t* req, int fd, const std::uint8_t* in, std::size_t len) {
+  if (!g_have_identity) {
+    ESP_LOGW(kTag, "fd=%d: a sealed frame, but this hub has no channel key yet", fd);
+    return ESP_FAIL;
+  }
+  // Exactly one shape is a handshake here: ours carries no payload. Anything
+  // else is refused before a single curve operation is spent on it.
+  if (len != core::noise::kMsg1Len) {
+    ESP_LOGW(kTag, "fd=%d: a handshake of %u bytes, expected %u", fd, static_cast<unsigned>(len),
+             static_cast<unsigned>(core::noise::kMsg1Len));
+    return ESP_FAIL;
+  }
+
+  std::uint32_t ip = 0;
+  {
+    Guard g;
+    Client* c = find_locked(fd);
+    if (c == nullptr) return ESP_FAIL;
+    ip = c->ip;
+    if (locked_out(ip)) return ESP_FAIL;
+    if (!handshake_budget_locked(now_ms())) {
+      ESP_LOGW(kTag, "fd=%d: too many handshakes just now, refusing before spending the processor", fd);
+      return ESP_FAIL;
+    }
+  }
+
+  core::noise::Session session;
+  session.begin(core::noise::Role::Responder, g_id_priv, g_id_pub, core::crypto::X25519Key{});
+  std::uint8_t payload[64];
+  std::size_t payload_len = 0;
+  if (session.read_message(in, len, payload, sizeof(payload), payload_len) != core::noise::Status::Ok) {
+    note_failure(ip);
+    ESP_LOGW(kTag, "fd=%d: the handshake did not open", fd);
+    return ESP_FAIL;
+  }
+
+  std::uint8_t peer[32];
+  std::memcpy(peer, session.peer_static().b, 32);
+  bool allowed = false;
+  {
+    Guard g;
+    allowed = g_allowed != nullptr && g_allowed->find(peer) != nullptr;
+  }
+  if (!allowed) {
+    note_failure(ip);
+    char fp[20];
+    core::DeviceKeys::fingerprint(peer, fp);
+    // Logged, not answered. The device is told nothing, because a reply that
+    // distinguishes "not on the list" from "wrong hub" is a question anyone
+    // can ask the hub over and over.
+    ESP_LOGW(kTag, "fd=%d: device %s is not on the list", fd, fp);
+    return ESP_FAIL;
+  }
+
+  std::uint8_t msg2[core::noise::kMsg2Len];
+  std::size_t msg2_len = 0;
+  if (session.write_message(nullptr, 0, msg2, sizeof(msg2), msg2_len) != core::noise::Status::Ok) {
+    return ESP_FAIL;
+  }
+
+  {
+    Guard g;
+    Client* c = find_locked(fd);
+    if (c == nullptr) return ESP_FAIL;  // it hung up while we were computing
+    c->noise = session;
+    c->sealed = true;
+    std::memcpy(c->peer_pub, peer, 32);
+  }
+
+  char fp[20];
+  core::DeviceKeys::fingerprint(peer, fp);
+  ESP_LOGI(kTag, "fd=%d: sealed channel with device %s", fd, fp);
+
+  httpd_ws_frame_t f{};
+  f.type = HTTPD_WS_TYPE_BINARY;
+  f.payload = msg2;
+  f.len = msg2_len;
+  return httpd_ws_send_frame(req, &f);
+}
+
 esp_err_t ws_handler(httpd_req_t* req) {
   if (req->method == HTTP_GET) return ESP_OK;  // the upgrade itself; the socket is tracked since on_open
 
@@ -456,26 +644,107 @@ esp_err_t ws_handler(httpd_req_t* req) {
     reply(req, w);
     return ESP_FAIL;
   }
-  if (pkt.type != HTTPD_WS_TYPE_TEXT || !pkt.final || pkt.fragmented) {
-    core::app::encode_error(w, -1, core::app::Err::BadJson, "text frames only");
+  const bool binary = pkt.type == HTTPD_WS_TYPE_BINARY;
+  if ((pkt.type != HTTPD_WS_TYPE_TEXT && !binary) || !pkt.final || pkt.fragmented) {
+    core::app::encode_error(w, -1, core::app::Err::BadJson, "whole text or binary frames only");
     reply(req, w);
     return ESP_FAIL;
   }
-  char* buf = static_cast<char*>(std::malloc(pkt.len + 1));
-  if (buf == nullptr) return ESP_ERR_NO_MEM;
-  pkt.payload = reinterpret_cast<std::uint8_t*>(buf);
-  esp_err_t err = pkt.len > 0 ? httpd_ws_recv_frame(req, &pkt, pkt.len) : ESP_OK;
-  if (err == ESP_OK) {
-    buf[pkt.len] = '\0';
-    err = on_message(req, fd, buf, pkt.len);
+
+  bool sealed = false;
+  {
+    Guard g;
+    if (Client* c = find_locked(fd)) sealed = c->sealed;
   }
-  std::free(buf);
+
+  if (!binary) {
+    // A channel that is sealed never goes back to clear text. Accepting one
+    // unsealed frame on a sealed channel would undo the whole handshake.
+    if (sealed) {
+      ESP_LOGW(kTag, "fd=%d: clear text on a sealed channel", fd);
+      return ESP_FAIL;
+    }
+    if (!legacy_text_allowed()) {
+      core::app::encode_error(w, -1, core::app::Err::Unsupported, "this hub needs a sealed connection");
+      reply(req, w);
+      return ESP_FAIL;
+    }
+  }
+
+  auto* raw = static_cast<std::uint8_t*>(std::malloc(pkt.len + 1));
+  if (raw == nullptr) return ESP_ERR_NO_MEM;
+  pkt.payload = raw;
+  esp_err_t err = pkt.len > 0 ? httpd_ws_recv_frame(req, &pkt, pkt.len) : ESP_OK;
+  if (err != ESP_OK) {
+    std::free(raw);
+    return err;
+  }
+
+  if (binary && !sealed) {
+    err = handshake(req, fd, raw, pkt.len);
+    std::free(raw);
+    return err;
+  }
+
+  if (binary) {
+    // A sealed frame: open it, and only then is there any JSON to look at.
+    auto* plain = static_cast<char*>(std::malloc(pkt.len + 1));
+    if (plain == nullptr) {
+      std::free(raw);
+      return ESP_ERR_NO_MEM;
+    }
+    std::size_t plain_len = 0;
+    bool opened = false;
+    {
+      Guard g;
+      Client* c = find_locked(fd);
+      opened = c != nullptr && c->noise.open(raw, pkt.len, reinterpret_cast<std::uint8_t*>(plain),
+                                             pkt.len, plain_len) == core::noise::Status::Ok;
+    }
+    std::free(raw);
+    if (!opened) {
+      // One frame that does not open ends the channel. Letting a caller try
+      // again is letting them try until something lands.
+      ESP_LOGW(kTag, "fd=%d: a sealed frame did not open, closing", fd);
+      std::free(plain);
+      return ESP_FAIL;
+    }
+    plain[plain_len] = '\0';
+    err = on_message(req, fd, plain, plain_len);
+    std::free(plain);
+    return err;
+  }
+
+  auto* text = reinterpret_cast<char*>(raw);
+  text[pkt.len] = '\0';
+  err = on_message(req, fd, text, pkt.len);
+  std::free(raw);
   return err;
 }
 
 }  // namespace
 
 // ---- public API ------------------------------------------------------------------------
+
+void set_identity(const core::crypto::X25519Key& priv, const core::crypto::X25519Key& pub) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  g_id_priv = priv;
+  g_id_pub = pub;
+  g_have_identity = true;
+}
+
+void set_allowed(const core::DeviceKeys* keys) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  g_allowed = keys;
+}
+
+void set_legacy_token_allowed(bool on) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  g_legacy_ok = on;
+}
 
 bool start(const char* token, HubInfoFn info, bool force_plain) {
   const std::size_t n = token != nullptr ? std::strlen(token) : 0;

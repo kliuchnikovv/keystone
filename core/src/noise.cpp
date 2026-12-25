@@ -243,13 +243,25 @@ Status Session::read_message(const std::uint8_t* in, std::size_t len,
     }
     // The initiator's static key, sealed. Opening it is what proves the key is
     // not merely claimed: only its owner could have produced this.
+    //
+    // The length is checked again right here, against this read. The floor
+    // above already guarantees it, but the guarantee is a constant computed
+    // somewhere else, and this is the line that would read past the end of the
+    // frame if the two ever drifted apart. The read happens inside mbedTLS, so
+    // no sanitizer we run would catch it.
+    constexpr std::size_t kSealedStatic = 32 + kOverhead;
     std::uint8_t rs_plain[32];
-    if (!decrypt_and_hash(in + at, 48, rs_plain, sizeof(rs_plain), got) || got != 32) {
+    if (len < at + kSealedStatic) {
+      fail();
+      return Status::BadMessage;
+    }
+    if (!decrypt_and_hash(in + at, kSealedStatic, rs_plain, sizeof(rs_plain), got) ||
+        got != 32) {
       fail();
       return Status::BadMessage;
     }
     std::memcpy(rs_.b, rs_plain, 32);
-    at += 48;
+    at += kSealedStatic;
     if (!crypto::x25519_dh(s_priv_, rs_, dh) || !mix_key(dh)) {
       fail();
       return Status::BadMessage;

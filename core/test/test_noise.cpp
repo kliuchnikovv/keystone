@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "core/device_keys.hpp"
 #include "core/noise.hpp"
 #include "noise_vectors.hpp"
 
@@ -246,4 +247,117 @@ TEST_CASE("a session that exhausts its nonce refuses to seal") {
   // And it stays refused: the counter never wraps back to a value it has
   // already used, because that would hand over the keystream.
   CHECK(init.seal(data, 1, msg, sizeof(msg), n) == Status::NonceExhausted);
+}
+
+// What the hub does on its socket: read message 1, then look the key up. The
+// handshake proves the caller owns the key; the list decides whether that key
+// may open the door. Those are two different questions, and Session answers
+// only the first.
+TEST_CASE("a responder refuses a static key that is not in the list") {
+  crypto::X25519Key allowed_priv{}, allowed_pub{};
+  crypto::X25519Key stranger_priv{}, stranger_pub{};
+  crypto::X25519Key hub_priv{}, hub_pub{};
+  REQUIRE(crypto::x25519_keypair(allowed_priv, allowed_pub));
+  REQUIRE(crypto::x25519_keypair(stranger_priv, stranger_pub));
+  REQUIRE(crypto::x25519_keypair(hub_priv, hub_pub));
+
+  DeviceKeys list;
+  REQUIRE(list.add(allowed_pub.b, "Anna's phone", DeviceKind::Phone, 1));
+
+  std::uint8_t msg[256], out[256];
+  std::size_t n = 0, m = 0;
+
+  SUBCASE("a phone on the list gets in") {
+    Session phone, hub;
+    phone.begin(Role::Initiator, allowed_priv, allowed_pub, hub_pub);
+    hub.begin(Role::Responder, hub_priv, hub_pub, crypto::X25519Key{});
+    REQUIRE(phone.write_message(nullptr, 0, msg, sizeof(msg), n) == Status::Ok);
+    REQUIRE(hub.read_message(msg, n, out, sizeof(out), m) == Status::Ok);
+    CHECK(list.find(hub.peer_static().b) != nullptr);
+  }
+
+  SUBCASE("a phone that is not on the list does not") {
+    Session phone, hub;
+    phone.begin(Role::Initiator, stranger_priv, stranger_pub, hub_pub);
+    hub.begin(Role::Responder, hub_priv, hub_pub, crypto::X25519Key{});
+    REQUIRE(phone.write_message(nullptr, 0, msg, sizeof(msg), n) == Status::Ok);
+    // The handshake itself succeeds — the stranger does own that key. It is
+    // the list that says no.
+    REQUIRE(hub.read_message(msg, n, out, sizeof(out), m) == Status::Ok);
+    CHECK(list.find(hub.peer_static().b) == nullptr);
+
+    // And the hub stops there: it never writes message 2, so the session
+    // never reaches transport and nothing can be sent through it.
+    CHECK_FALSE(hub.handshake_done());
+    std::size_t sn = 0;
+    const auto* data = reinterpret_cast<const std::uint8_t*>("x");
+    CHECK(hub.seal(data, 1, msg, sizeof(msg), sn) == Status::NeedMore);
+    CHECK(sn == 0);
+  }
+}
+
+// Review Focus 3.
+TEST_CASE("a truncated or oversized handshake message is refused") {
+  crypto::X25519Key ipriv{}, ipub{}, rpriv{}, rpub{};
+  REQUIRE(crypto::x25519_keypair(ipriv, ipub));
+  REQUIRE(crypto::x25519_keypair(rpriv, rpub));
+
+  // A genuine message 1 to cut up.
+  std::uint8_t good[256];
+  std::size_t good_len = 0;
+  {
+    Session phone;
+    phone.begin(Role::Initiator, ipriv, ipub, rpub);
+    REQUIRE(phone.write_message(nullptr, 0, good, sizeof(good), good_len) == Status::Ok);
+    REQUIRE(good_len == kMsg1Len);
+  }
+
+  // Every length short of a whole message. The middle ones matter most: a
+  // message of 33 bytes passes any check that only looks for the ephemeral
+  // key, and the next step reads the 48-byte sealed static key — 47 bytes
+  // past the end of the frame. The buffer here is sized to the message
+  // exactly, so that read is off the end of an allocation and a sanitizer
+  // sees it.
+  const std::size_t lengths[] = {0, 1, 31, 32, 33, 50, 79, 80, kMsg1Len - 1};
+  for (std::size_t len : lengths) {
+    INFO("length ", len);
+    Session hub;
+    hub.begin(Role::Responder, rpriv, rpub, crypto::X25519Key{});
+    std::vector<std::uint8_t> exact(good, good + len);
+    std::uint8_t out[256];
+    std::memset(out, 0xaa, sizeof(out));
+    std::size_t m = 4242;
+    CHECK(hub.read_message(exact.data(), len, out, sizeof(out), m) == Status::BadMessage);
+    CHECK(m == 0);
+    CHECK(out[0] == 0xaa);  // nothing was written
+    CHECK_FALSE(hub.handshake_done());
+  }
+
+  // One byte too many. There is no length field to disagree with, so this one
+  // is caught by the seal itself: the extra byte makes the payload section a
+  // different length than the sender authenticated.
+  {
+    Session hub;
+    hub.begin(Role::Responder, rpriv, rpub, crypto::X25519Key{});
+    std::uint8_t longer[256];
+    std::memcpy(longer, good, good_len);
+    longer[good_len] = 0x00;
+    std::uint8_t out[256];
+    std::size_t m = 4242;
+    CHECK(hub.read_message(longer, good_len + 1, out, sizeof(out), m) == Status::BadMessage);
+    CHECK(m == 0);
+    CHECK_FALSE(hub.handshake_done());
+  }
+
+  // A message 1 that is simply noise of the right length is refused too.
+  {
+    Session hub;
+    hub.begin(Role::Responder, rpriv, rpub, crypto::X25519Key{});
+    std::uint8_t junk[kMsg1Len];
+    std::memset(junk, 0x42, sizeof(junk));
+    std::uint8_t out[256];
+    std::size_t m = 4242;
+    CHECK(hub.read_message(junk, sizeof(junk), out, sizeof(out), m) == Status::BadMessage);
+    CHECK(m == 0);
+  }
 }
