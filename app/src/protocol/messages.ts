@@ -214,6 +214,19 @@ export interface Welcome {
   hub: HubInfo;
   /** The client got in with the hub's setup code: it gets no snapshot and may only scan and `setup.apply`. */
   setup?: boolean;
+  /**
+   * The hub knows which phone this is but has not been told to let it in. It
+   * gets this welcome and nothing else until somebody inside says yes. Without
+   * the flag the phone could not tell waiting from broken.
+   */
+  pending?: boolean;
+}
+
+/** Somebody is asking to be let in. Goes to every allowed client. */
+export interface DevicePendingEvent {
+  type: 'device_pending';
+  fingerprint: string;
+  kind: 'phone' | 'browser';
 }
 /**
  * The snapshot may be split into parts that each fit one frame. Part 0 resets the
@@ -234,6 +247,17 @@ export interface Snapshot {
   buttons?: Button[];
   groups?: Group[];
   devices?: AllowedDevice[];
+  /**
+   * The phone waiting to be let in, at most one. In the snapshot as well as in
+   * the event, so a client that connects after the knock can still say yes.
+   */
+  pending?: PendingDevice[];
+}
+
+/** A phone that has asked to be let in and is waiting for a yes. */
+export interface PendingDevice {
+  fingerprint: string;
+  kind: 'phone' | 'browser';
 }
 
 /**
@@ -433,6 +457,7 @@ export interface ErrorMsg {
 
 export type ServerMessage =
   | Welcome
+  | DevicePendingEvent
   | Snapshot
   | StateEvent
   | EntityEvent

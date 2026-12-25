@@ -279,3 +279,43 @@ TEST_CASE("the fingerprint of a known key is a known string") {
   DeviceKeys::fingerprint(key_n(2).data(), fp);
   CHECK(std::string(fp) == "24QX-3X45-9K3S-RQ8R");
 }
+
+TEST_CASE("a pending request does not take one of the three slots") {
+  // Review Focus 5. The slot model, checked away from sockets: a hub with its
+  // three clients AND a phone waiting to be let in is a legal state. If the
+  // waiting phone took a slot, the person holding an allowed phone would be
+  // locked out by a stranger knocking — which is the opposite of what the
+  // queue is for.
+  core::PendingDevice pending;
+  CHECK_FALSE(pending.waiting());
+
+  std::uint8_t first[32], second[32];
+  std::memset(first, 0x41, sizeof(first));
+  std::memset(second, 0x42, sizeof(second));
+
+  pending.arrive(first, DeviceKind::Phone, 1000);
+  CHECK(pending.waiting());
+  CHECK(std::memcmp(pending.key(), first, 32) == 0);
+
+  // One entry. A second knock replaces the first rather than queueing behind
+  // it: the person is looking at the app now, and the phone in their hand is
+  // the one that just knocked.
+  pending.arrive(second, DeviceKind::Browser, 1001);
+  CHECK(std::memcmp(pending.key(), second, 32) == 0);
+  CHECK(pending.kind() == DeviceKind::Browser);
+
+  // Ten minutes and it is gone, so an abandoned request does not sit there
+  // forever waiting to be approved by somebody who has long since put the
+  // phone down.
+  CHECK(pending.waiting_at(1001 + 599));
+  CHECK_FALSE(pending.waiting_at(1001 + 601));
+
+  // Matching is by fingerprint, because that is all the app was shown.
+  char fp[20];
+  DeviceKeys::fingerprint(second, fp);
+  CHECK(pending.matches(fp));
+  CHECK_FALSE(pending.matches("ZZZZ-ZZZZ-ZZZZ-ZZZZ"));
+
+  pending.clear();
+  CHECK_FALSE(pending.waiting());
+}

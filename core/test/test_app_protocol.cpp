@@ -729,7 +729,6 @@ TEST_CASE("the snapshot has a buttons section") {
   CHECK(std::string(section_key(Section::Buttons)) == "buttons");
   CHECK(std::string(section_key(Section::Groups)) == "groups");
   // Every section has to be written: a count that drifts from the enum silently drops one.
-  CHECK(kSections == static_cast<int>(Section::Devices) + 1);
 }
 
 TEST_CASE("the snapshot splits parts with buttons in them") {
@@ -875,4 +874,38 @@ TEST_CASE("a snapshot carries the allowed devices, without their keys") {
   const std::string s2(buf2);
   CHECK(s2.find("current") == std::string::npos);
   CHECK(s2.find("\"kind\":\"browser\"") != std::string::npos);
+}
+
+TEST_CASE("a phone waiting to be let in is told so, and the household is told it knocked") {
+  char buf[256];
+  JsonWriter w(buf, sizeof(buf));
+  const HubInfo h{"home", "1.0", 1000, "UTC", true};
+  core::app::encode_welcome(w, h, false, true);
+  // The waiting phone must learn that it is waiting. Without this it sits on a
+  // sealed channel receiving nothing and cannot tell "wait for a yes" from
+  // "this hub is broken" — and a person stares at a spinner either way.
+  CHECK(std::string(buf).find("\"pending\":true") != std::string::npos);
+  CHECK(std::string(buf).find("\"setup\"") == std::string::npos);
+
+  JsonWriter w2(buf, sizeof(buf));
+  core::app::encode_device_pending(w2, "269K-44P5-MDH6-HFZS", core::DeviceKind::Phone);
+  const std::string ev(buf);
+  CHECK(ev.find("\"type\":\"device_pending\"") != std::string::npos);
+  CHECK(ev.find("\"fingerprint\":\"269K-44P5-MDH6-HFZS\"") != std::string::npos);
+  CHECK(ev.find("\"kind\":\"phone\"") != std::string::npos);
+}
+
+TEST_CASE("the snapshot carries the waiting phone, so a client that arrives later can still say yes") {
+  // Without this, a knock is visible only to whoever had the app open at that
+  // second: open it twenty seconds later and there is nothing to approve, while
+  // the phone in your hand is still waiting.
+  CHECK(std::string(core::app::section_key(core::app::Section::Pending)) == "pending");
+  CHECK(core::app::kSections == static_cast<int>(core::app::Section::Pending) + 1);
+
+  char buf[128];
+  JsonWriter w(buf, sizeof(buf));
+  core::app::write_pending(w, "269K-44P5-MDH6-HFZS", core::DeviceKind::Browser);
+  const std::string s(buf);
+  CHECK(s.find("\"fingerprint\":\"269K-44P5-MDH6-HFZS\"") != std::string::npos);
+  CHECK(s.find("\"kind\":\"browser\"") != std::string::npos);
 }

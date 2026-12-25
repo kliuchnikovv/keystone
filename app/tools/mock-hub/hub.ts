@@ -6,6 +6,7 @@ import { createServer as createHttpsServer, type Server as HttpsServer } from 'n
 import { WebSocketServer, type WebSocket, type RawData } from 'ws';
 import { x25519 } from '@noble/curves/ed25519.js';
 import { NoiseSession } from '../../src/protocol/noise';
+import { fingerprint, fromHex } from '../../src/devicekeycore';
 import {
   MAX_FRAME_BYTES,
   PROTOCOL_VERSION,
@@ -36,6 +37,7 @@ import {
 } from '../../src/protocol/messages';
 
 import { gestureOfEvent } from '../../src/model/buttons';
+import { nameProblem } from '../../src/model/names';
 
 const GESTURE_NAMES: GestureName[] = ['on', 'off', 'press', 'up', 'down', 'hold', 'double', 'triple'];
 const BUTTON_OPS: ButtonOp[] = ['none', 'set', 'toggle', 'dim_up', 'dim_down', 'scene'];
@@ -100,6 +102,12 @@ interface ClientInfo {
   helloTimer: ReturnType<typeof setTimeout>;
   /** The sealed channel, once this client starts the handshake. */
   noise?: NoiseSession;
+  /**
+   * Waiting to be let in: a sealed channel and the welcome that says so, and
+   * nothing else. It does not count towards the client limit — a stranger
+   * knocking must not lock out the person holding an allowed phone.
+   */
+  pending: boolean;
 }
 
 const DEVICE_FIRST_ENTITY = 0x0100;
@@ -214,6 +222,14 @@ export class MockHub {
   readonly channelPub: Uint8Array;
   /** The devices allowed on the sealed channel, by public key (hex). */
   readonly allowedDeviceKeys = new Set<string>();
+  /**
+   * Whether this hub has ever had a device. A hub that never has cannot have
+   * anybody inside to approve a newcomer, so a knock there would be a dead
+   * end; the first phone is enrolled by the console or by setup.
+   */
+  everEnrolled = false;
+  /** The one phone waiting to be let in: its key, and what it calls itself. */
+  pending: { key: string; kind: 'phone' | 'browser' } | null = null;
   readonly opts: Required<MockHubOptions>;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   /** When set, every command is answered with this ACK status (and changes nothing unless 'ok'). */
@@ -278,7 +294,9 @@ export class MockHub {
     return `${this.https ? 'wss' : 'ws'}://127.0.0.1:${this.port}/ws`;
   }
   get clientCount(): number {
-    return [...this.clients].filter((c) => c.authed).length;
+    // A phone that is only asking is not a client of the home, and must not
+    // count against the limit — as the firmware counts it.
+    return [...this.clients].filter((c) => c.authed && !c.pending).length;
   }
 
   async close(): Promise<void> {
@@ -412,6 +430,7 @@ export class MockHub {
       ws,
       ip,
       authed: false,
+      pending: false,
       setupOnly: false,
       helloTimer: setTimeout(() => {
         this.sendTo(ws, { type: 'error', code: 'unauthorized', message: 'hello timeout' });
@@ -444,7 +463,12 @@ export class MockHub {
         // been told to be fussy, which is what most tests want.
         const hex = Array.from(peerStatic, (b) => b.toString(16).padStart(2, '0')).join('');
         if (this.allowedDeviceKeys.size > 0 && !this.allowedDeviceKeys.has(hex)) {
-          return this.fail(c, 'unauthorized');
+          // Not on the list. If this home has somebody inside to ask, the
+          // handshake still completes and the phone waits; if it does not,
+          // there is nobody to say yes and the request would hang forever.
+          if (!this.everEnrolled) return this.fail(c, 'unauthorized');
+          c.pending = true;
+          this.pending = { key: hex, kind: 'phone' };
         }
         c.noise = session;
         c.ws.send(session.writeMessage2());
@@ -503,7 +527,9 @@ export class MockHub {
   private hello(c: ClientInfo, msg: Record<string, unknown>): void {
     // Counted here rather than at accept, as the firmware does: the answer
     // then travels on the sealed channel, where a client can read it.
-    if (this.clientCount >= MAX_CLIENTS) {
+    // A phone that is only asking does not take one of the slots, so it is
+    // never turned away as busy.
+    if (!c.pending && this.clientCount >= MAX_CLIENTS) {
       this.sendTo(c.ws, { type: 'error', code: 'busy' });
       c.ws.close();
       return;
@@ -532,13 +558,29 @@ export class MockHub {
     clearTimeout(c.helloTimer);
     c.authed = true;
     c.setupOnly = viaSetup;
+    if (c.pending && this.pending !== null) {
+      // The client names itself; the hub cannot tell a browser from a phone by
+      // its key, and the person deciding needs to recognise the thing in hand.
+      const browser = typeof msg.client === 'string' && msg.client.includes('web');
+      this.pending = { ...this.pending, kind: browser ? 'browser' : 'phone' };
+      for (const other of this.clients) {
+        if (other !== c && other.authed && !other.pending) {
+          this.sendTo(other.ws, {
+            type: 'device_pending',
+            fingerprint: fingerprint(fromHex(this.pending.key) ?? new Uint8Array(32)),
+            kind: this.pending.kind,
+          });
+        }
+      }
+    }
     this.sendTo(c.ws, {
       type: 'welcome',
       v: PROTOCOL_VERSION,
       hub: this.hubInfo(),
       ...(viaSetup ? { setup: true } : {}),
+      ...(c.pending ? { pending: true } : {}),
     });
-    if (!viaSetup) this.sendSnapshot(c.ws);
+    if (!viaSetup && !c.pending) this.sendSnapshot(c.ws);
   }
 
   /** Send the whole picture, in parts of `snapshotChunk` entities if configured. */
@@ -553,7 +595,21 @@ export class MockHub {
         last: lastEntities,
         entities: this.entities.slice(i, i + n),
         ...(lastEntities
-          ? { chips: this.chips, rules: this.rules, schedules: this.schedules, timers: this.timerList(), scenes: this.scenes, buttons: this.buttons.map((b) => ({ ...b, bound_to: b.bound_to ?? 0 })), groups: this.groups }
+          ? {
+              chips: this.chips,
+              rules: this.rules,
+              schedules: this.schedules,
+              timers: this.timerList(),
+              scenes: this.scenes,
+              buttons: this.buttons.map((b) => ({ ...b, bound_to: b.bound_to ?? 0 })),
+              groups: this.groups,
+              // Whoever opens the app after the knock still has to be able to
+              // say yes, so the request travels in the snapshot as well.
+              pending:
+                this.pending === null
+                  ? []
+                  : [{ fingerprint: fingerprint(fromHex(this.pending.key) ?? new Uint8Array(32)), kind: this.pending.kind }],
+            }
           : {}),
       });
       if (lastEntities) break;
@@ -1263,6 +1319,33 @@ export class MockHub {
       }
       case 'wifi.forget': {
         this.wifiForgetCalls += 1;
+        return ok();
+      }
+      case 'device.approve': {
+        const { fingerprint: want, name } = args;
+        if (typeof want !== 'string' || want === '') return no('bad_args', 'fingerprint');
+        if (typeof name !== 'string' || nameProblem(name) !== null) return no('bad_args', 'name');
+        // By fingerprint, never by key: the key comes out of the waiting
+        // request, so approving can only ever let in the phone the hub is
+        // already talking to.
+        if (this.pending === null) return no('not_found', 'nothing is waiting');
+        const key = fromHex(this.pending.key) ?? new Uint8Array(32);
+        if (fingerprint(key) !== want) return no('not_found', 'nothing is waiting under that fingerprint');
+        this.allowedDeviceKeys.add(this.pending.key);
+        this.pending = null;
+        for (const other of this.clients) {
+          if (other.pending && other.noise !== undefined) {
+            // The person just said yes; the phone in their hand should start
+            // working, not have to be reconnected.
+            other.pending = false;
+            this.sendSnapshot(other.ws);
+          } else if (other.authed) {
+            // And everybody else sees the request go, the way the firmware does
+            // it: the list of who is allowed and who is asking are both part of
+            // the structure, so a change to either re-sends the snapshot.
+            this.sendSnapshot(other.ws);
+          }
+        }
         return ok();
       }
       case 'device.ota': {

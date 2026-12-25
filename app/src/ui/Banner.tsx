@@ -27,6 +27,12 @@ export function connectionNotice(s: HomeState): { text: string; tone: 'warn' | '
       return { text: 'This app and the hub speak different protocol versions', tone: 'bad' };
     case 'untrusted':
       return { text: untrustedText(s.error), tone: 'bad' };
+    case 'pending':
+      // Not an error: the hub knows this phone and is waiting for somebody
+      // inside the home to say yes. Telling the person what to do next is the
+      // whole point — otherwise a sealed channel with nothing on it looks
+      // exactly like a hub that is broken.
+      return { text: 'Waiting to be let in — approve this phone on one already in the home', tone: 'warn' };
     case 'closed':
       return { text: `Not connected${staleNote(s)}`, tone: 'bad' };
   }

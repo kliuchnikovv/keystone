@@ -1350,13 +1350,20 @@ Outcome device_revoke_parse(const Reader& r, int args, char* fingerprint, std::s
  *  is required — a list of fingerprints with no names is a list nobody can act
  *  on at the moment one phone has to go. */
 template <typename Reader>
-Outcome device_approve_parse(const Reader& r, int args, std::uint8_t key[32], char* name,
-                             std::size_t name_cap) {
-  char hex[80] = {};
-  if (!r.get_string(r.find(args, "key"), hex, sizeof(hex)) || !parse_hex_key(hex, key)) {
-    return Outcome::fail(Err::BadArgs, "key: 64 hex characters");
+Outcome device_approve_parse(const Reader& r, int args, char* fingerprint, std::size_t fp_cap,
+                             char* name, std::size_t name_cap) {
+  // By fingerprint, not by key: the fingerprint is all the app was ever shown
+  // (the device_pending event carries it), and the key the hub is about to
+  // trust must be the one that actually finished the handshake, not one a
+  // request could name. A client that could hand over a key would be choosing
+  // what the hub trusts; naming the waiting request can only approve the phone
+  // the hub is already talking to.
+  if (!r.get_string(r.find(args, "fingerprint"), fingerprint, fp_cap) || fingerprint[0] == '\0') {
+    return Outcome::fail(Err::BadArgs, "fingerprint");
   }
-  if (!r.get_string(r.find(args, "name"), name, name_cap) || name[0] == '\0') {
+  // The same rule as name.set: the list is read by a person deciding which
+  // phone to throw out, so every row has to be nameable.
+  if (!r.get_string(r.find(args, "name"), name, name_cap) || !detail::valid_entity_name(name)) {
     return Outcome::fail(Err::BadArgs, "name");
   }
   return Outcome::done();

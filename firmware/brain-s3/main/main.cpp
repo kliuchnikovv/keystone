@@ -4477,6 +4477,11 @@ struct AppSource {
       case core::app::Section::Buttons: return n_buttons;
       case core::app::Section::Groups: return n_groups;
       case core::app::Section::Devices: return appsrv::device_count();
+      case core::app::Section::Pending: {
+        char fp[20];
+        core::DeviceKind k = core::DeviceKind::Phone;
+        return appsrv::pending_device(fp, k, static_cast<std::uint32_t>(time(nullptr))) ? 1u : 0u;
+      }
     }
     return 0;
   }
@@ -4521,6 +4526,14 @@ struct AppSource {
       case core::app::Section::Devices: {
         core::DeviceKey d{};
         if (appsrv::device_at(i, d)) core::app::write_device(w, d);
+        break;
+      }
+      case core::app::Section::Pending: {
+        char fp[20];
+        core::DeviceKind k = core::DeviceKind::Phone;
+        if (appsrv::pending_device(fp, k, static_cast<std::uint32_t>(time(nullptr)))) {
+          core::app::write_pending(w, fp, k);
+        }
         break;
       }
     }
@@ -4607,6 +4620,17 @@ struct AppSource {
       mix(dk.pub, sizeof(dk.pub));
       mix(dk.name, std::strlen(dk.name));
       mix(&dk.kind, 1);
+    }
+    // And who is asking. A knock that was not in the fingerprint would reach
+    // only the clients connected at that second, and a client that arrived
+    // afterwards would see nothing to approve.
+    {
+      char fp[20];
+      core::DeviceKind pk = core::DeviceKind::Phone;
+      if (appsrv::pending_device(fp, pk, static_cast<std::uint32_t>(time(nullptr)))) {
+        mix(fp, std::strlen(fp));
+        mix(&pk, 1);
+      }
     }
     return h;
   }
@@ -5287,6 +5311,21 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
         }
       }
       if (!done) o = Outcome::fail(Err::NotFound, "no such device");
+    }
+  } else if (!std::strcmp(op, "device.approve")) {
+    char want[24] = {};
+    char name[core::kMaxDeviceNameBytes + 1] = {};
+    o = core::app::device_approve_parse(reader, m.args, want, sizeof(want), name, sizeof(name));
+    if (o.ok) {
+      std::uint8_t key[32];
+      // The key comes out of the waiting request, not out of the frame.
+      if (appsrv::approve_pending(want, name, static_cast<std::uint32_t>(time(nullptr)), key)) {
+        persist_device_keys();
+        appsrv::set_enrolled(true);
+        ESP_LOGW(kTag, "app: device %s (%s) was let in", name, want);
+      } else {
+        o = Outcome::fail(Err::NotFound, "nothing is waiting under that fingerprint");
+      }
     }
   } else if (!std::strcmp(op, "device.list")) {
     // Nothing to do: the list is a snapshot section, and the reply below makes
@@ -7436,7 +7475,18 @@ extern "C" void app_main(void) {
           }
         }
         auto drain_inbound = [&](appsrv::Inbound& in) {
-          if (in.kind == appsrv::Inbound::Kind::Connected && in.setup_only) {
+          if (in.kind == appsrv::Inbound::Kind::Pending) {
+            // The waiting phone gets nothing; everybody already inside is told
+            // it knocked, so whoever has the app open can say yes. The
+            // fingerprint is what they compare against the one on its screen.
+            char fp[20];
+            core::DeviceKeys::fingerprint(in.peer_pub, fp);
+            char buf[160];
+            core::JsonWriter w(buf, sizeof(buf));
+            core::app::encode_device_pending(w, fp, in.kind_of_device);
+            hub_broadcast(buf, w.size());
+            ESP_LOGI(kTag, "app: device %s is asking to be let in", fp);
+          } else if (in.kind == appsrv::Inbound::Kind::Connected && in.setup_only) {
             // A setup client gets the welcome and nothing about the home.
           } else if (in.kind == appsrv::Inbound::Kind::Connected) {
             AppSource src(reg, rules, schedule_table, timer_table, scene_store, coord, t);

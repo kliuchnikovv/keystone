@@ -4,6 +4,7 @@ import { x25519 } from '@noble/curves/ed25519.js';
 import { HubClient, HubError, type HubClientOptions, type SocketLike } from '../src/protocol/client';
 import { attrValue, initialState, type HomeState } from '../src/protocol/store';
 import { MockHub, MAX_CLIENTS, defaultEntities } from '../tools/mock-hub/hub';
+import { fingerprint, publicFrom, toHex } from '../src/devicekeycore';
 
 const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLike;
 
@@ -115,6 +116,93 @@ describe('handshake', () => {
     c.connect();
     await until(() => c.getSnapshot().status === 'untrusted' || c.getSnapshot().status === 'reconnecting', 'refused');
     hub.allowedDeviceKeys.clear();
+  });
+
+  it('an unknown phone waits to be let in instead of being turned away', async () => {
+    // A home that already has a phone can be asked. The hub finishes the
+    // handshake so it knows WHICH phone is asking — a request nobody can
+    // identify is a request nobody can safely approve — and then tells the
+    // phone it is waiting. Anything else and a second phone could only ever
+    // be added at the console.
+    hub.allowedDeviceKeys.add('00'.repeat(32));
+    hub.everEnrolled = true;
+    const c = client();
+    c.connect();
+    await until(() => c.getSnapshot().status === 'pending', 'the phone is told it is waiting');
+    // Waiting is not connected: no snapshot, and it costs the household none
+    // of its three slots.
+    expect(c.getSnapshot().entities).toEqual([]);
+    expect(hub.clientCount).toBe(0);
+    hub.allowedDeviceKeys.clear();
+    hub.everEnrolled = false;
+  });
+
+  it('a phone already in the home is told who is knocking, in the event and in the snapshot', async () => {
+    // Both, and for different people: the event reaches whoever has the app
+    // open at that second, the snapshot reaches whoever opens it afterwards.
+    // With only the event, a knock twenty seconds before you look is invisible
+    // and the phone in your hand waits for a yes that cannot be given.
+    const otherPriv = Uint8Array.from({ length: 32 }, (_, i) => (i * 11 + 3) & 0xff);
+    const otherPub = publicFrom(otherPriv);
+    hub.allowedDeviceKeys.add(toHex(testDeviceKey.pub));
+    hub.everEnrolled = true;
+
+    const inside = client();
+    inside.connect();
+    await until(() => inside.getSnapshot().status === 'ready', 'the allowed phone is in');
+
+    const knocking = client({ deviceKey: { priv: otherPriv, pub: otherPub } });
+    knocking.connect();
+    await until(() => knocking.getSnapshot().status === 'pending', 'the new phone waits');
+    await until(() => inside.getSnapshot().pendingDevices.length === 1, 'the home is told');
+    expect(inside.getSnapshot().pendingDevices[0]).toEqual({
+      fingerprint: fingerprint(otherPub),
+      kind: 'phone',
+    });
+
+    // And the half the event cannot cover: somebody who opens the app now.
+    const later = client();
+    later.connect();
+    await until(() => later.getSnapshot().status === 'ready', 'a second allowed client');
+    expect(later.getSnapshot().pendingDevices).toEqual([
+      { fingerprint: fingerprint(otherPub), kind: 'phone' },
+    ]);
+
+    later.close();
+    knocking.close();
+    inside.close();
+    hub.allowedDeviceKeys.clear();
+    hub.everEnrolled = false;
+  });
+
+  it('a yes from inside turns the waiting phone into an ordinary client', async () => {
+    const otherPriv = Uint8Array.from({ length: 32 }, (_, i) => (i * 13 + 5) & 0xff);
+    const otherPub = publicFrom(otherPriv);
+    hub.allowedDeviceKeys.add(toHex(testDeviceKey.pub));
+    hub.everEnrolled = true;
+
+    const inside = client();
+    inside.connect();
+    await until(() => inside.getSnapshot().status === 'ready', 'the allowed phone is in');
+
+    const knocking = client({ deviceKey: { priv: otherPriv, pub: otherPub } });
+    knocking.connect();
+    await until(() => knocking.getSnapshot().status === 'pending', 'it waits');
+
+    // Named by the fingerprint the app was shown, and given a name a person can
+    // later recognise in the list when one phone has to go.
+    await inside.req('device.approve', { fingerprint: fingerprint(otherPub), name: "Anna's phone" });
+
+    // Not reconnected: the person said yes and the phone in their hand starts
+    // working. A reconnect would also work, but it would show as a stall.
+    await until(() => knocking.getSnapshot().status === 'ready', 'it is in');
+    expect(knocking.getSnapshot().entities.length).toBeGreaterThan(0);
+    expect(inside.getSnapshot().pendingDevices).toEqual([]);
+
+    knocking.close();
+    inside.close();
+    hub.allowedDeviceKeys.clear();
+    hub.everEnrolled = false;
   });
 
   it('a client with no hub key refuses to connect at all', async () => {

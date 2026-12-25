@@ -1,7 +1,7 @@
 // What the client knows about the home, and the pure function that updates it from
 // hub messages. Immutable: every change returns a new object (cheap structural
 // sharing), so it plugs straight into React's useSyncExternalStore.
-import type { AllowedDevice, Button, Chip, DeviceOtaSession, Entity, Group, HubInfo, MatterEvent, Rule, Scene, Schedule, ServerMessage, Timer } from './messages';
+import type { AllowedDevice, PendingDevice, Button, Chip, DeviceOtaSession, Entity, Group, HubInfo, MatterEvent, Rule, Scene, Schedule, ServerMessage, Timer } from './messages';
 
 export type ConnectionStatus =
   | 'idle' // not started
@@ -12,6 +12,10 @@ export type ConnectionStatus =
   | 'unauthorized' // wrong token: fatal, no retry
   | 'incompatible' // protocol version mismatch: fatal
   | 'untrusted' // the hub's certificate is not the pinned one (or pinning is impossible here): fatal
+  // The hub knows which phone this is but has not been told to let it in. Not
+  // an error and not retried: the channel stays open and the hub will say so
+  // the moment somebody inside approves it.
+  | 'pending'
   | 'closed'; // close() was called
 
 export interface HomeState {
@@ -33,6 +37,8 @@ export interface HomeState {
   buttons: Button[];
   /** Who is allowed to control this home. */
   allowedDevices: AllowedDevice[];
+  /** Phones asking to be let in — at most one, as the hub keeps one request. */
+  pendingDevices: PendingDevice[];
   deviceOta: Record<number, DeviceOtaSession>;
   matter: MatterEvent | null;
 }
@@ -52,6 +58,7 @@ export const initialState: HomeState = {
   groups: [],
   buttons: [],
   allowedDevices: [],
+  pendingDevices: [],
   deviceOta: {},
   matter: null,
 };
@@ -97,7 +104,16 @@ function mergePreviousReadings(incoming: Entity, previous: Entity | undefined): 
 export function reduce(s: HomeState, m: ServerMessage): HomeState {
   switch (m.type) {
     case 'welcome':
-      return { ...s, hub: m.hub };
+      // A welcome that says "pending" is the end of the conversation for now:
+      // no snapshot is coming, so the status has to settle here or the app sits
+      // in 'authenticating' forever with nothing to show the person.
+      return m.pending === true
+        ? { ...s, hub: m.hub, status: 'pending', error: null }
+        : { ...s, hub: m.hub };
+    case 'device_pending':
+      // Somebody is knocking. Kept in state so the screen can offer the yes;
+      // the snapshot carries the same thing for a client that arrives later.
+      return { ...s, pendingDevices: [{ fingerprint: m.fingerprint, kind: m.kind }] };
     case 'snapshot': {
       // Part 0 starts over; every part appends; the last one makes the state ready.
       const base = (m.part ?? 0) === 0 ? initialState : s;
@@ -117,6 +133,7 @@ export function reduce(s: HomeState, m: ServerMessage): HomeState {
         groups: [...base.groups, ...(m.groups ?? [])],
         buttons: [...base.buttons, ...(m.buttons ?? []).map(withoutZeroBinding)],
         allowedDevices: [...base.allowedDevices, ...(m.devices ?? [])],
+        pendingDevices: [...base.pendingDevices, ...(m.pending ?? [])],
       };
       return (m.last ?? true) ? { ...next, status: 'ready', error: null } : next;
     }

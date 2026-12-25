@@ -54,6 +54,11 @@ struct Client {
   bool sealed = false;
   std::uint8_t peer_pub[32] = {};
   bool setup_only = false;        // authenticated with the setup code
+  // Waiting to be let in: the handshake finished, so the channel is sealed and
+  // we know which device this is, but its key is not on the list. It gets the
+  // welcome and nothing else. It does NOT count towards kMaxClients: a stranger
+  // knocking must not lock out the person holding an allowed phone.
+  bool pending = false;
   std::uint32_t gen = 0;          // bumped on every accept: stale queued frames are dropped
   std::uint32_t deadline_ms = 0;  // handshake deadline
   std::uint32_t ip = 0;
@@ -81,6 +86,9 @@ core::crypto::X25519Key g_id_priv{}, g_id_pub{};
 bool g_have_identity = false;
 core::DeviceKeys* g_allowed = nullptr;
 bool g_enrolled = false;
+// The one phone waiting to be let in. Memory only, one entry, ten minutes — see
+// core::PendingDevice for why each of those is deliberate.
+core::PendingDevice g_pending;
 bool g_legacy_ok = false;
 
 // An IK responder spends four X25519 operations — about 700 ms on this chip
@@ -173,7 +181,7 @@ void clear_failures(std::uint32_t ip) {
 
 std::size_t authed_count_locked() {
   std::size_t n = 0;
-  for (auto& c : g_clients) if (c.fd >= 0 && c.authed) ++n;
+  for (auto& c : g_clients) if (c.fd >= 0 && c.authed && !c.pending) ++n;
   return n;
 }
 
@@ -235,6 +243,7 @@ void compute_fingerprint() {
 void reset_slot_locked(Client& c) {
   c.authed = false;
   c.setup_only = false;
+  c.pending = false;
   c.sealed = false;
   c.noise = core::noise::Session{};
   std::memset(c.peer_pub, 0, sizeof(c.peer_pub));
@@ -433,6 +442,7 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
 
     bool good = false;
     bool via_setup = false;
+    bool via_pending = false;
     if (sealed_now) {
       // The Noise handshake already proved which device this is. The list is
       // read again all the same: a key revoked in the seconds between the
@@ -441,6 +451,9 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
       Guard g;
       Client* c = find_locked(fd);
       good = c != nullptr && g_allowed != nullptr && g_allowed->find(c->peer_pub) != nullptr;
+      // A device that is waiting to be let in is a legitimate client of a very
+      // small protocol: it gets the welcome that says so, and nothing else.
+      if (!good && c != nullptr && c->pending) good = via_pending = true;
     } else if (m.token_ok) {
       Guard g;
       good = g_token[0] != '\0' && ct_equal(m.token, g_token);
@@ -462,7 +475,9 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
     bool busy = false;
     {
       Guard g;
-      busy = authed_count_locked() >= kMaxClients;
+      // A phone that is only asking does not take one of the three, so it is
+      // never turned away as "busy" — and never costs the household a slot.
+      busy = !via_pending && authed_count_locked() >= kMaxClients;
       if (!busy) {
         if (Client* c = find_locked(fd)) {
           c->authed = true;
@@ -477,12 +492,21 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
     }
     HubInfo info{"home", "?", 0, "UTC", false};
     if (g_info != nullptr) g_info(info);
-    encode_welcome(w, info, via_setup);
+    encode_welcome(w, info, via_setup, via_pending);
     reply(req, w);
     Inbound in{};
-    in.kind = Inbound::Kind::Connected;
+    in.kind = via_pending ? Inbound::Kind::Pending : Inbound::Kind::Connected;
     in.fd = fd;
     in.setup_only = via_setup;
+    // The client names itself in `hello`; a browser cannot hold a key the way a
+    // phone's keychain does, and the person deciding should see which it is.
+    in.kind_of_device = core::DeviceKind::Phone;
+    if (via_pending) {
+      const bool browser = m.client[0] != '\0' && std::strstr(m.client, "web") != nullptr;
+      in.kind_of_device = browser ? core::DeviceKind::Browser : core::DeviceKind::Phone;
+      Guard g;
+      if (g_pending.waiting()) g_pending.arrive(g_pending.key(), in.kind_of_device, now_ms() / 1000);
+    }
     {
       Guard g;
       if (Client* c = find_locked(fd)) std::memcpy(in.peer_pub, c->peer_pub, 32);
@@ -623,14 +647,18 @@ esp_err_t handshake(httpd_req_t* req, int fd, const std::uint8_t* in, std::size_
     Guard g;
     allowed = g_allowed != nullptr && g_allowed->find(peer) != nullptr;
   }
-  if (!allowed) {
+  // A hub that has never had a device cannot have anybody inside to say yes,
+  // so the queue would be a dead end: the first phone is enrolled by the
+  // console or by setup, and only then does knocking mean anything.
+  const bool queueable = allowed ? false : g_enrolled;
+  if (!allowed && !queueable) {
     note_failure(ip);
     char fp[20];
     core::DeviceKeys::fingerprint(peer, fp);
     // Logged, not answered. The device is told nothing, because a reply that
     // distinguishes "not on the list" from "wrong hub" is a question anyone
     // can ask the hub over and over.
-    ESP_LOGW(kTag, "fd=%d: device %s is not on the list", fd, fp);
+    ESP_LOGW(kTag, "fd=%d: device %s is not on the list and this hub has nobody to ask", fd, fp);
     return ESP_FAIL;
   }
 
@@ -646,7 +674,23 @@ esp_err_t handshake(httpd_req_t* req, int fd, const std::uint8_t* in, std::size_
     if (c == nullptr) return ESP_FAIL;  // it hung up while we were computing
     c->noise = session;
     c->sealed = true;
+    c->pending = queueable;
     std::memcpy(c->peer_pub, peer, 32);
+    if (queueable) {
+      // One entry. A second knock replaces the first and the first's socket
+      // goes: its request no longer exists, and leaving it open would let it
+      // sit there looking like it is still being considered.
+      for (auto& other : g_clients) {
+        if (other.fd >= 0 && other.fd != fd && other.pending) {
+          ESP_LOGI(kTag, "fd=%d: a newer phone is asking, dropping the earlier request", other.fd);
+          httpd_sess_trigger_close(g_server, other.fd);
+        }
+      }
+      // The kind is not knowable from a key; the device says it in its hello,
+      // and that is also when the household is told, because a phone that
+      // finished a handshake and then said nothing has not really asked.
+      g_pending.arrive(peer, core::DeviceKind::Phone, now_ms() / 1000);
+    }
   }
 
   char fp[20];
@@ -790,6 +834,36 @@ bool allow_device(const std::uint8_t pub[32], const char* name, core::DeviceKind
   if (g_allowed == nullptr) return false;
   if (!g_allowed->add(pub, name, kind, now_s)) return false;
   g_enrolled = true;
+  return true;
+}
+
+bool approve_pending(const char* fingerprint, const char* name, std::uint32_t now_s,
+                     std::uint8_t out_key[32]) {
+  std::uint8_t key[32];
+  core::DeviceKind kind = core::DeviceKind::Phone;
+  {
+    Guard g;
+    if (!g_pending.waiting_at(now_s) || !g_pending.matches(fingerprint)) return false;
+    std::memcpy(key, g_pending.key(), 32);
+    kind = g_pending.kind();
+    if (g_allowed == nullptr || !g_allowed->add(key, name, kind, now_s)) return false;
+    g_pending.clear();
+    // The waiting client becomes an ordinary one in the same breath. Making it
+    // reconnect would work, but the person just said yes and the phone in their
+    // hand should simply start working.
+    for (auto& c : g_clients) {
+      if (c.fd >= 0 && c.pending && std::memcmp(c.peer_pub, key, 32) == 0) c.pending = false;
+    }
+  }
+  std::memcpy(out_key, key, 32);
+  return true;
+}
+
+bool pending_device(char fingerprint[20], core::DeviceKind& kind, std::uint32_t now_s) {
+  Guard g;
+  if (!g_pending.waiting_at(now_s)) return false;
+  core::DeviceKeys::fingerprint(g_pending.key(), fingerprint);
+  kind = g_pending.kind();
   return true;
 }
 

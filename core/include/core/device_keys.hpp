@@ -220,4 +220,70 @@ class DeviceKeys {
   std::size_t count_ = 0;
 };
 
+/**
+ * The one phone waiting to be let in.
+ *
+ * A key the hub does not know still completes the handshake — otherwise a new
+ * phone could never get in without the console — but the client that owns it
+ * sits here, with no snapshot, no events and no commands, until somebody
+ * already inside says yes. It does NOT take one of the hub's client slots: a
+ * stranger knocking must not lock out the person holding an allowed phone.
+ *
+ * One entry, ten minutes, memory only. One entry because the person is looking
+ * at the app now and the phone that just knocked is the one in their hand; ten
+ * minutes so an abandoned request does not sit there waiting for somebody who
+ * has put the phone down; memory only because a request that survived a reboot
+ * would be a request nobody remembers making.
+ *
+ * The cost of letting an unknown key finish the handshake is that anyone in
+ * reach can occupy this one slot, and a real new phone then has to knock
+ * again. The alternative — refusing unknown keys outright — means no phone
+ * can ever be added without the console, which is worse for every household
+ * that has one. The handshake rate limit is what keeps the cost to the queue
+ * rather than to the processor.
+ */
+class PendingDevice {
+ public:
+  static constexpr std::uint32_t kWindowSeconds = 600;
+
+  void arrive(const std::uint8_t pub[32], DeviceKind kind, std::uint32_t now_s) noexcept {
+    std::memcpy(key_, pub, 32);
+    kind_ = kind;
+    at_ = now_s;
+    waiting_ = true;
+  }
+
+  void clear() noexcept {
+    waiting_ = false;
+    std::memset(key_, 0, sizeof(key_));
+    at_ = 0;
+  }
+
+  bool waiting() const noexcept { return waiting_; }
+
+  /** Whether a request is still open at this moment. */
+  bool waiting_at(std::uint32_t now_s) const noexcept {
+    return waiting_ && now_s >= at_ && now_s - at_ <= kWindowSeconds;
+  }
+
+  const std::uint8_t* key() const noexcept { return key_; }
+  DeviceKind kind() const noexcept { return kind_; }
+  std::uint32_t arrived_at() const noexcept { return at_; }
+
+  /** By fingerprint, because that is all the app was ever shown. */
+  bool matches(const char* fingerprint) const noexcept {
+    if (!waiting_ || fingerprint == nullptr) return false;
+    char fp[20];
+    DeviceKeys::fingerprint(key_, fp);
+    return std::strcmp(fp, fingerprint) == 0;
+  }
+
+ private:
+  std::uint8_t key_[32] = {};
+  DeviceKind kind_ = DeviceKind::Phone;
+  std::uint32_t at_ = 0;
+  bool waiting_ = false;
+};
+
+
 }  // namespace core

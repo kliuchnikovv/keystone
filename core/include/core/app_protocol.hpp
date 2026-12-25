@@ -338,11 +338,37 @@ inline void write_hub_info(JsonWriter& w, const HubInfo& h) noexcept {
 
 // `setup`: the client authenticated with the setup code (docs/app-protocol.md §11). It gets no snapshot and may
 // only scan for networks and send `setup.apply`.
-inline void encode_welcome(JsonWriter& w, const HubInfo& h, bool setup = false) noexcept {
+inline void encode_welcome(JsonWriter& w, const HubInfo& h, bool setup = false,
+                           bool pending = false) noexcept {
   w.begin_object().kv("type", "welcome").kv("v", kProtocolVersion).key("hub");
   write_hub_info(w, h);
   if (setup) w.kv("setup", true);
+  // A phone whose key the hub does not know yet gets a sealed channel and
+  // nothing else until somebody inside says yes. It has to be told that, or it
+  // cannot tell waiting from broken — and a person watches a spinner either way.
+  if (pending) w.kv("pending", true);
   w.end_object();
+}
+
+// The same phone, in the snapshot: a client that connects after the knock has to
+// be able to see it, or saying yes depends on having had the app open at that
+// second. At most one, so the section holds zero rows or one.
+inline void write_pending(JsonWriter& w, const char* fingerprint, DeviceKind kind) noexcept {
+  w.begin_object()
+      .kv("fingerprint", fingerprint)
+      .kv("kind", kind == DeviceKind::Browser ? "browser" : "phone")
+      .end_object();
+}
+
+// Somebody is asking to be let in. Goes to every allowed client, so whoever has
+// the app open can say yes; the fingerprint is what they compare against the
+// one shown on the phone that is knocking.
+inline void encode_device_pending(JsonWriter& w, const char* fingerprint, DeviceKind kind) noexcept {
+  w.begin_object()
+      .kv("type", "device_pending")
+      .kv("fingerprint", fingerprint)
+      .kv("kind", kind == DeviceKind::Browser ? "browser" : "phone")
+      .end_object();
 }
 
 // The hub's own facts changed (its location, the clock became known): the whole object again.
@@ -1130,8 +1156,8 @@ inline void write_device(JsonWriter& w, const DeviceKey& d) noexcept {
 // part with "last":true completes it. A Source provides, per section, a count and
 // a writer for item i (the brain adapts its registry, rules, … to this):
 //   size_t count(Section) ; void write(Section, size_t i, JsonWriter&)
-enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes, Buttons, Groups, Devices };
-inline constexpr int kSections = 9;
+enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes, Buttons, Groups, Devices, Pending };
+inline constexpr int kSections = 10;
 
 inline const char* section_key(Section s) noexcept {
   switch (s) {
@@ -1144,6 +1170,7 @@ inline const char* section_key(Section s) noexcept {
     case Section::Buttons: return "buttons";
     case Section::Groups: return "groups";
     case Section::Devices: return "devices";
+    case Section::Pending: return "pending";
   }
   return "";
 }

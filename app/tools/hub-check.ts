@@ -1,6 +1,9 @@
 // Protocol conformance check against a running hub (the mock or the real one):
 //   npm run hub-check -- --url ws://192.168.0.202:8080/ws --token <token> [--lockout] [--hold 20]
 //   npm run hub-check -- --url wss://192.168.0.202:8443/ws --token <token> --fingerprint <sha256>
+// `--hub-key <64 hex>` (the hub console prints it with `webtoken`) makes this tool speak over
+// the sealed channel, the way the app does. Without it the tool uses the token path, which a
+// hub still accepts only while no device has ever been enrolled, and the device checks skip.
 // For wss:// the certificate is pinned (--fingerprint is required) and extra TLS checks run.
 // `--wifi` also moves the hub to a network that does not exist and checks that it comes back (~45 s, disruptive).
 // Raw-socket tests of the behaviours docs/app-protocol.md promises. `--lockout` also
@@ -11,6 +14,8 @@
 import { WebSocket } from 'ws';
 import { HubClient } from '../src/protocol/client';
 import { sameFingerprint } from '../src/protocol/fingerprint';
+import { fingerprint as keyFingerprint, fromHex, publicFrom } from '../src/devicekeycore';
+import { randomBytes } from 'node:crypto';
 import { pinnedSocketFactory, tlsInfo } from './pinned-socket';
 
 function arg(name: string): string | undefined {
@@ -20,13 +25,30 @@ function arg(name: string): string | undefined {
 const url = arg('url') ?? 'ws://127.0.0.1:8080/ws';
 const token = arg('token') ?? 'dev-token';
 const fingerprint = arg('fingerprint');
+const hubKeyHex = arg('hub-key');
+if (hubKeyHex !== undefined && fromHex(hubKeyHex) === null) {
+  console.error('--hub-key wants 64 hex characters (the hub console prints it with `webtoken`)');
+  process.exit(2);
+}
+const hubKey = hubKeyHex === undefined ? undefined : fromHex(hubKeyHex) ?? undefined;
+// One device key for this tool, made once per run: the hub remembers whoever it
+// let in, and a fresh key every connection would fill its list with ghosts.
+const toolKeyPriv = new Uint8Array(randomBytes(32));
+const toolKey = { priv: toolKeyPriv, pub: publicFrom(toolKeyPriv) };
 const secure = /^wss:/i.test(url);
 if (secure && !fingerprint) {
   console.error('wss:// needs --fingerprint <sha256> (the hub console prints it with `webtoken`)');
   process.exit(2);
 }
-const newClient = (name: string) =>
-  new HubClient({ url, token, clientName: name, socketFactory: pinnedSocketFactory, ...(fingerprint ? { pinnedFingerprint: fingerprint } : {}) });
+const newClient = (name: string, key = toolKey) =>
+  new HubClient({
+    url,
+    token,
+    clientName: name,
+    socketFactory: pinnedSocketFactory,
+    ...(fingerprint ? { pinnedFingerprint: fingerprint } : {}),
+    ...(hubKey ? { hubKey, deviceKey: key } : { allowUnsealed: true }),
+  });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface Raw {
@@ -566,6 +588,52 @@ if (process.argv.includes('--mutate')) {
       return (await waitFor(() => !c.getSnapshot().allowedDevices.some((d) => d.fingerprint === victim.fingerprint)))
         ? true
         : 'the revoked device is still in the snapshot';
+    });
+    await check('a phone the hub does not know waits, and a yes from inside lets it in', async () => {
+      // The whole point of the queue: a second phone can be added without the
+      // console. Driven with a key this tool makes up, so it exercises the real
+      // path — handshake, queue, approve — rather than a pretend one.
+      if (!hubKey) return 'skipped: needs --hub-key to speak over a sealed channel';
+      const priv = new Uint8Array(randomBytes(32));
+      const pub = publicFrom(priv);
+      const fp = keyFingerprint(pub);
+      const knocking = newClient('hubcheck-new', { priv, pub });
+      try {
+        knocking.connect();
+        if (!(await waitFor(() => knocking.getSnapshot().status === 'pending', 15_000))) {
+          // A hub that lets any key straight in has no list to be queued
+          // behind; the mock is like that unless told otherwise. Say so rather
+          // than call it a failure of the hub under test.
+          if (knocking.getSnapshot().status === 'ready') {
+            return 'skipped: this hub lets any device in, so there is no queue to join';
+          }
+          return `the new phone is ${knocking.getSnapshot().status}, not waiting`;
+        }
+        // It must cost the household nothing while it waits.
+        if (!(await waitFor(() => c.getSnapshot().pendingDevices.some((d) => d.fingerprint === fp)))) {
+          return 'the hub never told this client that somebody knocked';
+        }
+        await c.req('device.approve', { fingerprint: fp, name: 'hubcheck phone' });
+        if (!(await waitFor(() => knocking.getSnapshot().status === 'ready', 15_000))) {
+          return 'the approved phone did not become an ordinary client';
+        }
+        return true;
+      } finally {
+        knocking.close();
+        // Leave the hub as it was: this made-up phone must not stay allowed.
+        await c.req('device.revoke', { fingerprint: fp }).catch(() => undefined);
+      }
+    });
+    await check('device.approve arguments are checked', async () => {
+      const got = [
+        await code(c.req('device.approve', {})),
+        await code(c.req('device.approve', { fingerprint: 'ZZZZ-ZZZZ-ZZZZ-ZZZZ' })),
+        await code(c.req('device.approve', { fingerprint: 'ZZZZ-ZZZZ-ZZZZ-ZZZZ', name: '0x10' })),
+        // Well-formed and nameable, but nothing is waiting under it.
+        await code(c.req('device.approve', { fingerprint: 'ZZZZ-ZZZZ-ZZZZ-ZZZZ', name: 'nobody' })),
+      ];
+      const want = ['bad_args', 'bad_args', 'bad_args', 'not_found'];
+      return JSON.stringify(got) === JSON.stringify(want) ? true : got.join(',');
     });
     await check('device.revoke arguments are checked', async () => {
       const got = [

@@ -27,12 +27,17 @@ struct Inbound {
     Connected,  // a client finished the handshake: send it the snapshot
     Cmd,        // a (syntactically valid) command
     Req,        // a management request: `text` is its raw JSON frame
+    Pending,    // an unknown device finished the handshake and is asking to be let in
   };
   Kind kind;
   int fd;
   // The client authenticated with the setup code (core/setup_mode.hpp), not the token: it only gets
   // `wifi.scan` and `setup.apply`, no snapshot and no events.
   bool setup_only;
+  // Pending only: a phone or a browser, as the device said in its hello. The
+  // hub cannot tell from a key; it matters because the person deciding is
+  // looking at a list and needs to recognise the thing in their hand.
+  core::DeviceKind kind_of_device;
   std::int32_t id;
   std::int64_t entity;
   std::int64_t attr;
@@ -97,6 +102,18 @@ void set_enrolled(bool ever);
 // the reads take. Each returns whether the table changed.
 bool allow_device(const std::uint8_t pub[32], const char* name, core::DeviceKind kind,
                   std::uint32_t now_s);
+
+// Approve the one phone waiting to be let in, by the fingerprint the app was
+// shown. The key comes from the waiting request, never from the frame: a client
+// that could hand over a key would be choosing what the hub trusts, where naming
+// the request can only approve the phone the hub is already talking to.
+// Returns false when nothing is waiting, when the window has closed, or when the
+// fingerprint names something else — all of which are "not found" to the caller.
+bool approve_pending(const char* fingerprint, const char* name, std::uint32_t now_s,
+                     std::uint8_t out_key[32]);
+
+// What is waiting, for the snapshot. False when nothing is.
+bool pending_device(char fingerprint[20], core::DeviceKind& kind, std::uint32_t now_s);
 
 // Revoking also closes the sockets of that device, right now. A revoked phone
 // that keeps its channel until it happens to send something is not revoked.

@@ -1824,27 +1824,40 @@ TEST_CASE("device.revoke names one device by the fingerprint the app was shown")
   }
 }
 
-TEST_CASE("device.approve takes the key and the name the person typed") {
-  auto parse = [](const std::string& args, std::uint8_t* key, char* name, std::size_t cap) {
+TEST_CASE("device.approve names the waiting phone by its fingerprint, and what to call it") {
+  auto parse = [](const std::string& args, char* fp, std::size_t fp_cap, char* name, std::size_t cap) {
     const std::string frame = R"({"type":"req","id":1,"op":"device.approve","args":)" + args + "}";
     Reader r;
     const ClientMsg m = decode_client(r, frame.data(), frame.size());
     REQUIRE(m.kind == ClientMsg::Kind::Req);
-    return core::app::device_approve_parse(r, m.args, key, name, cap);
+    return core::app::device_approve_parse(r, m.args, fp, fp_cap, name, cap);
   };
-  std::uint8_t key[32] = {};
+  char fp[24] = {};
   char name[core::kMaxDeviceNameBytes + 1] = {};
-  const char* k64 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
-  REQUIRE(parse(std::string(R"({"key":")") + k64 + R"(","name":"Anna's phone"})", key, name, sizeof(name)).ok);
+  REQUIRE(parse(R"({"fingerprint":"269K-44P5-MDH6-HFZS","name":"Anna's phone"})", fp, sizeof(fp), name,
+                sizeof(name)).ok);
+  CHECK(std::string(fp) == "269K-44P5-MDH6-HFZS");
   CHECK(std::string(name) == "Anna's phone");
-  CHECK(key[31] == 0x1f);
 
   // A name is required: a list of fingerprints with no names is a list nobody
-  // can act on when one phone has to go.
-  CHECK_FALSE(parse(std::string(R"({"key":")") + k64 + R"("})", key, name, sizeof(name)).ok);
-  CHECK_FALSE(parse(std::string(R"({"key":")") + k64 + R"(","name":""})", key, name, sizeof(name)).ok);
-  CHECK_FALSE(parse(R"({"name":"no key"})", key, name, sizeof(name)).ok);
+  // can act on at the moment one phone has to go.
+  for (const char* bad : {
+           R"({"fingerprint":"269K-44P5-MDH6-HFZS"})",
+           R"({"fingerprint":"269K-44P5-MDH6-HFZS","name":""})",
+           R"({"name":"no fingerprint"})",
+           R"({})",
+           // The same rule as name.set: a name is for a person to read.
+           R"({"fingerprint":"269K-44P5-MDH6-HFZS","name":"0x10"})",
+           R"({"fingerprint":"269K-44P5-MDH6-HFZS","name":" leading space"})",
+       }) {
+    INFO(bad);
+    char f2[24] = {};
+    char n2[core::kMaxDeviceNameBytes + 1] = {};
+    const auto o = parse(bad, f2, sizeof(f2), n2, sizeof(n2));
+    CHECK_FALSE(o.ok);
+    CHECK(o.err == Err::BadArgs);
+  }
 }
 
 TEST_CASE("setup.apply may bring the phone's key along with the network") {
