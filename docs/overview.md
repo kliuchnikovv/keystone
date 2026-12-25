@@ -215,7 +215,7 @@ Matter-controller в масштабе, Thread border router, полноценн�
 | Что | Сколько |
 |---|---|
 | Host-тесты (`ctest`, `libhubproto` + `core`) | 816 |
-| Тесты приложения (`vitest`) | 746 |
+| Тесты приложения (`vitest`) | 750 |
 | Тесты релея (`go test`) | 32 |
 
 ```bash

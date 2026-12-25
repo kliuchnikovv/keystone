@@ -491,6 +491,37 @@ describe('The automation builder', () => {
     expect(screen.getByLabelText('Add a scene step')).toBeTruthy();
   });
 
+  // The sheet offers half an hour. Touching nothing and pressing the button has
+  // to give half an hour: the wheel used to report its first value as soon as it
+  // rendered, so the offer became 60 s and the person was never told.
+  it('the delay the sheet offers is the delay it adds', async () => {
+    const { onSubmit } = renderBuilder({
+      ...emptyAutomationDraft('device'),
+      trigger: { option: null, op: '==', value: 'on' },
+    });
+    click('When: what to look at');
+    click('Choose Motion sensor 0x0102 \u00b7 Presence');
+    click('When: Someone is there');
+    click('Step 1: what to change');
+    click('Choose lamp \u00b7 Power');
+    click('Step 1: On');
+    click('Add a step later');
+    expect(screen.getByText(/30 min after it starts/)).toBeTruthy();
+    click('Add the step');
+    click('Step 2: what to change');
+    click('Choose lamp \u00b7 Power');
+    click('Step 2: Off');
+    click('Save automation');
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith('automation.add', expect.objectContaining({
+        then: [
+          { entity: 257, attr: 1, value: true },
+          { entity: 257, attr: 1, value: false, after: 1800 },
+        ],
+      })),
+    );
+  });
+
   it('several devices and a later step are one automation', async () => {
     const { onSubmit } = renderBuilder({
       ...emptyAutomationDraft('device'),
