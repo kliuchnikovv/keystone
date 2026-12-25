@@ -817,3 +817,24 @@ TEST_CASE("the snapshot splits a long list of groups") {
   CHECK(out.parts_in_order);
   CHECK(out.last_only_at_end);
 }
+
+TEST_CASE("welcome carries the hub's channel key") {
+  char buf[1024];
+  JsonWriter w(buf, sizeof(buf));
+  HubInfo h{"home", "1.0", 0, "UTC", false};
+  // In IK the phone must know the responder's static key BEFORE it can start,
+  // so the hub states it everywhere a phone first meets it.
+  std::strcpy(h.hub_key, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+  encode_welcome(w, h);
+  const std::string s(buf);
+  CHECK(s.find("\"hub_key\":\"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"") !=
+        std::string::npos);
+
+  // A hub that has not made its key yet says so by leaving the field out,
+  // rather than by publishing an empty one a phone might try to use.
+  char buf2[1024];
+  JsonWriter w2(buf2, sizeof(buf2));
+  HubInfo blank{"home", "1.0", 0, "UTC", false};
+  encode_welcome(w2, blank);
+  CHECK(std::string(buf2).find("hub_key") == std::string::npos);
+}

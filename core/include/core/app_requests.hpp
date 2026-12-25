@@ -1264,15 +1264,96 @@ inline bool token_valid(const char* t) noexcept {
   return true;
 }
 
+/** 64 hex characters -> 32 bytes. Rejects anything else, including an odd
+ *  length and a near-miss, because a key that is nearly right is not a key. */
+inline bool parse_hex_key(const char* hex, std::uint8_t out[32]) noexcept {
+  if (hex == nullptr) return false;
+  std::size_t n = 0;
+  while (hex[n] != '\0') ++n;
+  if (n != 64) return false;
+  for (std::size_t i = 0; i < 32; ++i) {
+    std::uint8_t byte = 0;
+    for (int half = 0; half < 2; ++half) {
+      const char c = hex[i * 2 + static_cast<std::size_t>(half)];
+      std::uint8_t v = 0;
+      if (c >= '0' && c <= '9') v = static_cast<std::uint8_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') v = static_cast<std::uint8_t>(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F') v = static_cast<std::uint8_t>(c - 'A' + 10);
+      else return false;
+      byte = static_cast<std::uint8_t>((byte << 4) | v);
+    }
+    out[i] = byte;
+  }
+  return true;
+}
+
+/** 32 bytes -> 64 lower-case hex characters plus a terminator (65 bytes). */
+inline void write_hex_key(const std::uint8_t key[32], char out[65]) noexcept {
+  static const char* kDigits = "0123456789abcdef";
+  for (std::size_t i = 0; i < 32; ++i) {
+    out[i * 2] = kDigits[key[i] >> 4];
+    out[i * 2 + 1] = kDigits[key[i] & 0x0f];
+  }
+  out[64] = '\0';
+}
+
 /** `setup.apply {ssid, password, token}`: the home network and the app's long-term token, in one request,
  *  from a client that authenticated with the setup code. The caller saves both and applies the network. */
+//  The phone may also bring its own channel key, and then it becomes the first
+//  device allowed through the sealed socket. Both are optional so that an app
+//  that predates the sealed channel can still set a hub up.
 template <typename Reader>
 Outcome setup_parse(const Reader& r, int args, char* ssid, std::size_t ssid_cap, char* password, std::size_t pass_cap,
-                    char* token, std::size_t token_cap) {
+                    char* token, std::size_t token_cap, std::uint8_t* key = nullptr,
+                    bool* has_key = nullptr) {
+  if (has_key != nullptr) *has_key = false;
   const Outcome wifi = wifi_parse(r, args, ssid, ssid_cap, password, pass_cap);
   if (!wifi.ok) return wifi;
   if (!r.get_string(r.find(args, "token"), token, token_cap) || !token_valid(token)) {
     return Outcome::fail(Err::BadArgs, "token: 8..64 printable characters");
+  }
+  const int at = r.find(args, "key");
+  if (at >= 0 && key != nullptr) {
+    // Present but wrong is an error. Passing over it would set the hub up and
+    // leave the phone locked out of the home it just configured.
+    char hex[80] = {};
+    if (!r.get_string(at, hex, sizeof(hex)) || !parse_hex_key(hex, key)) {
+      return Outcome::fail(Err::BadArgs, "key: 64 hex characters");
+    }
+    if (has_key != nullptr) *has_key = true;
+  }
+  return Outcome::done();
+}
+
+// ---- devices: who may control this home ----------------------------------------------------
+//
+// With end-to-end encryption the device's public key IS the device (design doc
+// §5.2), so these requests name a device by its key: 64 hex characters, the
+// same 32 bytes the handshake carries. The app shows the fingerprint, which is
+// for eyes, not for matching.
+
+/** `device.revoke {key}`: this phone may not open the door any more. */
+template <typename Reader>
+Outcome device_revoke_parse(const Reader& r, int args, std::uint8_t key[32]) {
+  char hex[80] = {};
+  if (!r.get_string(r.find(args, "key"), hex, sizeof(hex)) || !parse_hex_key(hex, key)) {
+    return Outcome::fail(Err::BadArgs, "key: 64 hex characters");
+  }
+  return Outcome::done();
+}
+
+/** `device.approve {key, name}`: let this phone in, under this name. The name
+ *  is required — a list of fingerprints with no names is a list nobody can act
+ *  on at the moment one phone has to go. */
+template <typename Reader>
+Outcome device_approve_parse(const Reader& r, int args, std::uint8_t key[32], char* name,
+                             std::size_t name_cap) {
+  char hex[80] = {};
+  if (!r.get_string(r.find(args, "key"), hex, sizeof(hex)) || !parse_hex_key(hex, key)) {
+    return Outcome::fail(Err::BadArgs, "key: 64 hex characters");
+  }
+  if (!r.get_string(r.find(args, "name"), name, name_cap) || name[0] == '\0') {
+    return Outcome::fail(Err::BadArgs, "name");
   }
   return Outcome::done();
 }

@@ -304,10 +304,17 @@ struct HubInfo {
   char wifi_ssid[kMaxSsidLen + 1] = {};
   int wifi_rssi = 0;
   char wifi_ip[16] = {};
+  // The hub's Noise channel key, 64 hex characters, empty until the hub has
+  // made one. In IK the phone must know the responder's static key before it
+  // can send anything, so the hub states it wherever a phone first meets it
+  // (design doc §5.1). Empty means "not yet" and the field is left out
+  // entirely, rather than published as a key nobody can use.
+  char hub_key[65] = {};
 };
 
 inline void write_hub_info(JsonWriter& w, const HubInfo& h) noexcept {
   w.begin_object().kv("name", h.name).kv("fw", h.fw).kv("time", h.time).kv("tz", h.tz).kv("synced", h.synced);
+  if (h.hub_key[0] != '\0') w.kv("hub_key", h.hub_key);
   w.key("location");
   if (h.has_location) w.begin_object().key("lat").f64(h.lat).key("lon").f64(h.lon).end_object();
   else w.null();

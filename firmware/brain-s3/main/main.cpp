@@ -89,6 +89,8 @@
 #include "esp_app_desc.h"
 #include "esp_attr.h"
 #include "app_server.hpp"
+#include "core/crypto.hpp"
+#include "core/device_keys.hpp"
 #include "core/app_protocol.hpp"
 #include "core/zcl_profile.hpp"
 #include "core/app_requests.hpp"
@@ -4114,6 +4116,8 @@ int cmd_ota(int argc, char** argv) {
 }
 
 int cmd_webtoken(int argc, char** argv);  // defined with the app glue, below
+int cmd_devices(int argc, char** argv);   // defined with the app glue, below
+void persist_device_keys();              // defined with the app glue, below
 int cmd_setup(int argc, char** argv);
 int cmd_webplain(int argc, char** argv);
 int cmd_relay(int argc, char** argv);
@@ -4197,6 +4201,9 @@ void start_console() {
   reg_cmd("plugin", "plugin [<name>] - list the bundled plugins, or install and start one", &cmd_plugin);
 #endif
   reg_cmd("webtoken", "webtoken [<token>|clear] - app protocol secret (shows status without args)", &cmd_webtoken);
+  reg_cmd("devices",
+          "devices [revoke <fingerprint|name> | legacy on|off] - the phones allowed to control this home",
+          &cmd_devices);
   reg_cmd("webplain", "webplain [on|off] - allow plain ws:// next to TLS (development only)", &cmd_webplain);
   reg_cmd("unschedule", "unschedule <n> - delete a schedule", &cmd_unschedule);
   reg_cmd("chips", "list known co-processor chips + traffic", &cmd_chips);
@@ -4753,6 +4760,7 @@ void persist_webtoken(const char* token);
 bool restore_webtoken(char* out, std::size_t cap);  // defined with the app glue, below
 void app_hub_info(core::app::HubInfo& h);          // defined with the app glue, below
 void setup_token_request(const char* token, std::uint32_t now);  // defined with the setup code, below
+extern core::DeviceKeys g_devices;  // the phones allowed through the sealed channel; defined below
 
 // Live history: what the ring got since the last push goes to every client at once, newest first, so the
 // History tab does not wait for its next poll. At most a page per call; a burst continues on the next
@@ -4843,8 +4851,24 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
       o = Outcome::fail(Err::Unsupported, "setup only");
     } else {
       char ssid[core::kMaxSsidLen + 2], pass[core::kMaxPasswordLen + 4], token[kMaxToken + 2];
-      o = setup_parse(reader, m.args, ssid, sizeof(ssid), pass, sizeof(pass), token, sizeof(token));
+      std::uint8_t dev_key[32] = {};
+      bool dev_has_key = false;
+      o = setup_parse(reader, m.args, ssid, sizeof(ssid), pass, sizeof(pass), token, sizeof(token),
+                      dev_key, &dev_has_key);
       if (o.ok) {
+        if (dev_has_key) {
+          // The phone that sets the hub up is its first allowed device, saved
+          // before the network changes: the reply goes out over the old link,
+          // and the phone comes back on the new one expecting to be known.
+          if (g_devices.add(dev_key, "setup", core::DeviceKind::Phone, static_cast<std::uint32_t>(now / 1000))) {
+            persist_device_keys();
+            char fp[20];
+            core::DeviceKeys::fingerprint(dev_key, fp);
+            ESP_LOGI(kTag, "setup: device %s is the first one allowed in", fp);
+          } else {
+            ESP_LOGW(kTag, "setup: no room for the phone's key — it will have to use the token");
+          }
+        }
         // Both are applied ~0.7 s from now, after this reply has gone out: the token (the app server restarts
         // with it) and the network (the hub leaves the access point's channel for the home router's).
         setup_token_request(token, now);
@@ -5554,9 +5578,12 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
   ESP_LOGI(kTag, "app: req %s -> %s%s%s", op, o.ok ? "ok" : err_name(o.err), o.msg[0] ? " " : "", o.msg);
 }
 
+char g_hub_key_hex[65] = {};  // set once hub_identity() has run
+
 void app_hub_info(core::app::HubInfo& h) {
   const char* tz = std::getenv("TZ");
   h.name = "home";
+  std::snprintf(h.hub_key, sizeof(h.hub_key), "%s", g_hub_key_hex);
   h.fw = esp_app_get_description()->version;
   h.time = s_time_synced ? static_cast<std::int64_t>(time(nullptr)) : 0;
   h.tz = tz != nullptr ? tz : "UTC";
@@ -5644,6 +5671,77 @@ bool restore_webtoken(char* out, std::size_t cap) {
   return ok;
 }
 
+constexpr const char* kHubKeyKey = "hubkey";    // the hub's own channel pair
+constexpr const char* kDevKeysKey = "devkeys";  // the devices allowed to use it
+
+core::DeviceKeys g_devices;
+
+void persist_device_keys() {
+  std::uint8_t blob[core::DeviceKeys::kMaxBlob];
+  const std::size_t n = g_devices.save(blob, sizeof(blob));
+  nvs_handle_t h;
+  if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return;
+  if (n > 0) nvs_set_blob(h, kDevKeysKey, blob, n);
+  else nvs_erase_key(h, kDevKeysKey);
+  nvs_commit(h);
+  nvs_close(h);
+}
+
+void restore_device_keys() {
+  nvs_handle_t h;
+  if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return;
+  std::uint8_t blob[core::DeviceKeys::kMaxBlob];
+  std::size_t sz = sizeof(blob);
+  const bool have = nvs_get_blob(h, kDevKeysKey, blob, &sz) == ESP_OK;
+  nvs_close(h);
+  if (!have) return;
+  if (!g_devices.load(blob, sz)) {
+    // The table is empty after a failed load, by design. Say so loudly: the
+    // hub has just locked every phone out, and the person needs to know why
+    // rather than discover it at the door.
+    ESP_LOGE(kTag, "the list of allowed devices is damaged — NO device can connect until one is "
+                   "enrolled again through setup");
+  } else {
+    ESP_LOGI(kTag, "%u device(s) allowed to connect", static_cast<unsigned>(g_devices.count()));
+  }
+}
+
+// The hub's channel identity: made once, on the first boot that needs it, and
+// never again. Its public half is what a phone must know before it can start a
+// handshake at all, so changing it would mean every phone in the house has to
+// be introduced again — which is why this is the one place it is created, and
+// why it says so in the log.
+bool hub_identity(core::crypto::X25519Key& priv, core::crypto::X25519Key& pub) {
+  nvs_handle_t h;
+  if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return false;
+  std::uint8_t stored[64];
+  std::size_t sz = sizeof(stored);
+  if (nvs_get_blob(h, kHubKeyKey, stored, &sz) == ESP_OK && sz == sizeof(stored)) {
+    std::memcpy(priv.b, stored, 32);
+    std::memcpy(pub.b, stored + 32, 32);
+    nvs_close(h);
+    return true;
+  }
+  if (!core::crypto::x25519_keypair(priv, pub)) {
+    ESP_LOGE(kTag, "no randomness for the hub's channel key");
+    nvs_close(h);
+    return false;
+  }
+  std::memcpy(stored, priv.b, 32);
+  std::memcpy(stored + 32, pub.b, 32);
+  const bool saved = nvs_set_blob(h, kHubKeyKey, stored, sizeof(stored)) == ESP_OK;
+  nvs_commit(h);
+  nvs_close(h);
+  if (!saved) {
+    ESP_LOGE(kTag, "could not save the hub's channel key; it would change on every boot");
+    return false;
+  }
+  char hex[65];
+  core::app::write_hex_key(pub.b, hex);
+  ESP_LOGW(kTag, "this home has a new channel key (%s) — every phone has to be introduced again", hex);
+  return true;
+}
+
 constexpr const char* kWebPlainKey = "webplain";
 
 bool restore_webplain() {  // development switch: serve plain ws:// even though TLS is available
@@ -5677,6 +5775,10 @@ constexpr const char* kFactoryResetKeys[] = {
     // functions, the rooms, the icons, the groups and the phones behind hands the next owner the
     // last one's home.
     "groups", "buttons", "ent_rooms", "ent_icons", "presence",
+    // The phones that were let in, and the hub's own channel key. Leaving
+    // either behind would hand the next owner a home the last owner can still
+    // open.
+    kDevKeysKey, kHubKeyKey,
 };
 
 void factory_reset() {
@@ -5828,6 +5930,82 @@ int cmd_webplain(int argc, char** argv) {
 }
 
 // webtoken [<token>|clear]: the shared secret of the app protocol. Never printed.
+// devices: who may control this home over the sealed channel. The fingerprint
+// is what the app shows a person, so it is what the console takes.
+int cmd_devices(int argc, char** argv) {
+  if (argc >= 2 && std::strcmp(argv[1], "legacy") == 0) {
+    if (argc < 3 || (std::strcmp(argv[2], "on") != 0 && std::strcmp(argv[2], "off") != 0)) {
+      printf("usage: devices legacy on|off\n");
+      return 1;
+    }
+    const bool on = std::strcmp(argv[2], "on") == 0;
+    appsrv::set_legacy_token_allowed(on);
+    if (on) {
+      // Loud on purpose: this re-opens the clear-text path to anyone holding
+      // the token, which is the thing the sealed channel exists to replace.
+      ESP_LOGW(kTag, "the old token path is open again — clear text, no device key, until `devices legacy off`");
+      printf("the old token path is OPEN: any client with the token can connect in clear text\n");
+    } else {
+      ESP_LOGI(kTag, "the old token path is closed");
+      printf("the old token path is closed\n");
+    }
+    return 0;
+  }
+
+  if (argc >= 2 && std::strcmp(argv[1], "revoke") == 0) {
+    if (argc < 3) {
+      printf("usage: devices revoke <fingerprint|name>\n");
+      return 1;
+    }
+    for (std::size_t i = 0; i < g_devices.count(); ++i) {
+      const core::DeviceKey* d = g_devices.at(i);
+      char fp[20];
+      core::DeviceKeys::fingerprint(d->pub, fp);
+      if (std::strcmp(fp, argv[2]) == 0 || std::strcmp(d->name, argv[2]) == 0) {
+        char name[core::kMaxDeviceNameBytes + 1];
+        std::snprintf(name, sizeof(name), "%s", d->name);
+        std::uint8_t key[32];
+        std::memcpy(key, d->pub, sizeof(key));
+        g_devices.remove(key);
+        persist_device_keys();
+        // A revoked phone that is connected right now keeps its channel until
+        // it sends its next frame, where the list is read again.
+        printf("%s (%s) can no longer connect\n", name, fp);
+        ESP_LOGW(kTag, "device %s (%s) revoked", name, fp);
+        return 0;
+      }
+    }
+    printf("no device called '%s'\n", argv[2]);
+    return 1;
+  }
+
+  if (argc >= 2) {
+    printf("usage: devices [revoke <fingerprint|name> | legacy on|off]\n");
+    return 1;
+  }
+
+  if (g_hub_key_hex[0] == '\0') printf("this hub has no channel key yet\n");
+  else printf("hub key: %s\n", g_hub_key_hex);
+  if (g_devices.count() == 0) {
+    printf("no device is allowed yet — the first one comes in through setup\n");
+    return 0;
+  }
+  const std::uint32_t now = static_cast<std::uint32_t>(esp_timer_get_time() / 1000000);
+  for (std::size_t i = 0; i < g_devices.count(); ++i) {
+    const core::DeviceKey* d = g_devices.at(i);
+    char fp[20];
+    core::DeviceKeys::fingerprint(d->pub, fp);
+    const char* kind = d->kind == core::DeviceKind::Browser ? "browser" : "phone";
+    if (d->last_seen == 0) {
+      printf("  %-15s %s  %-7s  never seen\n", d->name, fp, kind);
+    } else {
+      printf("  %-15s %s  %-7s  seen %us ago\n", d->name, fp, kind,
+             static_cast<unsigned>(now > d->last_seen ? now - d->last_seen : 0));
+    }
+  }
+  return 0;
+}
+
 int cmd_webtoken(int argc, char** argv) {
   char cur[core::app::kMaxToken + 1] = {};
   const bool have = restore_webtoken(cur, sizeof(cur));
@@ -6623,6 +6801,20 @@ extern "C" void app_main(void) {
   g_gone_q = xQueueCreate(32, sizeof(std::uint16_t));
   g_matter_undeclare_q = xQueueCreate(16, sizeof(std::uint16_t));
   g_app_pending_mu = xSemaphoreCreateMutex();
+  // The sealed channel, before the server that serves it: the hub's own key
+  // (made once, on the first boot that needs it) and the devices allowed to
+  // use it. Both are read from NVS; the server refuses every handshake until
+  // it has them.
+  {
+    core::crypto::X25519Key priv, pub;
+    if (hub_identity(priv, pub)) {
+      core::app::write_hex_key(pub.b, g_hub_key_hex);
+      appsrv::set_identity(priv, pub);
+      ble_setup::set_hub_key(g_hub_key_hex);
+    }
+    restore_device_keys();
+    appsrv::set_allowed(&g_devices);
+  }
   {
     char tok[core::app::kMaxToken + 1] = {};
     bool have = restore_webtoken(tok, sizeof(tok));

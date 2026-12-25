@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/app_requests.hpp"
+#include "core/device_keys.hpp"
 #include "core/button_map.hpp"
 #include "core/entity_registry.hpp"
 #include "core/group_table.hpp"
@@ -1797,4 +1798,95 @@ TEST_CASE("button.bind refuses a group the radio could never reach") {
   REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":257})").ok);
   CHECK(h.button_bind_group(R"({"entity":260,"group":)" + std::to_string(gid) + "}").err ==
         Err::BadArgs);
+}
+
+TEST_CASE("device.revoke names one device by its public key") {
+  auto parse = [](const std::string& args, std::uint8_t* key) {
+    const std::string frame = R"({"type":"req","id":1,"op":"device.revoke","args":)" + args + "}";
+    Reader r;
+    const ClientMsg m = decode_client(r, frame.data(), frame.size());
+    REQUIRE(m.kind == ClientMsg::Kind::Req);
+    return core::app::device_revoke_parse(r, m.args, key);
+  };
+  std::uint8_t key[32] = {};
+  const char* k64 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+  const std::string good = std::string(R"({"key":")") + k64 + R"("})";
+  REQUIRE(parse(good, key).ok);
+  for (int i = 0; i < 32; ++i) CHECK(key[i] == i);
+
+  // Upper case is the same key: a person may paste it either way.
+  std::uint8_t upper[32] = {};
+  REQUIRE(parse(R"({"key":"000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F"})", upper).ok);
+  CHECK(std::memcmp(upper, key, 32) == 0);
+
+  for (const char* bad : {
+           R"({})",
+           R"({"key":""})",
+           R"({"key":"00010203"})",                                                      // far too short
+           R"({"key":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e"})",  // 62
+           R"({"key":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1"})", // 63, odd
+           R"({"key":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0"})", // 65
+           R"({"key":"zz0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"})",  // not hex
+           R"({"key":123})",
+           R"({"key":null})",
+       }) {
+    INFO(bad);
+    std::uint8_t ignored[32] = {};
+    const auto o = parse(bad, ignored);
+    CHECK_FALSE(o.ok);
+    CHECK(o.err == Err::BadArgs);
+  }
+}
+
+TEST_CASE("device.approve takes the key and the name the person typed") {
+  auto parse = [](const std::string& args, std::uint8_t* key, char* name, std::size_t cap) {
+    const std::string frame = R"({"type":"req","id":1,"op":"device.approve","args":)" + args + "}";
+    Reader r;
+    const ClientMsg m = decode_client(r, frame.data(), frame.size());
+    REQUIRE(m.kind == ClientMsg::Kind::Req);
+    return core::app::device_approve_parse(r, m.args, key, name, cap);
+  };
+  std::uint8_t key[32] = {};
+  char name[core::kMaxDeviceNameBytes + 1] = {};
+  const char* k64 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+  REQUIRE(parse(std::string(R"({"key":")") + k64 + R"(","name":"Anna's phone"})", key, name, sizeof(name)).ok);
+  CHECK(std::string(name) == "Anna's phone");
+  CHECK(key[31] == 0x1f);
+
+  // A name is required: a list of fingerprints with no names is a list nobody
+  // can act on when one phone has to go.
+  CHECK_FALSE(parse(std::string(R"({"key":")") + k64 + R"("})", key, name, sizeof(name)).ok);
+  CHECK_FALSE(parse(std::string(R"({"key":")") + k64 + R"(","name":""})", key, name, sizeof(name)).ok);
+  CHECK_FALSE(parse(R"({"name":"no key"})", key, name, sizeof(name)).ok);
+}
+
+TEST_CASE("setup.apply may bring the phone's key along with the network") {
+  auto parse = [](const std::string& args, char* token, std::uint8_t* key, bool& has_key) {
+    const std::string frame = R"({"type":"req","id":1,"op":"setup.apply","args":)" + args + "}";
+    Reader r;
+    const ClientMsg m = decode_client(r, frame.data(), frame.size());
+    REQUIRE(m.kind == ClientMsg::Kind::Req);
+    char ssid[core::kMaxSsidLen + 2], pass[core::kMaxPasswordLen + 4];
+    return core::app::setup_parse(r, m.args, ssid, sizeof(ssid), pass, sizeof(pass), token, 66,
+                                  key, &has_key);
+  };
+  char token[66] = {};
+  std::uint8_t key[32] = {};
+  bool has_key = false;
+  const char* k64 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+  REQUIRE(parse(std::string(R"({"ssid":"home","password":"secret12","token":"abcdefgh","key":")") +
+                    k64 + R"("})", token, key, has_key).ok);
+  CHECK(has_key);
+  CHECK(key[31] == 0x1f);
+
+  // The first phone through setup becomes the first allowed device. One that
+  // brings no key sets the hub up the old way and is told nothing new.
+  has_key = true;
+  REQUIRE(parse(R"({"ssid":"home","password":"secret12","token":"abcdefgh"})", token, key, has_key).ok);
+  CHECK_FALSE(has_key);
+
+  CHECK_FALSE(parse(R"({"ssid":"home","password":"secret12","token":"abcdefgh","key":"nope"})",
+                    token, key, has_key).ok);
 }

@@ -37,6 +37,11 @@ struct Callbacks {
 void set_fingerprint(const char* fp);
 
 /** Advertising name and GATT device name. Copied internally. */
+// The hub's Noise channel key as 64 hex characters, or nullptr for none.
+// Bluetooth is one of the two places a phone first meets a hub, and in IK it
+// cannot start a handshake without this key.
+void set_hub_key(const char* hex);
+
 void set_hub_name(const char* name);
 
 /** Optional STA MAC ("AA:BB:CC:DD:EE:FF"), firmware version, and current Wi-Fi SSID for HubInfo. */
