@@ -129,6 +129,18 @@ tunnel has nothing to seal them with until part 2 of the design
 
 No `hello` ⇒ no other message is processed.
 
+**How a hub gets its first device.** `setup.apply` carries the setting-up
+phone's public key (`"key"`, 64 hex), and the setup `welcome` carries the hub's
+(`hub_key` in the hub object). That exchange is the only moment a hub can learn
+a device without somebody already inside saying yes, and the only moment a phone
+can learn the hub's key from something other than whoever answers the socket. A
+hub brought up on a bench, or set up by an older app, can be given its first
+device from the console: `devices add <64-hex-key> [name]`. Until a hub has one
+device, it has nobody to ask, so a stranger is refused rather than queued — and
+the clear-text token path stays permitted, because otherwise the hub would be
+reachable by nobody at all.
+
+
 ## 4. Snapshot and events (hub → client)
 
 `snapshot` is the whole picture right after `welcome`. A frame is at most 4096
