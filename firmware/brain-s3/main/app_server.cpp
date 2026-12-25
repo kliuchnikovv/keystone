@@ -17,6 +17,7 @@
 #include "freertos/semphr.h"
 #include "lwip/sockets.h"
 
+#include "core/handshake_budget.hpp"
 #include "core/json.hpp"
 #include "core/noise.hpp"
 #include "core/setup_mode.hpp"
@@ -96,60 +97,30 @@ bool g_enrolled = false;
 core::PendingDevice g_pending;
 bool g_legacy_ok = false;
 
-// An IK responder spends four X25519 operations — about 700 ms on this chip
-// (design doc §5.4) — BEFORE it knows who called, so an unwanted caller costs
-// exactly as much as a welcome one. The bad-token lockout cannot help here: it
-// runs after a handshake that would never happen. The budget therefore sits on
-// the handshake itself, and checking it is free.
-// One budget for the whole hub would let anyone who can reach the port spend
-// it and starve the household's own phones — a nuisance on a LAN, the whole
-// internet through the relay. So the budget is per caller, with a global
-// ceiling behind it for a flood from many addresses at once.
-constexpr std::uint32_t kHandshakeWindowMs = 10000;
-constexpr int kHandshakesPerPeer = 3;
-constexpr int kHandshakesTotal = 12;
-constexpr std::size_t kPeerSlots = 6;
-struct PeerBudget {
-  std::uint32_t ip = 0;
-  std::uint32_t window_ms = 0;
-  int used = 0;
-};
-PeerBudget g_hs_peers[kPeerSlots];
-std::uint32_t g_hs_window_ms = 0;
-int g_hs_in_window = 0;
+// The arithmetic of who may spend the hub's processor before saying who they
+// are lives in core::HandshakeBudget, where a test can reach it: it is the
+// whole security property, and it is what got this wrong twice (see that
+// header). Here we only remember which addresses have earned the reserve.
+core::HandshakeBudget g_hs_budget;
+constexpr std::size_t kKnownIpSlots = 4;
+std::uint32_t g_known_ips[kKnownIpSlots] = {};
+std::size_t g_known_next = 0;
 
-// Call with the lock held. True when this connection may spend the hub's
-// processor on a handshake. An unknown address takes the least-recently-used
-// slot: a flood from many addresses then shares the slots and hits the ceiling,
-// instead of each address getting a fresh allowance of its own.
-bool handshake_budget_locked(std::uint32_t now, std::uint32_t ip) {
-  if (now - g_hs_window_ms >= kHandshakeWindowMs) {
-    g_hs_window_ms = now;
-    g_hs_in_window = 0;
+// Call with the lock held.
+bool ip_is_known_locked(std::uint32_t ip) {
+  if (ip == 0) return false;  // an address the server cannot see earns nothing
+  for (const auto k : g_known_ips) {
+    if (k == ip) return true;
   }
-  if (g_hs_in_window >= kHandshakesTotal) return false;
+  return false;
+}
 
-  PeerBudget* slot = nullptr;
-  for (auto& p : g_hs_peers) {
-    if (p.ip == ip && ip != 0) { slot = &p; break; }
-  }
-  if (slot == nullptr) {
-    slot = &g_hs_peers[0];
-    for (auto& p : g_hs_peers) {
-      if (p.window_ms < slot->window_ms) slot = &p;
-    }
-    slot->ip = ip;
-    slot->window_ms = now;
-    slot->used = 0;
-  }
-  if (now - slot->window_ms >= kHandshakeWindowMs) {
-    slot->window_ms = now;
-    slot->used = 0;
-  }
-  if (slot->used >= kHandshakesPerPeer) return false;
-  ++slot->used;
-  ++g_hs_in_window;
-  return true;
+// Call with the lock held. Remembered only after a handshake finished with a
+// key this home allows, so the reserve cannot be claimed by asking for it.
+void note_known_ip_locked(std::uint32_t ip) {
+  if (ip == 0 || ip_is_known_locked(ip)) return;
+  g_known_ips[g_known_next] = ip;
+  g_known_next = (g_known_next + 1) % kKnownIpSlots;
 }
 
 std::uint32_t now_ms() { return static_cast<std::uint32_t>(esp_timer_get_time() / 1000); }
@@ -688,7 +659,7 @@ esp_err_t handshake(httpd_req_t* req, int fd, const std::uint8_t* in, std::size_
     if (c == nullptr) return ESP_FAIL;
     ip = c->ip;
     if (locked_out_locked(ip)) return ESP_FAIL;
-    if (!handshake_budget_locked(now_ms(), ip)) {
+    if (!g_hs_budget.allow(now_ms(), ip, ip_is_known_locked(ip))) {
       ESP_LOGW(kTag, "fd=%d: too many handshakes just now, refusing before spending the processor", fd);
       return ESP_FAIL;
     }
@@ -710,6 +681,10 @@ esp_err_t handshake(httpd_req_t* req, int fd, const std::uint8_t* in, std::size_
   {
     Guard g;
     allowed = g_allowed != nullptr && g_allowed->find(peer) != nullptr;
+    // This address belongs to the home: from now on it may draw on the part of
+    // the handshake budget kept back for the household, so a flood of
+    // strangers cannot shut the people who live here out of their own hub.
+    if (allowed) note_known_ip_locked(ip);
   }
   // A hub that has never had a device cannot have anybody inside to say yes,
   // so the queue would be a dead end: the first phone is enrolled by the

@@ -88,7 +88,7 @@ and leaves the relay carrying bytes it cannot read.
 - Cost, stated plainly: anyone in reach can finish a handshake and occupy that
   one queue slot, so a real new phone may have to knock again. The alternative
   — refusing unknown keys — means no phone is ever added without the console.
-  A rate limit (5 handshakes per 10 s) keeps the cost on the queue rather than
+  A rate limit (5 handshakes per 10 s in all, at most 2 from one address, and 2 of the 5 kept for addresses the home already knows) keeps the cost on the queue rather than
   on the processor; one handshake is about 700 ms of X25519 on this chip.
 - **Fingerprints.** A key is shown to people as 16 characters in four groups,
   base-31 over an alphabet without 0/O/1/I/L (`269K-44P5-MDH6-HFZS`). Every
