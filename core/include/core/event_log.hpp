@@ -24,15 +24,19 @@ enum class EventKind : std::uint8_t {
   State = 2,      // an attribute changed: entity, attr, value
   Command = 3,    // the hub sent a command: entity, attr, value, code = CmdSource (who asked)
   CmdFailed = 4,  // a command was not carried out: entity, attr, code = hubproto::CmdAckStatus
-  Rule = 5,       // a rule fired: ref = rule slot; entity/attr/value = its action (a scene: see Scene)
-  Schedule = 6,   // a schedule fired: ref = slot
-  Timer = 7,      // a timer fired: ref = slot
+  Rule = 5,       // a rule fired: ref = its automation number; entity/attr/value = the step (a scene: see Scene)
+  Schedule = 6,   // a schedule fired: ref = its automation number
+  Timer = 7,      // a timer fired: ref = its automation number
   Scene = 8,      // a scene was applied: ref = scene id, code = SceneVia
   Chip = 9,       // a co-processor changed health: ref = chip id, code = ChipEv, value = its argument
   Reconcile = 10, // desired state vs reality: entity, attr, value = actual, code = ReconcileEv
   Pairing = 11,   // the Zigbee network: code = PairingEv, entity = device (unpair/identify), ref = seconds (open)
+  // Automations were given numbers of their own. Everything older than this points at
+  // table slots, which have since moved, so the app does not tie those events to any
+  // automation. Written once, by the hub that did the migration.
+  Renumbered = 12,
 };
-inline constexpr std::uint8_t kEventKindMax = 11;
+inline constexpr std::uint8_t kEventKindMax = 12;
 
 // Who made the hub send a command. Without it the history says a plug "was sent off" and nothing about why.
 enum class CmdSource : std::uint8_t {

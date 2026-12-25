@@ -26,6 +26,26 @@ export function wheelValue(offset: number, band: number, item: number): number {
   return Math.max(0, Math.round((centre - item / 2) / item));
 }
 
+/**
+ * Where to draw the band, from the top of the column.
+ *
+ * The list is padded by `visible` rows, so at rest the chosen row sits that far
+ * down; the band has to be centred on it. Drawn at the top instead, it
+ * highlights empty space above the first value — which is what it did.
+ */
+export function bandTop(visible: number, item: number, band: number): number {
+  return visible * item + item / 2 - band / 2;
+}
+
+/** The index of the value closest to `wanted`, for a wheel that does not have it. */
+export function nearestIndex(values: number[], wanted: number): number {
+  let best = 0;
+  for (let i = 1; i < values.length; ++i) {
+    if (Math.abs(values[i]! - wanted) < Math.abs(values[best]! - wanted)) best = i;
+  }
+  return best;
+}
+
 /** The hours a wheel shows: 0 to 23. */
 export function hoursAt(index: number): number {
   return ((index % 24) + 24) % 24;
@@ -53,6 +73,9 @@ function Column({
   const t = useTheme();
   const ref = useRef<ScrollView>(null);
   const [offset, setOffset] = useState(0);
+  // What this column last told the form. A scroll event that merely echoes it
+  // back is the wheel settling, not a person choosing.
+  const reported = useRef(selected);
 
   // The scroll position tells which value is in the band.
   const onScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -66,13 +89,24 @@ function Column({
     setOffset(y);
     const index = wheelValue(y, BAND_HEIGHT, ITEM_HEIGHT);
     const value = values[index % values.length];
-    if (value !== undefined && value !== selected) onChange(value);
+    if (value !== undefined && value !== selected) {
+      reported.current = value;
+      onChange(value);
+    }
   };
 
-  // Keep the chosen value in the band when it changes from outside.
+  // Put the chosen value in the band once, when the column appears, and never
+  // animate there: an animated scroll reports every frame it passes through, so
+  // the first frame (the top of the list) came back as the person's choice and
+  // the wheel chased itself down to the first value. A later scroll is only for
+  // a value that came from outside, not for one this column just reported.
+  const placed = useRef(false);
   useEffect(() => {
-    const index = values.indexOf(selected);
-    if (index >= 0) ref.current?.scrollTo({ y: index * ITEM_HEIGHT, animated: true });
+    const ours = placed.current && selected === reported.current;
+    placed.current = true;
+    if (ours) return;  // this column reported it a moment ago; it is already there
+    reported.current = selected;
+    ref.current?.scrollTo({ y: nearestIndex(values, selected) * ITEM_HEIGHT, animated: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected]);
 
@@ -80,7 +114,17 @@ function Column({
 
   return (
     <View style={styles.column} accessibilityLabel={label}>
-      <View style={[styles.band, { height: BAND_HEIGHT, backgroundColor: t.accentSoft, borderColor: t.border }]} />
+      <View
+        style={[
+          styles.band,
+          {
+            height: BAND_HEIGHT,
+            top: bandTop(VISIBLE, ITEM_HEIGHT, BAND_HEIGHT),
+            backgroundColor: t.accentSoft,
+            borderColor: t.border,
+          },
+        ]}
+      />
       <ScrollView
         ref={ref}
         showsVerticalScrollIndicator={false}
@@ -145,7 +189,6 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: 8,
     right: 8,
-    top: 0,
     borderRadius: 10,
     borderWidth: StyleSheet.hairlineWidth,
   },

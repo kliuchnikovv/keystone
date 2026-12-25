@@ -2,13 +2,13 @@
 // show while the hub is out of reach. Portable: the format only, no storage here
 // (the file on a phone and localStorage in a browser live in ../statecache*.ts).
 import type {
-  Attr, Button, ButtonGesture, ButtonOp, Chip, Entity, Group, GestureName, HubInfo, Rule, Scene,
-  SceneAction, Schedule, Timer, Value,
+  Attr, Automation, AutomationKind, Button, ButtonGesture, ButtonOp, Chip, Entity, Group,
+  GestureName, HubInfo, Scene, SceneAction, Value,
 } from './messages';
 import { initialState, type HomeState } from './store';
 
 /** Bump when the format changes: an older cache is then thrown away, not misread. */
-export const CACHE_VERSION = 1;
+export const CACHE_VERSION = 2;  // one `automations` list in place of rules/schedules/timers
 
 /** A cache bigger than this is not something we wrote: ignore it. */
 export const MAX_CACHE_BYTES = 512 * 1024;
@@ -22,9 +22,7 @@ export interface CachedHome {
   hub: HubInfo | null;
   entities: Entity[];
   chips: Chip[];
-  rules: Rule[];
-  schedules: Schedule[];
-  timers: Timer[];
+  automations: Automation[];
   scenes: Scene[];
   buttons: Button[];
   groups: Group[];
@@ -39,9 +37,7 @@ export function cachedState(c: CachedHome): HomeState {
     hub: c.hub,
     entities: c.entities,
     chips: c.chips,
-    rules: c.rules,
-    schedules: c.schedules,
-    timers: c.timers,
+    automations: c.automations,
     scenes: c.scenes,
     buttons: c.buttons,
     groups: c.groups,
@@ -61,9 +57,7 @@ export function encodeCache(s: HomeState, url: string, now: number): string {
     hub: s.hub,
     entities: s.entities,
     chips: s.chips,
-    rules: s.rules,
-    schedules: s.schedules,
-    timers: s.timers,
+    automations: s.automations,
     scenes: s.scenes,
     buttons: s.buttons,
     groups: s.groups,
@@ -96,9 +90,7 @@ export function decodeCache(raw: string | null | undefined): CachedHome | null {
     hub: hubOf(c.hub),
     entities: list(c.entities).map(entityOf).filter((e): e is Entity => e !== null),
     chips: list(c.chips).map(chipOf).filter((x): x is Chip => x !== null),
-    rules: list(c.rules).map(ruleOf).filter((x): x is Rule => x !== null),
-    schedules: list(c.schedules).map(scheduleOf).filter((x): x is Schedule => x !== null),
-    timers: list(c.timers).map(timerOf).filter((x): x is Timer => x !== null),
+    automations: list(c.automations).map(automationOf).filter((x): x is Automation => x !== null),
     scenes: list(c.scenes).map(sceneOf).filter((x): x is Scene => x !== null),
     buttons: list(c.buttons).map(buttonOf).filter((x): x is Button => x !== null),
     groups: list(c.groups).map(groupOf).filter((x): x is Group => x !== null),
@@ -184,30 +176,16 @@ function chipOf(v: unknown): Chip | null {
   };
 }
 
-function ruleOf(v: unknown): Rule | null {
-  if (typeof v !== 'object' || v === null) return null;
-  const r = v as Partial<Rule>;
-  const index = num(r.index);
-  if (index === null || typeof r.when !== 'object' || r.when === null) return null;
-  const when = r.when as Partial<Rule['when']>;
-  const wEntity = num(when.entity);
-  const wAttr = num(when.attr);
-  if (wEntity === null || wAttr === null || typeof when.op !== 'string') return null;
-  return r as Rule;
-}
+const KINDS: AutomationKind[] = ['rule', 'schedule', 'timer'];
 
-function scheduleOf(v: unknown): Schedule | null {
+function automationOf(v: unknown): Automation | null {
   if (typeof v !== 'object' || v === null) return null;
-  const s = v as Partial<Schedule>;
-  if (num(s.index) === null || typeof s.time !== 'string') return null;
-  return s as Schedule;
-}
-
-function timerOf(v: unknown): Timer | null {
-  if (typeof v !== 'object' || v === null) return null;
-  const t = v as Partial<Timer>;
-  if (num(t.index) === null || num(t.left_s) === null) return null;
-  return t as Timer;
+  const a = v as Partial<Automation>;
+  // An automation with no number cannot be edited, switched or deleted, and one with
+  // no steps does nothing: neither is worth showing from a cache.
+  if (num(a.id) === null || !KINDS.includes(a.kind as AutomationKind)) return null;
+  if (!Array.isArray(a.then) || a.then.length === 0) return null;
+  return a as Automation;
 }
 
 const GESTURES: GestureName[] = ['on', 'off', 'press', 'up', 'down', 'hold', 'double', 'triple'];

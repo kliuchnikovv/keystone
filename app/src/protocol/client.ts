@@ -284,7 +284,7 @@ export class HubClient {
     );
   }
 
-  /** Management request (`rule.add`, `name.set`, …). Resolves with `result` (or `{}`). */
+  /** Management request (`automation.add`, `name.set`, …). Resolves with `result` (or `{}`). */
   req(op: string, args?: Record<string, unknown>): Promise<Record<string, unknown>> {
     return this.retryOnBusy(() =>
       this.request<Record<string, unknown>>('req', (id) => ({ type: 'req', id, op, ...(args ? { args } : {}) })),

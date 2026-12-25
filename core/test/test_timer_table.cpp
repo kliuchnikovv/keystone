@@ -16,8 +16,10 @@ struct FiredRecord {
   bool fired = false;
 };
 
-void test_callback(void* ctx, std::size_t slot, std::uint16_t entity_id,
-                   std::uint8_t attr_id, const hubproto::Value& val) {
+void test_callback(void* ctx, std::size_t slot, const core::PendingAction& t) {
+  const std::uint16_t entity_id = t.action.entity;
+  const std::uint8_t attr_id = t.action.attr;
+  const hubproto::Value& val = t.action.value;
   auto* rec = static_cast<FiredRecord*>(ctx);
   rec->slot = slot;
   rec->entity_id = entity_id;
@@ -242,4 +244,128 @@ TEST_CASE("TimerTable relative timers (no wall clock) survive reboots") {
   CHECK(restored_with_clock.poll(15000, 1040, test_callback, &rec2) == 0);
   CHECK(restored_with_clock.poll(30000, 1040, test_callback, &rec2) == 1);
   CHECK(rec2.fired);
+}
+
+// ---- pending actions with an owner (v3) -----------------------------------
+
+namespace {
+
+using Pending = core::TimerTable<32>;
+
+core::Action step(std::uint16_t entity, std::uint32_t delay_s) {
+  core::Action a{};
+  a.entity = entity;
+  a.attr = 0x01;
+  a.value = hubproto::Value::make_bool(false);
+  a.delay_s = delay_s;
+  return a;
+}
+
+}  // namespace
+
+TEST_CASE("cancel_owner takes away every pending action of one automation and leaves the rest") {
+  Pending p;
+  REQUIRE(p.arm(7, false, nullptr, step(0x0100, 1800), 0) >= 0);
+  REQUIRE(p.arm(7, false, nullptr, step(0x0101, 3600), 0) >= 0);
+  REQUIRE(p.arm(9, false, nullptr, step(0x0102, 60), 0) >= 0);
+  CHECK(p.active_count() == 3);
+  CHECK(p.has_owner(7));
+
+  CHECK(p.cancel_owner(7) == 2);
+  CHECK_FALSE(p.has_owner(7));
+  CHECK(p.has_owner(9));
+  CHECK(p.active_count() == 1);
+
+  CHECK(p.cancel_owner(0) == 0);  // 0 is "no owner", not a wildcard
+}
+
+TEST_CASE("a full table refuses to arm") {
+  Pending p;
+  for (std::size_t i = 0; i < 32; ++i) {
+    REQUIRE(p.arm(1, false, nullptr, step(0x0100, 60), 0) >= 0);
+  }
+  CHECK(p.arm(1, false, nullptr, step(0x0100, 60), 0) == -1);
+  CHECK(p.active_count() == 32);
+}
+
+TEST_CASE("a v2 blob loads as one visible row whose delay became the action's") {
+  std::uint8_t blob[6 + 22] = {};
+  core::detail::put_u16_le(blob, Pending::kMagic);
+  blob[2] = 2;
+  core::detail::put_u16_le(blob + 4, 1);
+  std::uint8_t* e = blob + 6;
+  core::detail::put_u16_le(e, 0x0100);
+  e[2] = 0x01;
+  const auto v = hubproto::Value::make_bool(false);
+  e[3] = static_cast<std::uint8_t>(v.type);
+  e[4] = v.len;
+  std::memcpy(e + 5, v.raw, 4);
+  e[9] = 0;  // no wall deadline
+  core::detail::put_u32_le(e + 18, 30000);  // 30 s remaining
+
+  Pending p;
+  REQUIRE(p.load(blob, sizeof(blob), 1000));
+  const Pending::Timer* t = p.get(0);
+  REQUIRE(t != nullptr);
+  CHECK(t->visible);  // a timer the person made, not a rule's pending step
+  CHECK(t->owner == 0);
+  CHECK(t->action.entity == 0x0100);
+  CHECK(t->action.delay_s == 30);
+  CHECK(t->when_monotonic_ms == 1000 + 30000);
+}
+
+TEST_CASE("a v3 blob keeps the remaining delay, not an absolute moment") {
+  Pending a;
+  REQUIRE(a.arm(4, true, "Heater", step(0x0100, 1800), 500000) >= 0);
+  std::uint8_t buf[4096];
+  const std::size_t n = a.save(buf, sizeof(buf), 500000 + 600000);  // 10 min gone
+  REQUIRE(n == a.serialized_size());
+
+  Pending b;
+  REQUIRE(b.load(buf, n, 0));  // a fresh boot: monotonic time restarts at 0
+  const Pending::Timer* t = b.get(0);
+  REQUIRE(t != nullptr);
+  CHECK(t->owner == 4);
+  CHECK(t->visible);
+  CHECK(std::strcmp(t->name, "Heater") == 0);
+  CHECK(t->action.entity == 0x0100);
+  CHECK(t->when_monotonic_ms == 1200000);  // 20 minutes still to go
+}
+
+TEST_CASE("an overdue row older than kDefaultMaxOverdueSeconds is dropped on restore") {
+  Pending a;
+  REQUIRE(a.arm(4, true, nullptr, step(0x0100, 60), 0, 1700000000) >= 0);
+  std::uint8_t buf[4096];
+  const std::size_t n = a.save(buf, sizeof(buf), 0);
+  REQUIRE(n > 0);
+
+  Pending fresh;
+  REQUIRE(fresh.load(buf, n, 0, 1700000060 + Pending::kDefaultMaxOverdueSeconds + 1));
+  CHECK(fresh.active_count() == 0);
+
+  Pending in_time;
+  REQUIRE(in_time.load(buf, n, 0, 1700000060 + 5));
+  CHECK(in_time.active_count() == 1);
+}
+
+TEST_CASE("rows left without an owner are given one, so they can be shown and cancelled") {
+  core::TimerTable<4> t;
+  core::Action a{};
+  a.entity = 0x0100;
+  a.attr = 1;
+  a.value = hubproto::Value::make_bool(false);
+  a.delay_s = 60;
+  REQUIRE(t.arm(0, true, nullptr, a, 1000) >= 0);  // a row from a v2 blob: no owner
+  REQUIRE(t.arm(0, true, nullptr, a, 1000) >= 0);
+  REQUIRE(t.arm(7, true, "Heater", a, 1000) >= 0);  // one that already has one
+
+  std::uint8_t next = 10;
+  const std::size_t given = t.adopt_unowned([](void* ctx) { return (*static_cast<std::uint8_t*>(ctx))++; }, &next);
+  CHECK(given == 2);
+  CHECK(next == 12);
+  CHECK(t.get(0)->owner == 10);
+  CHECK(t.get(1)->owner == 11);
+  CHECK(t.get(2)->owner == 7);  // untouched
+  CHECK(t.cancel_owner(10) == 1);
+  CHECK(t.cancel_owner(11) == 1);
 }

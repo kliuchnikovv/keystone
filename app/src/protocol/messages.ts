@@ -68,13 +68,43 @@ export interface HubInfo {
 
 export type CmpOp = 'any' | '==' | '!=' | '<' | '<=' | '>' | '>=';
 
-export interface Rule {
-  index: number;
-  when: { entity: number; attr: number; op: CmpOp; value?: Value };
-  then: { entity: number; attr: number; value: Value } | { scene: string };
+/** Which table the hub keeps an automation in. The person never picks one: a `when`
+ *  makes it a rule, a `time` makes it a schedule, and neither makes it a timer. */
+export type AutomationKind = 'rule' | 'schedule' | 'timer';
+
+/** One step: a device attribute, a scene by name, or a group by id. `after` is the
+ *  step's own wait in seconds, absent when it happens at once. */
+export interface AutomationAction {
+  entity?: number;
+  attr?: number;
+  value?: Value;
+  scene?: string;
+  group?: number;
+  /** How a group step switches: on, off or toggle. */
+  action?: Action;
+  after?: number;
+}
+
+/** One automation, whichever table holds it. `id` never moves and is never handed out
+ *  twice, so the app can edit, switch and delete by it. */
+export interface Automation {
+  id: number;
+  kind: AutomationKind;
+  name: string | null;
+  /** Absent on a timer: a timer runs once, so it has no switch. */
+  enabled?: boolean;
+  then: AutomationAction[];
+  /** A rule's trigger. */
+  when?: { entity: number; attr: number; op: CmpOp; value?: Value };
   between?: { from: string; to: string };
   and?: { entity: number; attr: number; op: Exclude<CmpOp, 'any'>; value: Value };
   cooldown_s?: number;
+  /** A schedule's time of day and days; `once` runs on `date` and removes itself. */
+  time?: string;
+  days?: Days | 'once';
+  date?: string;
+  /** A timer's countdown. */
+  left_s?: number;
 }
 
 export type Weekday = 'sun' | 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat';
@@ -141,27 +171,6 @@ export interface Scene {
   actions: SceneAction[];
 }
 
-/** What a schedule or timer does: switch one device (`entity`, `attr`, `action`) or apply a scene (`scene`). */
-export interface Schedule {
-  index: number;
-  time: string;
-  /** `once` is a one-off: it runs on `date` (YYYY-MM-DD, the hub's local day) and then removes itself. */
-  days: Days | 'once';
-  date?: string;
-  entity?: number;
-  attr?: number;
-  action?: Action;
-  scene?: string;
-}
-
-export interface Timer {
-  index: number;
-  entity?: number;
-  attr?: number;
-  action?: Action;
-  scene?: string;
-  left_s: number;
-}
 
 // ---- client -> hub ---------------------------------------------------------
 
@@ -222,9 +231,7 @@ export interface Snapshot {
   last?: boolean;
   entities?: Entity[];
   chips?: Chip[];
-  rules?: Rule[];
-  schedules?: Schedule[];
-  timers?: Timer[];
+  automations?: Automation[];
   scenes?: Scene[];
   buttons?: Button[];
   groups?: Group[];
@@ -243,17 +250,9 @@ export interface ChipEvent extends Omit<Chip, 'label'> {
   type: 'chip';
   label?: string;
 }
-export interface RulesEvent {
-  type: 'rules';
-  rules: Rule[];
-}
-export interface SchedulesEvent {
-  type: 'schedules';
-  schedules: Schedule[];
-}
-export interface TimersEvent {
-  type: 'timers';
-  timers: Timer[];
+export interface AutomationsEvent {
+  type: 'automations';
+  automations: Automation[];
 }
 
 /** How the attempt to add a Matter device stands (the hub's Matter chip does the work). */
@@ -416,9 +415,7 @@ export type ServerMessage =
   | StateEvent
   | EntityEvent
   | ChipEvent
-  | RulesEvent
-  | SchedulesEvent
-  | TimersEvent
+  | AutomationsEvent
   | MatterEvent
   | TimeEvent
   | HubEvent

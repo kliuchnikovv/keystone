@@ -1,17 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import type { Entity, Rule, Schedule, Timer } from '../src/protocol/messages';
+import type { Automation, Entity } from '../src/protocol/messages';
 import {
-  addableSettings, draftsFromCurrentState, draftsRequest, inputText, sceneDrafts, describeWifi, signalText, wifiRequest, describeLocation, describeTimePoint, isSunPoint, locationRequest, validTimePoint, attrOptions, captureScene, describeScene, sceneRequest, describeDays, describeRule, describeSchedule, describeTimer, validDate, localDate, describeDate, formatCountdown, inputUnit,
+  addableSettings, draftsFromCurrentState, draftsRequest, inputText, sceneDrafts, describeWifi, signalText, wifiRequest, describeLocation, describeTimePoint, isSunPoint, locationRequest, validTimePoint, attrOptions, captureScene, describeScene, sceneRequest, describeDays, describeAutomation, validDate, localDate, describeDate, formatCountdown, inputUnit,
   opText, parseInput, ruleRequest, scheduleRequest, switchTargets, timerRequest, validTime,
-  type RuleForm,
-  // the draft model (the rule being edited)
-  emptyDraft, draftToSentence, draftRequest, opsFor, presenceValueText, isPresenceAttr, MAX_EXTRA_CONDITIONS,
-  type RuleDraft,
-  // the unified automation draft (when → do)
-  emptyAutomationDraft, automationRequest, automationToSentence,
-  type AutomationDraft,
-  // the examples a person starts from
-  PRESET_AUTOMATIONS,
+  type RuleForm, type AttrOption,
+  opsFor, presenceValueText, isPresenceAttr, MAX_EXTRA_CONDITIONS, MAX_ACTIONS,
+  // one draft for every kind of automation (when → do, do, do)
+  emptyAutomationDraft, automationRequest, automationToSentence, draftFromAutomation, suggestName,
+  type AutomationDraft, type ActionDraft,
 } from '../src/model/automation';
 import { nameProblem, sceneNameProblem } from '../src/model/names';
 import { defaultEntities } from '../tools/mock-hub/hub';
@@ -40,30 +36,41 @@ describe('wording', () => {
     expect(opText('>')).toBe('is above');
     expect(opText('<=')).toBe('is at most');
   });
-  it('schedules and timers name the device and the action', () => {
-    const s: Schedule = { index: 0, time: '22:00', days: 'weekdays', entity: 256, attr: 1, action: 'off' };
-    expect(describeSchedule(s, ents)).toEqual({ title: '22:00 · Off plug1', detail: 'Weekdays' });
-    const t: Timer = { index: 1, entity: 257, attr: 1, action: 'toggle', left_s: 600 };
-    expect(describeTimer(t, ents, 600)).toEqual({ title: 'Toggle lamp', detail: 'in 10 min' });
+  it('schedules and timers name the device and what happens', () => {
+    const s: Automation = { id: 1, kind: 'schedule', name: null, time: '22:00', days: 'weekdays', then: [{ entity: 256, attr: 1, value: false }] };
+    expect(describeAutomation(s, ents)).toEqual({ when: '22:00', steps: ['turn plug1 off'], extras: ['Weekdays'] });
+    const t: Automation = { id: 2, kind: 'timer', name: null, left_s: 600, then: [{ entity: 257, attr: 1, value: true, after: 600 }] };
+    expect(describeAutomation(t, ents)).toEqual({ when: 'In 10 min', steps: ['turn lamp on'], extras: [] });
     // A device that no longer exists is still described, not crashed on.
-    expect(describeSchedule({ ...s, entity: 999 }, ents).title).toBe('22:00 · Off device 999');
+    expect(describeAutomation({ ...s, then: [{ entity: 999, attr: 1, value: false }] }, ents).steps)
+      .toEqual(['turn device 999 off']);
   });
   it('rules read as a sentence, with their extra conditions', () => {
-    const r: Rule = {
-      index: 0,
+    const r: Automation = {
+      id: 3,
+      kind: 'rule',
+      name: null,
       when: { entity: 258, attr: 0x50, op: '==', value: true },
-      then: { entity: 257, attr: 1, value: true },
+      then: [{ entity: 257, attr: 1, value: true }],
       between: { from: '18:00', to: '23:00' },
       and: { entity: 256, attr: 0x13, op: '>', value: 5 },
       cooldown_s: 300,
     };
-    expect(describeRule(r, ents)).toEqual({
+    expect(describeAutomation(r, ents)).toEqual({
       when: 'When Motion sensor 0x0102 Someone is there',
-      then: 'turn lamp on',
+      steps: ['turn lamp on'],
       extras: ['between 18:00 and 23:00', 'only while plug1 power draw is above 5 W', 'at most once per 5 min'],
     });
-    const any: Rule = { index: 1, when: { entity: 256, attr: 0x13, op: 'any' }, then: { entity: 257, attr: 2, value: 127 } };
-    expect(describeRule(any, ents)).toEqual({ when: 'When plug1 power draw changes', then: 'set lamp brightness to 50 %', extras: [] });
+    const any: Automation = { id: 4, kind: 'rule', name: null, when: { entity: 256, attr: 0x13, op: 'any' }, then: [{ entity: 257, attr: 2, value: 127 }] };
+    expect(describeAutomation(any, ents)).toEqual({ when: 'When plug1 power draw changes', steps: ['set lamp brightness to 50 %'], extras: [] });
+  });
+  it('a step that waits says how long it waits', () => {
+    const a: Automation = {
+      id: 5, kind: 'rule', name: null,
+      when: { entity: 258, attr: 0x50, op: '==', value: true },
+      then: [{ entity: 257, attr: 1, value: true }, { entity: 257, attr: 1, value: false, after: 1800 }],
+    };
+    expect(describeAutomation(a, ents).steps).toEqual(['turn lamp on', '30 min later, turn lamp off']);
   });
 });
 
@@ -144,8 +151,8 @@ describe('request builders', () => {
     expect(localDate(new Date(2026, 9, 5, 23, 59))).toBe('2026-10-05');
     expect(describeDate('2026-10-05')).toBe('5 Oct 2026');
     expect(describeDate('garbage')).toBe('garbage');
-    expect(describeSchedule({ index: 0, time: '19:00', days: 'once', date: '2026-10-20', entity: 256, attr: 1, action: 'on' }, ents))
-      .toEqual({ title: '19:00 · On plug1', detail: 'Once, 20 Oct 2026' });
+    expect(describeAutomation({ id: 1, kind: 'schedule', name: null, time: '19:00', days: 'once', date: '2026-10-20', then: [{ entity: 256, attr: 1, value: true }] }, ents))
+      .toEqual({ when: '19:00', steps: ['turn plug1 on'], extras: ['Once, 20 Oct 2026'] });
     expect(scheduleRequest({ time: '22:00', days: 'daily', entity: null, action: 'off' })).toMatchObject({ error: 'Pick a device' });
   });
   it('timer converts minutes to seconds and bounds them', () => {
@@ -232,14 +239,11 @@ describe('names', () => {
 });
 
 describe('scene targets', () => {
-  it('schedules, timers and rules that apply a scene read like sentences', () => {
-    const sched: Schedule = { index: 0, time: '22:00', days: 'weekdays', scene: 'night' };
-    expect(describeSchedule(sched, ents)).toEqual({ title: '22:00 · Scene night', detail: 'Weekdays' });
-    const timer: Timer = { index: 0, scene: 'night', left_s: 600 };
-    expect(describeTimer(timer, ents, 600)).toEqual({ title: 'Scene night', detail: 'in 10 min' });
-    const rule: Rule = { index: 0, when: { entity: 258, attr: 0x50, op: 'any' }, then: { scene: 'night' } };
-    expect(describeRule(rule, ents)).toMatchObject({ when: 'When Motion sensor 0x0102 presence changes', then: 'apply scene night' });
-    expect(describeRule(rule, ents).when).toBe('When Motion sensor 0x0102 presence changes');
+  it('automations that apply a scene read like sentences', () => {
+    const sched: Automation = { id: 1, kind: 'schedule', name: null, time: '22:00', days: 'weekdays', then: [{ scene: 'night' }] };
+    expect(describeAutomation(sched, ents)).toEqual({ when: '22:00', steps: ['apply scene night'], extras: ['Weekdays'] });
+    const rule: Automation = { id: 2, kind: 'rule', name: null, when: { entity: 258, attr: 0x50, op: 'any' }, then: [{ scene: 'night' }] };
+    expect(describeAutomation(rule, ents)).toMatchObject({ when: 'When Motion sensor 0x0102 presence changes', steps: ['apply scene night'] });
   });
 
   it('the request builders send {scene} instead of a device and action', () => {
@@ -312,17 +316,17 @@ describe('sun-relative times', () => {
   });
 
   it('a schedule at the sun reads in words, and says it is waiting while the hub has no location', () => {
-    const s: Schedule = { index: 0, time: 'sunset+30', days: 'daily', entity: 256, attr: 1, action: 'on' };
-    expect(describeSchedule(s, ents)).toEqual({ title: '30 min after sunset · On plug1', detail: 'Every day' });
-    expect(describeSchedule(s, ents, { hasLocation: true }).detail).toBe('Every day');
-    expect(describeSchedule(s, ents, { hasLocation: false }).detail).toBe("Every day · waiting for the hub's location");
-    const fixed: Schedule = { ...s, time: '22:00' };
-    expect(describeSchedule(fixed, ents, { hasLocation: false }).detail).toBe('Every day'); // a clock time never waits
+    const s: Automation = { id: 1, kind: 'schedule', name: null, time: 'sunset+30', days: 'daily', then: [{ entity: 256, attr: 1, value: true }] };
+    expect(describeAutomation(s, ents)).toEqual({ when: '30 min after sunset', steps: ['turn plug1 on'], extras: ['Every day'] });
+    expect(describeAutomation(s, ents, { hasLocation: true }).extras).toEqual(['Every day']);
+    expect(describeAutomation(s, ents, { hasLocation: false }).extras).toEqual(['Every day', "waiting for the hub's location"]);
+    const fixed: Automation = { ...s, time: '22:00' };
+    expect(describeAutomation(fixed, ents, { hasLocation: false }).extras).toEqual(['Every day']); // a clock time never waits
   });
 
   it('rule windows at the sun read in words; the request builders pass them on', () => {
-    const rule: Rule = { index: 0, when: { entity: 258, attr: 0x50, op: 'any' }, then: { entity: 257, attr: 1, value: true }, between: { from: 'sunset', to: '23:00' } };
-    expect(describeRule(rule, ents).extras).toEqual(['between at sunset and 23:00']);
+    const rule: Automation = { id: 1, kind: 'rule', name: null, when: { entity: 258, attr: 0x50, op: 'any' }, then: [{ entity: 257, attr: 1, value: true }], between: { from: 'sunset', to: '23:00' } };
+    expect(describeAutomation(rule, ents).extras).toEqual(['between at sunset and 23:00']);
     expect(scheduleRequest({ time: 'sunset+30', days: 'daily', entity: 256, action: 'on' }))
       .toEqual({ ok: true, value: { time: 'sunset+30', days: 'daily', entity: 256, action: 'on' } });
     expect(scheduleRequest({ time: 'dusk', days: 'daily', entity: 256, action: 'on' })).toMatchObject({ ok: false });
@@ -462,163 +466,155 @@ describe('presence', () => {
   });
 });
 
-describe('the draft of a rule', () => {
-  const presence = opt('Motion sensor 0x0102 · Presence');
-  const brightness = opt('lamp · Brightness');
-  const lampPower = opt('lamp · Power');
-
-  const draft = (): RuleDraft => ({
-    ...emptyDraft(),
-    trigger: { option: presence, op: '==', value: 'on' },
-    action: { option: brightness, value: '80' },
-  });
-
-  it('reads as one sentence, so the person sees what they are building', () => {
-    expect(draftToSentence(draft())).toBe(
-      'When Motion sensor 0x0102 Someone is there → set lamp Brightness to 80',
-    );
-  });
-  it('says what is missing while the rule is half-built', () => {
-    const d = draft();
-    d.trigger = null;
-    d.action = null;
-    expect(draftToSentence(d)).toBe('When … → then …');
-  });
-  it('keeps the extra conditions and the window in the sentence', () => {
-    const d = draft();
-    d.conditions = [{ option: lampPower, op: '>', value: '5' }];
-    d.window = { from: '18:00', to: '23:00' };
-    d.cooldown_s = 300;
-    expect(draftToSentence(d)).toBe(
-      'When Motion sensor 0x0102 Someone is there → only while lamp Power is above 5 → set lamp Brightness to 80 → between 18:00 and 23:00 → at most once per 5 min',
-    );
-  });
-  it('applies a scene by name', () => {
-    const d = draft();
-    d.action = { option: null, value: '', scene: 'evening' };
-    expect(draftToSentence(d)).toContain('apply scene evening');
-  });
-
-  it('builds the request the hub understands', () => {
-    expect(draftRequest(draft())).toEqual({
-      ok: true,
-      value: { when: { entity: 0x0102, attr: 0x50, op: '==', value: true }, then: { entity: 0x0101, attr: 2, value: 203 } },
-    });
-  });
-  it('refuses a rule without a trigger or without an action', () => {
-    const d = draft();
-    d.trigger = null;
-    expect(draftRequest(d)).toMatchObject({ ok: false, error: expect.stringMatching(/When/) });
-    const e = draft();
-    e.action = null;
-    expect(draftRequest(e)).toMatchObject({ ok: false, error: expect.stringMatching(/Then/) });
-  });
-  it('refuses more extra conditions than the hub can keep', () => {
-    const d = draft();
-    d.conditions = [
-      { option: lampPower, op: '>', value: '5' },
-      { option: lampPower, op: '<', value: '100' },
-    ];
-    expect(draftRequest(d)).toMatchObject({ ok: false, error: expect.stringMatching(/extra condition/) });
-    expect(MAX_EXTRA_CONDITIONS).toBe(1);
-  });
-  it('checks the values against their attribute', () => {
-    const d = draft();
-    d.action = { option: brightness, value: '500' };
-    expect(draftRequest(d)).toMatchObject({ ok: false, error: expect.stringMatching(/Then/) });
-  });
-  it('offers only the comparisons that make sense', () => {
-    expect(opsFor(presence)).toEqual(['any', '==', '!=']);
-    expect(opsFor(brightness)).toContain('>');
-    expect(opsFor(brightness)).not.toContain('any');
-    expect(opsFor(null)).toContain('any');
-  });
-});
-
 // ---- one draft for every kind of automation ------------------------------------------------
 
 describe('the unified automation draft', () => {
   const presence = opt('Motion sensor 0x0102 · Presence');   // occupied, entity 258
   const lampPower = opt('lamp · Power');                       // on_off, entity 257
   const lampBrightness = opt('lamp · Brightness');
+  const plugPower = opt('plug1 · Power');                      // on_off, entity 256
+
+  const step = (option: AttrOption, value: string, after = 0): ActionDraft => ({ option, value, scene: null, after });
 
   const device = (): AutomationDraft => ({
     ...emptyAutomationDraft('device'),
     trigger: { option: presence, op: '==', value: 'on' },
-    action: { option: lampPower, value: 'on', scene: null },
+    actions: [step(lampPower, 'on')],
   });
   const timeOfDay = (): AutomationDraft => ({
     ...emptyAutomationDraft('timeOfDay'),
     time: '22:00',
     days: 'daily',
-    action: { option: lampPower, value: 'off', scene: null },
+    actions: [step(lampPower, 'off')],
   });
   const onDate = (): AutomationDraft => ({
     ...emptyAutomationDraft('date'),
     time: '19:00',
     date: '2099-12-31',
-    action: { option: lampPower, value: 'off', scene: null },
+    actions: [step(lampPower, 'off')],
   });
   const delay = (): AutomationDraft => ({
     ...emptyAutomationDraft('delay'),
-    minutes: '10',
-    action: { option: lampPower, value: 'off', scene: null },
+    actions: [step(lampPower, 'off', 600)],
   });
 
-  it('a device trigger is a rule', () => {
-    expect(automationRequest(device())).toEqual({
+  it('sends automation.add with a list of actions, each with its own after', () => {
+    const d = device();
+    d.actions = [step(lampPower, 'on'), step(plugPower, 'off', 1800), step(lampBrightness, '80', 60)];
+    expect(automationRequest(d)).toEqual({
       ok: true,
       value: {
-        op: 'rule.add',
-        args: { when: { entity: 258, attr: 0x50, op: '==', value: true }, then: { entity: 257, attr: 1, value: true } },
+        op: 'automation.add',
+        args: {
+          when: { entity: 258, attr: 0x50, op: '==', value: true },
+          then: [
+            { entity: 257, attr: 1, value: true },
+            { entity: 256, attr: 1, value: false, after: 1800 },
+            { entity: 257, attr: 2, value: 203, after: 60 },
+          ],
+        },
       },
     });
   });
 
-  it('a time of day is a schedule', () => {
+  it('sends automation.set, not add, when the draft already has an id', () => {
+    const d = { ...device(), id: 7, name: 'Heater' };
+    const r = automationRequest(d);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.value.op).toBe('automation.set');
+    expect(r.value.args).toMatchObject({ id: 7, name: 'Heater' });
+  });
+
+  it('reads an automation from the hub back into a draft that produces the same request', () => {
+    const built = automationRequest({ ...device(), name: 'Hall light' });
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    const fromHub: Automation = {
+      id: 3,
+      kind: 'rule',
+      name: 'Hall light',
+      enabled: true,
+      when: { entity: 258, attr: 0x50, op: '==', value: true },
+      then: [{ entity: 257, attr: 1, value: true }],
+    };
+    const back = draftFromAutomation(fromHub, ents);
+    expect(back.name).toBe('Hall light');
+    expect(back.kind).toBe('device');
+    const again = automationRequest(back);
+    expect(again.ok).toBe(true);
+    if (!again.ok) return;
+    expect(again.value.op).toBe('automation.set');
+    expect(again.value.args).toMatchObject({ id: 3, ...built.value.args });
+  });
+
+  it('suggests a name from the scenario when the person has not typed one', () => {
+    expect(suggestName(timeOfDay())).toBe('lamp at 22:00');
+    expect(suggestName(device())).toContain('lamp');
+    expect(suggestName(emptyAutomationDraft('delay'))).toBe('');
+  });
+
+  it('says what is missing when an action has no device', () => {
+    const d = device();
+    d.actions = [{ option: null, value: '', scene: null, after: 0 }];
+    expect(automationRequest(d)).toMatchObject({ ok: false, error: expect.stringMatching(/Pick a device/) });
+  });
+
+  it('refuses more than eight actions with words, not a hub error', () => {
+    const d = device();
+    d.actions = Array.from({ length: 9 }, () => step(lampPower, 'on'));
+    expect(automationRequest(d)).toMatchObject({ ok: false, error: expect.stringMatching(/eight/) });
+    expect(MAX_ACTIONS).toBe(8);
+  });
+
+  it('a time of day is a schedule, a date is a one-off, a delay is a timer', () => {
     expect(automationRequest(timeOfDay())).toEqual({
       ok: true,
-      value: { op: 'schedule.add', args: { time: '22:00', days: 'daily', entity: 257, action: 'off' } },
+      value: { op: 'automation.add', args: { time: '22:00', days: 'daily', then: [{ entity: 257, attr: 1, value: false }] } },
     });
-  });
-
-  it('a date is a one-off schedule', () => {
     expect(automationRequest(onDate())).toEqual({
       ok: true,
-      value: { op: 'schedule.add', args: { time: '19:00', date: '2099-12-31', entity: 257, action: 'off' } },
+      value: { op: 'automation.add', args: { time: '19:00', date: '2099-12-31', then: [{ entity: 257, attr: 1, value: false }] } },
+    });
+    expect(automationRequest(delay())).toEqual({
+      ok: true,
+      value: { op: 'automation.add', args: { then: [{ entity: 257, attr: 1, value: false, after: 600 }] } },
     });
   });
 
-  it('a delay is a timer', () => {
-    expect(automationRequest(delay())).toEqual({
-      ok: true,
-      value: { op: 'timer.add', args: { entity: 257, action: 'off', delay_s: 600 } },
-    });
+  it('a timer step with no wait is refused: nothing would ever start it', () => {
+    const d = delay();
+    d.actions = [step(lampPower, 'off', 0)];
+    expect(automationRequest(d)).toMatchObject({ ok: false, error: expect.stringMatching(/how long/i) });
   });
 
   it('a scene can be what happens, for every kind', () => {
-    const scene = { option: null, value: '', scene: 'night' };
-    expect(automationRequest({ ...device(), action: scene })).toEqual({
+    const scene: ActionDraft = { option: null, value: '', scene: 'night', after: 0 };
+    expect(automationRequest({ ...device(), actions: [scene] })).toEqual({
       ok: true,
-      value: { op: 'rule.add', args: { when: { entity: 258, attr: 0x50, op: '==', value: true }, then: { scene: 'night' } } },
+      value: { op: 'automation.add', args: { when: { entity: 258, attr: 0x50, op: '==', value: true }, then: [{ scene: 'night' }] } },
     });
-    expect(automationRequest({ ...timeOfDay(), action: scene })).toEqual({
+    expect(automationRequest({ ...timeOfDay(), actions: [scene] })).toMatchObject({
       ok: true,
-      value: { op: 'schedule.add', args: { time: '22:00', days: 'daily', scene: 'night' } },
-    });
-    expect(automationRequest({ ...onDate(), action: scene })).toEqual({
-      ok: true,
-      value: { op: 'schedule.add', args: { time: '19:00', date: '2099-12-31', scene: 'night' } },
-    });
-    expect(automationRequest({ ...delay(), action: scene })).toEqual({
-      ok: true,
-      value: { op: 'timer.add', args: { scene: 'night', delay_s: 600 } },
+      value: { args: { then: [{ scene: 'night' }] } },
     });
   });
 
+  it('a group can be what happens', () => {
+    const group: ActionDraft = { option: null, value: 'off', scene: null, group: 2, after: 0 };
+    expect(automationRequest({ ...timeOfDay(), actions: [group] })).toMatchObject({
+      ok: true,
+      value: { args: { then: [{ group: 2, action: 'off' }] } },
+    });
+  });
+
+  it('a schedule can set a brightness now: it is the same call as a rule', () => {
+    const d = timeOfDay();
+    d.actions = [step(lampBrightness, '50')];
+    expect(automationRequest(d)).toMatchObject({ ok: true, value: { args: { then: [{ entity: 257, attr: 2, value: 127 }] } } });
+  });
+
   it('what is left over from another kind never reaches the hub', () => {
-    // A person switched from "a device does something" to "a time of day"; the rule's
-    // condition and window must not travel with the schedule.
     const d = {
       ...timeOfDay(),
       conditions: [{ option: presence, op: '==' as const, value: 'on' }],
@@ -653,14 +649,6 @@ describe('the unified automation draft', () => {
     expect(automationRequest(d)).toMatchObject({ ok: false, error: expect.stringMatching(/extra condition/) });
   });
 
-  it('a schedule can only switch a device on or off, and says so', () => {
-    const d = timeOfDay();
-    d.action = { option: lampBrightness, value: '50', scene: null };
-    const r = automationRequest(d);
-    expect(r.ok).toBe(false);
-    expect(r.ok ? '' : r.error).toMatch(/on or off/);
-  });
-
   it('an unfinished draft says what is missing', () => {
     expect(automationRequest(emptyAutomationDraft('device'))).toMatchObject({ ok: false });
     expect(automationRequest(emptyAutomationDraft('timeOfDay'))).toMatchObject({ ok: false });
@@ -674,75 +662,24 @@ describe('the unified automation draft', () => {
     expect(automationToSentence(delay())).toMatch(/10 min/);
   });
 
+  it('a step that waits reads as a step that waits', () => {
+    const d = device();
+    d.actions = [step(lampPower, 'on'), step(lampPower, 'off', 1800)];
+    expect(automationToSentence(d)).toContain('30 min later');
+  });
+
   it('says what is missing while the draft is half-built', () => {
     expect(automationToSentence(emptyAutomationDraft('device'))).toContain('…');
     expect(automationToSentence(emptyAutomationDraft('timeOfDay'))).toContain('…');
     expect(automationToSentence(emptyAutomationDraft('date'))).toContain('…');
     expect(automationToSentence(emptyAutomationDraft('delay'))).toContain('…');
   });
-});
 
-// ---- the examples a person starts from ----------------------------------------------------
-
-describe('the example automations', () => {
-  const preset = (id: string) => PRESET_AUTOMATIONS.find((p) => p.id === id)!;
-
-  it('every example is one of the four kinds, with something to read', () => {
-    expect(PRESET_AUTOMATIONS.length).toBeGreaterThan(0);
-    for (const p of PRESET_AUTOMATIONS) {
-      expect(['device', 'timeOfDay', 'date', 'delay']).toContain(p.make().kind);
-      expect(p.label.length).toBeGreaterThan(0);
-      expect(p.icon.length).toBeGreaterThan(0);
-      expect(p.id.length).toBeGreaterThan(0);
-    }
-    // The ids are unique: the list keys them.
-    expect(new Set(PRESET_AUTOMATIONS.map((p) => p.id)).size).toBe(PRESET_AUTOMATIONS.length);
-  });
-
-  it('"off at night" prefills the time and the action, and leaves the device to the person', () => {
-    const d = preset('night-off').make();
-    expect(d.kind).toBe('timeOfDay');
-    expect(d.time).toBe('23:00');
-    expect(d.days).toBe('daily');
-    expect(d.action?.option).toBeNull();
-    expect(d.action?.value).toBe('off');
-  });
-
-  it('"the light on when I arrive" hints at a presence, but names no device', () => {
-    const d = preset('light-on-arrive').make();
-    expect(d.kind).toBe('device');
-    expect(d.trigger?.option).toBeNull();
-    expect(d.trigger?.value).toBe('on');
-    expect(d.action?.option).toBeNull();
-    expect(d.action?.value).toBe('on');
-  });
-
-  it('"off after a while" waits for a device and for the minutes', () => {
-    const d = preset('off-after-delay').make();
-    expect(d.kind).toBe('delay');
-    expect(d.minutes).toBe('');
-    expect(d.action?.option).toBeNull();
-    expect(d.action?.value).toBe('off');
-  });
-
-  it('"apply a scene at a time" asks for a scene, not for a device', () => {
-    const d = preset('scene-on-time').make();
-    expect(d.kind).toBe('timeOfDay');
-    expect(d.action?.option).toBeNull();
-    expect(d.action?.scene).toBe('');        // a scene is wanted, none is chosen yet
-  });
-
-  it('an example that still needs a device is refused with a clear message, not a crash', () => {
-    const d = preset('off-after-delay').make();
-    const r = automationRequest({ ...d, minutes: '5' });
-    expect(r.ok).toBe(false);
-    expect(r.ok ? '' : r.error).toMatch(/device/i);
-  });
-
-  it('an example that needs a scene says which one is missing', () => {
-    const r = automationRequest({ ...preset('scene-on-time').make(), time: '22:00' });
-    expect(r.ok).toBe(false);
-    expect(r.ok ? '' : r.error).toMatch(/scene/i);
+  it('offers only the comparisons that make sense', () => {
+    expect(opsFor(presence)).toEqual(['any', '==', '!=']);
+    expect(opsFor(lampBrightness)).toContain('>');
+    expect(opsFor(lampBrightness)).not.toContain('any');
+    expect(opsFor(null)).toContain('any');
   });
 });
 
@@ -751,16 +688,40 @@ describe('the unified automation draft, the other way round', () => {
     const d: AutomationDraft = {
       ...emptyAutomationDraft('device'),
       trigger: { option: opt('Motion sensor 0x0102 · Presence'), op: '==', value: 'on' },
-      action: { option: opt('lamp · Power'), value: 'on', scene: null },
+      actions: [{ option: opt('lamp · Power'), value: 'on', scene: null, after: 0 }],
       // left over from the kind the person came from
       time: '22:00',
       days: 'daily',
       date: '2099-12-31',
-      minutes: '10',
     };
     const r = automationRequest(d);
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(Object.keys(r.value.args).sort()).toEqual(['then', 'when']);
+  });
+});
+
+describe('the name the person types', () => {
+  it('is checked here, with the hub\'s own rule, not only by the hub', () => {
+    // The field caps the length, but a name can also arrive from a recipe or a paste,
+    // and the hub's rule is more than a length. A refusal from the hub reads
+    // "bad_args" and names nothing; this one names the field.
+    const d: AutomationDraft = {
+      ...emptyAutomationDraft('timeOfDay'), time: '22:00', days: 'daily',
+      actions: [{ option: opt('lamp · Power'), value: 'off', scene: null, after: 0 }],
+    };
+    for (const bad of ['My plug!', ':30', '123', '\u{1F600}'.repeat(8)]) {
+      const r = automationRequest({ ...d, name: bad });
+      expect(r.ok, `"${bad}" should be refused`).toBe(false);
+      if (!r.ok) expect(r.error).toMatch(/^Name: /);
+    }
+    const good = automationRequest({ ...d, name: 'Hall light' });
+    expect(good.ok).toBe(true);
+    if (good.ok) expect(good.value.args.name).toBe('Hall light');
+    // Spaces at the edges are trimmed rather than refused: the hub would take the
+    // trimmed name, and nagging about a stray space is not worth a person's time.
+    const padded = automationRequest({ ...d, name: '  Hall light  ' });
+    expect(padded.ok).toBe(true);
+    if (padded.ok) expect(padded.value.args.name).toBe('Hall light');
   });
 });

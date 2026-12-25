@@ -1,7 +1,7 @@
 // What the client knows about the home, and the pure function that updates it from
 // hub messages. Immutable: every change returns a new object (cheap structural
 // sharing), so it plugs straight into React's useSyncExternalStore.
-import type { Button, Chip, DeviceOtaSession, Entity, Group, HubInfo, MatterEvent, Rule, Scene, Schedule, ServerMessage, Timer } from './messages';
+import type { Automation, Button, Chip, DeviceOtaSession, Entity, Group, HubInfo, MatterEvent, Scene, ServerMessage } from './messages';
 
 export type ConnectionStatus =
   | 'idle' // not started
@@ -25,9 +25,7 @@ export interface HomeState {
   hub: HubInfo | null;
   entities: Entity[];
   chips: Chip[];
-  rules: Rule[];
-  schedules: Schedule[];
-  timers: Timer[];
+  automations: Automation[];
   scenes: Scene[];
   groups: Group[];
   buttons: Button[];
@@ -43,9 +41,7 @@ export const initialState: HomeState = {
   hub: null,
   entities: [],
   chips: [],
-  rules: [],
-  schedules: [],
-  timers: [],
+  automations: [],
   scenes: [],
   groups: [],
   buttons: [],
@@ -107,9 +103,7 @@ export function reduce(s: HomeState, m: ServerMessage): HomeState {
         savedAt: null,
         entities: [...base.entities, ...incoming],
         chips: [...base.chips, ...(m.chips ?? [])],
-        rules: [...base.rules, ...(m.rules ?? [])],
-        schedules: [...base.schedules, ...(m.schedules ?? [])],
-        timers: [...base.timers, ...(m.timers ?? [])],
+        automations: [...base.automations, ...(m.automations ?? [])],
         scenes: [...base.scenes, ...(m.scenes ?? [])],
         groups: [...base.groups, ...(m.groups ?? [])],
         buttons: [...base.buttons, ...(m.buttons ?? []).map(withoutZeroBinding)],
@@ -149,12 +143,8 @@ export function reduce(s: HomeState, m: ServerMessage): HomeState {
       else chips[i] = { ...chips[i]!, ...rest, label: label ?? chips[i]!.label };
       return { ...s, chips };
     }
-    case 'rules':
-      return { ...s, rules: m.rules };
-    case 'schedules':
-      return { ...s, schedules: m.schedules };
-    case 'timers':
-      return { ...s, timers: m.timers };
+    case 'automations':
+      return { ...s, automations: m.automations };
     case 'device_ota': {
       const next: DeviceOtaSession = { phase: m.phase, status: m.status, percent: m.percent };
       const prev = s.deviceOta[m.entity];

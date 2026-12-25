@@ -89,13 +89,24 @@ die()  { printf '%s\n' "$*" >&2; exit 1; }
 # serial-number descriptor, and sysfs has it right there. This is the same
 # lookup flash-thread-c6-matter.sh does — the port names swap on every
 # re-plug, the MACs do not.
+upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
+
+# The ports a board can appear on. Linux names them ttyACM*/ttyUSB*, macOS
+# cu.usbmodem*; globbing both costs nothing and means one script for both.
+tty_ports() {
+  local port
+  for port in /dev/ttyACM* /dev/ttyUSB* /dev/cu.usbmodem*; do
+    [ -e "$port" ] && printf '%s\n' "$port"
+  done
+}
+
 port_for_mac() {
   local mac="$1" t serial
-  mac="${mac^^}"
+  mac="$(upper "$mac")"
   for t in /sys/class/tty/ttyACM* /sys/class/tty/ttyUSB*; do
     [ -e "$t" ] || continue
     serial="$(cat "$t/device/../serial" 2>/dev/null || true)"
-    if [ "${serial^^}" = "$mac" ]; then
+    if [ "$(upper "$serial")" = "$mac" ]; then
       echo "$t" | sed 's#.*/##'
       return 0
     fi
@@ -134,17 +145,38 @@ chip_on_port() {
 # ESP32-C6s cannot be told apart by the hardware alone (the Zigbee one has
 # no console prompt), so the human maps them with --zigbee-mac / --thread-mac;
 # this listing is what they need to do that.
+# The fallback for a machine with no sysfs (macOS): ask every port which
+# chip and MAC it carries, and keep the one that matches.
+port_by_asking() {
+  local mac port info
+  mac="$(upper "$1")"
+  while read -r port; do
+    [ -n "$port" ] || continue
+    if info="$(chip_on_port "$port")"; then
+      if [ "$(upper "${info##* }")" = "$mac" ]; then
+        printf '%s' "$port"
+        return 0
+      fi
+    fi
+  done <<EOF
+$(tty_ports)
+EOF
+  return 1
+}
+
 list_boards() {
   local port info mac
-  for port in /dev/ttyACM* /dev/ttyUSB*; do
-    [ -e "$port" ] || continue
+  while read -r port; do
+    [ -n "$port" ] || continue
     if info="$(chip_on_port "$port")"; then
       mac="${info##* }"
       printf '  %-14s %-10s %s\n' "$port" "${info%% *}" "$mac"
     else
       printf '  %-14s %-10s %s\n' "$port" "?" "(could not be read)"
     fi
-  done
+  done <<EOF
+$(tty_ports)
+EOF
 }
 
 find_port() {
@@ -152,7 +184,7 @@ find_port() {
   [ -n "$mac" ] || return 1
   port="$(port_for_mac "$mac" || true)"
   if [ -z "$port" ]; then
-    port="$(port_by_chip_id "$mac" "$chip" || true)"
+    port="$(port_by_asking "$mac" || true)"
   fi
   [ -n "$port" ] || return 1
   # port_for_mac returns the bare name (ttyACM1), port_by_chip_id the full

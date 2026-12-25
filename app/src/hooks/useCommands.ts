@@ -7,7 +7,7 @@ export interface Commands {
   /** Send a command; resolves when the chip answered. Failures show up in `message`. */
   send(entity: number, attr: number, value: Value): Promise<void>;
   isPending(entity: number, attr: number): boolean;
-  /** A management request (`rule.add`, `name.set`, …). Resolves with the result, or null after showing why it failed. */
+  /** A management request (`automation.add`, `name.set`, …). Resolves with the result, or null after showing why it failed. */
   request(op: string, args?: Record<string, unknown>): Promise<Record<string, unknown> | null>;
   /** True while any management request is in flight. */
   busy: boolean;

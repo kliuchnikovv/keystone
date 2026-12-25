@@ -277,8 +277,8 @@ describe('a key that switches several devices', () => {
     // The group belongs to the key: nobody can see it, so it carries no name.
     // The screen also keeps `button.learn` going while it is open, so the calls that
     // matter are picked out by their op, not by their order.
-    // The hub answers a create with `result: {index}` — the same shape as rule.add and
-    // schedule.add, and what docs/app-protocol.md promises.
+    // The hub answers a create with `result: {index}` — the same shape as automation.add,
+    // and what docs/app-protocol.md promises.
     const request = vi.fn().mockImplementation((op: string) =>
       Promise.resolve(op === 'group.put' ? { index: 7 } : { ok: true }));
     show({ button: button({ seen: ['on'] }), request });

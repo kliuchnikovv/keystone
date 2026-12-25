@@ -4,20 +4,21 @@
 import type {
   Action,
   Attr,
+  Automation,
+  AutomationAction,
   CmpOp,
   Days,
   Entity,
-  Rule,
+  Group,
   Scene,
   SceneAction,
-  Schedule,
-  Timer,
   Value,
   ValueType,
   Weekday,
 } from '../protocol/messages';
 import { attrLabel, formatValue } from './format';
 import { deviceTitle, primarySwitch } from './devices';
+import { nameProblem } from './names';
 import { sceneNameProblem } from './names';
 
 // ---- wording -----------------------------------------------------------------------
@@ -129,28 +130,91 @@ export function isPresenceAttr(attrName: string): boolean {
   return attrName in PRESENCE_VALUES;
 }
 
-/** What a schedule or timer does, in words: "Off plug1" or "Scene evening". */
-function doText(x: { entity?: number; action?: Action; scene?: string }, entities: Entity[]): string {
-  if (x.scene !== undefined) return `Scene ${x.scene}`;
-  return `${actionText(x.action ?? 'toggle')} ${entityName(entities, x.entity ?? 0)}`;
-}
-
 /** What the app knows about the hub that changes how times read: sun-relative ones need its location. */
 export interface TimeContext {
   hasLocation: boolean;
 }
 
-export function describeSchedule(s: Schedule, entities: Entity[], ctx?: TimeContext): { title: string; detail: string } {
-  const waiting = isSunPoint(s.time) && ctx !== undefined && !ctx.hasLocation;
-  const when = s.days === 'once' ? `Once, ${s.date ? describeDate(s.date) : 'one day'}` : describeDays(s.days);
-  return {
-    title: `${describeTimePoint(s.time)} · ${doText(s, entities)}`,
-    detail: waiting ? `${when} · waiting for the hub's location` : when,
-  };
+/** An automation in words: what starts it, what it does step by step, and the small print. */
+export interface AutomationWords {
+  when: string;
+  steps: string[];
+  extras: string[];
 }
 
-export function describeTimer(t: Timer, entities: Entity[], leftSeconds: number): { title: string; detail: string } {
-  return { title: doText(t, entities), detail: `in ${formatCountdown(leftSeconds)}` };
+/** One step of an automation from the hub, in words. */
+function stepText(s: AutomationAction, entities: Entity[], groups: Group[]): string {
+  if (s.scene !== undefined) return `apply scene ${s.scene}`;
+  if (s.group !== undefined) {
+    const g = groups.find((x) => x.id === s.group);
+    const act = s.action ?? 'toggle';
+    return `turn ${g ? g.name : `group ${s.group}`} ${act === 'toggle' ? 'the other way' : act}`;
+  }
+  const entity = s.entity ?? 0;
+  const attr = s.attr ?? 0;
+  const target = attrOf(entities, entity, attr);
+  const who = entityName(entities, entity);
+  if (target?.name === 'on_off' || (target === undefined && typeof s.value === 'boolean')) {
+    return `turn ${who} ${s.value ? 'on' : 'off'}`;
+  }
+  return `set ${who} ${attrName(entities, entity, attr)} to ${valueFor(entities, entity, attr, s.value ?? null)}`;
+}
+
+/**
+ * An automation as a person reads it. One shape for all three kinds, because the
+ * person does not know there are three: a rule says "When …", a schedule says the
+ * time, a timer says how long it still has to wait.
+ */
+export function describeAutomation(
+  a: Automation,
+  entities: Entity[],
+  ctx?: TimeContext,
+  groups: Group[] = [],
+): AutomationWords {
+  const extras: string[] = [];
+  let when: string;
+
+  if (a.kind === 'rule' && a.when) {
+    const w = a.when;
+    const who = entityName(entities, w.entity);
+    const what = attrName(entities, w.entity, w.attr);
+    // A presence attribute carries its own wording: "the hall sensor sees someone"
+    // reads better than "the hall sensor presence is occupied".
+    const attr = attrOf(entities, w.entity, w.attr);
+    const presence = attr !== undefined && isPresenceAttr(attr.name);
+    when =
+      w.op === 'any'
+        ? `When ${who} ${what} changes`
+        : presence
+          ? `When ${who} ${presenceValueText(attr!.name, w.value ?? null) ?? String(w.value)}`
+          : `When ${who} ${what} ${opText(w.op)} ${valueFor(entities, w.entity, w.attr, w.value ?? null)}`;
+    if (a.between) extras.push(`between ${describeTimePoint(a.between.from)} and ${describeTimePoint(a.between.to)}`);
+    if (a.and) {
+      extras.push(
+        `only while ${entityName(entities, a.and.entity)} ${attrName(entities, a.and.entity, a.and.attr)} ${opText(a.and.op)} ${valueFor(entities, a.and.entity, a.and.attr, a.and.value)}`,
+      );
+    }
+    if (a.cooldown_s) extras.push(`at most once per ${formatCountdown(a.cooldown_s)}`);
+  } else if (a.kind === 'schedule') {
+    when = describeTimePoint(a.time ?? '');
+    extras.push(a.days === 'once' ? `Once, ${a.date ? describeDate(a.date) : 'one day'}` : describeDays(a.days ?? 'daily'));
+    // A sun-relative time cannot fire until the hub knows where it is; a clock time never waits.
+    if (isSunPoint(a.time ?? '') && ctx !== undefined && !ctx.hasLocation) {
+      extras.push("waiting for the hub's location");
+    }
+  } else {
+    when = `In ${formatCountdown(a.left_s ?? 0)}`;
+  }
+
+  // A timer's own wait is already in "In 10 min": its first step does not repeat it.
+  const skipFirstWait = a.kind === 'timer';
+  const steps = a.then.map((s, i) => {
+    const tail = stepText(s, entities, groups);
+    const after = s.after ?? 0;
+    return after > 0 && !(skipFirstWait && i === 0) ? `${formatCountdown(after)} later, ${tail}` : tail;
+  });
+
+  return { when, steps, extras };
 }
 
 /** "plug1 off · lamp brightness 50 %": what applying the scene does. */
@@ -163,47 +227,13 @@ export function describeScene(sc: Scene, entities: Entity[]): { title: string; d
   return { title: sc.name, detail: parts.join(' · ') };
 }
 
-export function describeRule(r: Rule, entities: Entity[]): { when: string; then: string; extras: string[] } {
-  const who = entityName(entities, r.when.entity);
-  const what = attrName(entities, r.when.entity, r.when.attr);
-  // A presence attribute carries its own wording: "the hall sensor sees someone"
-  // reads better than "the hall sensor presence is occupied".
-  const attr = attrOf(entities, r.when.entity, r.when.attr);
-  const presence = attr !== undefined && isPresenceAttr(attr.name);
-  const when =
-    r.when.op === 'any'
-      ? `When ${who} ${what} changes`
-      : presence
-        ? `When ${who} ${presenceValueText(attr!.name, r.when.value ?? null) ?? String(r.when.value)}`
-        : `When ${who} ${what} ${opText(r.when.op)} ${valueFor(entities, r.when.entity, r.when.attr, r.when.value ?? null)}`;
-  let then: string;
-  if ('scene' in r.then) {
-    then = `apply scene ${r.then.scene}`;
-  } else {
-    const target = attrOf(entities, r.then.entity, r.then.attr);
-    const to = valueFor(entities, r.then.entity, r.then.attr, r.then.value);
-    then =
-      target?.name === 'on_off'
-        ? `turn ${entityName(entities, r.then.entity)} ${r.then.value ? 'on' : 'off'}`
-        : `set ${entityName(entities, r.then.entity)} ${attrName(entities, r.then.entity, r.then.attr)} to ${to}`;
-  }
-  const extras: string[] = [];
-  if (r.between) extras.push(`between ${describeTimePoint(r.between.from)} and ${describeTimePoint(r.between.to)}`);
-  if (r.and) {
-    extras.push(
-      `only while ${entityName(entities, r.and.entity)} ${attrName(entities, r.and.entity, r.and.attr)} ${opText(r.and.op)} ${valueFor(entities, r.and.entity, r.and.attr, r.and.value)}`,
-    );
-  }
-  if (r.cooldown_s) extras.push(`at most once per ${formatCountdown(r.cooldown_s)}`);
-  return { when, then, extras };
-}
 
-// ---- the rule being edited (a draft) ------------------------------------------------------
+// ---- one draft for every kind of automation ------------------------------------------------
 //
-// The hub takes one trigger, one action and one extra condition today (core::Rule).
-// The draft is shaped for what comes next: the conditions are a LIST and the action is
-// a SLOT. So when the hub grows more conditions or several actions, the forms do not
-// have to be rewritten — only the request builder and the hub change.
+// A person wants one thing: "when this happens, do these things". The hub keeps that in
+// three tables (a rule, a schedule, a timer) under one number, and takes one call for all
+// three. So the draft carries the "when" as a kind, the "what" as a LIST of steps, and the
+// request builder sends `automation.add` or `automation.set` — nothing here picks a table.
 
 /** What a rule looks at: a device, one of its attributes, and a comparison. */
 export interface ConditionDraft {
@@ -213,42 +243,88 @@ export interface ConditionDraft {
   value: string;
 }
 
-/** What a rule does: set an attribute, or apply a scene. */
+/** One step: set an attribute, apply a scene, or switch a group — after its own wait. */
 export interface ActionDraft {
   option: AttrOption | null;
-  /** The value as it is typed, not yet parsed. */
+  /** The value as it is typed, not yet parsed. For a group: on, off or toggle. */
   value: string;
   /** Set to apply a scene instead of setting an attribute. */
   scene?: string | null;
-}
-
-export interface RuleDraft {
-  /** WHEN — what starts the rule. */
-  trigger: ConditionDraft | null;
-  /** AND — extra conditions that must hold too. The hub takes one today. */
-  conditions: ConditionDraft[];
-  /** THEN — what happens. The hub takes one today. */
-  action: ActionDraft | null;
-  /** Only between these times. */
-  window: { from: string; to: string } | null;
-  /** At most once per this many seconds. */
-  cooldown_s: number | null;
+  /** Set to switch a whole group instead of one device. */
+  group?: number | null;
+  /** How long after the automation starts this step happens, in seconds. 0 = at once. */
+  after: number;
 }
 
 export const EMPTY_CONDITION: ConditionDraft = { option: null, op: '==', value: '' };
 
-export function emptyDraft(): RuleDraft {
-  return { trigger: null, conditions: [], action: null, window: null, cooldown_s: null };
-}
-
 /**
- * How many extra conditions the hub can store. One today (`and` in `rule.add`).
+ * How many extra conditions the hub can store. One today (`and` in `automation.add`).
  * The editor may hold more in the draft, but it must not promise more than the hub
  * can keep.
  */
 export const MAX_EXTRA_CONDITIONS = 1;
 
-/** The comparisons that make sense for an attribute: presence is on/off, numbers compare. */
+/** How many steps one automation can hold (core::kMaxActions). */
+export const MAX_ACTIONS = 8;
+
+/** The longest a step can wait: a week (core::kMaxActionDelayS). */
+export const MAX_AFTER_S = 604800;
+
+export type TriggerKind = 'device' | 'timeOfDay' | 'date' | 'delay';
+
+export interface AutomationDraft {
+  /** The hub's number, when this is an automation being edited; null for a new one. */
+  id: number | null;
+  /** What the person calls it. Empty means "name it for me". */
+  name: string;
+  enabled: boolean;
+
+  kind: TriggerKind;
+
+  /** WHEN — what starts it (kind 'device'). */
+  trigger: ConditionDraft | null;
+  /** AND — extra conditions that must hold too (kind 'device' only). */
+  conditions: ConditionDraft[];
+  /** Only between these times (kind 'device' only). */
+  window: { from: string; to: string } | null;
+  /** At most once per this many seconds (kind 'device' only). */
+  cooldown_s: number | null;
+
+  /** When it happens: "22:00" or "sunset+30" (kinds 'timeOfDay' and 'date'). */
+  time: string;
+  /** Which days it happens on (kind 'timeOfDay'). */
+  days: Days;
+  /** The one day it happens on, YYYY-MM-DD (kind 'date'). */
+  date: string | null;
+
+  /** WHAT — the steps, in order. Each carries its own wait. */
+  actions: ActionDraft[];
+}
+
+/** An empty draft of one kind: the fields every kind has, and nothing filled in. */
+export function emptyAutomationDraft(kind: TriggerKind): AutomationDraft {
+  return {
+    id: null,
+    name: '',
+    enabled: true,
+    kind,
+    trigger: null,
+    conditions: [],
+    window: null,
+    cooldown_s: null,
+    time: '',
+    days: 'daily',
+    date: null,
+    actions: [],
+  };
+}
+
+/** An empty step, waiting this long. */
+export function emptyAction(after = 0): ActionDraft {
+  return { option: null, value: '', scene: null, after };
+}
+
 export function opsFor(option: AttrOption | null): CmpOp[] {
   if (!option) return COMPARISONS.map((c) => c.op);
   // A boolean has nothing to order: only "is" / "is not" (and "changed" for the trigger).
@@ -269,164 +345,15 @@ function conditionValueText(option: AttrOption | null, value: string): string {
   return value;
 }
 
-/**
- * The whole rule as one sentence: "When the hall sensor sees someone → the hall light
- * at 80 %". This is what the person reads while editing, so it has to be right even
- * when the rule is half-built.
- */
-export function draftToSentence(d: RuleDraft): string {
-  const parts: string[] = [];
-  const trig = d.trigger;
-  const trigOpt = trig?.option ?? null;
-  if (trig && trigOpt) {
-    const t = trig;
-    const who = trigOpt.label.split(' · ')[0];
-    const what = trigOpt.label.split(' · ')[1] ?? '';
-    // A presence attribute says it all in its value: "the hall sensor sees someone"
-    // reads better than "the hall sensor presence is someone is there". So for
-    // these the value replaces both the attribute name and the comparison.
-    const presence = isPresenceAttr(trigOpt.name);
-    const cmp = t.op === 'any' ? 'changes' : opText(t.op);
-    const val = t.op === 'any' ? '' : ` ${conditionValueText(trigOpt, t.value)}`;
-    const subject = presence ? who : `${who} ${what}`;
-    const middle = presence && t.op !== 'any' ? '' : ` ${cmp}`;
-    parts.push(`When ${subject}${middle}${val}`.replace(/\s+/g, ' ').trim());
-  } else {
-    parts.push('When …');
-  }
-  for (const c of d.conditions) {
-    if (!c.option) continue;
-    const who = c.option.label.split(' · ')[0];
-    const what = c.option.label.split(' · ')[1] ?? '';
-    // Same as the trigger: a presence attribute carries its own wording.
-    const presence = isPresenceAttr(c.option.name);
-    const subject = presence ? who : `${who} ${what}`;
-    const middle = presence ? '' : ` ${opText(c.op)}`;
-    parts.push(`only while ${subject}${middle} ${conditionValueText(c.option, c.value)}`.replace(/\s+/g, ' ').trim());
-  }
-  parts.push(actionTail(d.action));
-  if (d.window) parts.push(`between ${describeTimePoint(d.window.from)} and ${describeTimePoint(d.window.to)}`);
-  if (d.cooldown_s) parts.push(`at most once per ${formatCountdown(d.cooldown_s)}`);
-  return parts.join(' → ');
-}
-
-/**
- * The draft as the arguments of `rule.add`. The same checks the form needs: a trigger
- * and an action are required, the values must fit their attributes, and the hub only
- * keeps one extra condition.
- */
-export function draftRequest(d: RuleDraft): Built {
-  if (!d.trigger) return { ok: false, error: 'When: pick what starts the rule' };
-  const when = draftCondition(d.trigger, 'When', true);
-  if (!when.ok) return when;
-
-  let thenArgs: Record<string, unknown>;
-  if (d.action?.scene) {
-    thenArgs = { scene: d.action.scene };
-  } else {
-    if (!d.action?.option) return { ok: false, error: 'Then: pick what to set' };
-    const v = parseInput(d.action.option.name, d.action.option.vt, d.action.value);
-    if (!v.ok) return { ok: false, error: `Then: ${v.error}` };
-    thenArgs = { entity: d.action.option.entity, attr: d.action.option.attr, value: v.value };
-  }
-
-  const args: Record<string, unknown> = { when: when.value, then: thenArgs };
-
-  if (d.conditions.length > MAX_EXTRA_CONDITIONS) {
-    return { ok: false, error: `The hub keeps ${MAX_EXTRA_CONDITIONS} extra condition. Remove one.` };
-  }
-  for (const c of d.conditions) {
-    const and = draftCondition(c, 'Only while', false);
-    if (!and.ok) return and;
-    args.and = and.value;
-  }
-
-  if (d.window) {
-    if (!validTimePoint(d.window.from) || !validTimePoint(d.window.to)) {
-      return { ok: false, error: 'Between: times must look like 18:00, sunset or sunset+30' };
-    }
-    if (d.window.from === d.window.to) return { ok: false, error: 'Between: start and end must differ' };
-    args.between = { from: d.window.from, to: d.window.to };
-  }
-
-  if (d.cooldown_s !== null) {
-    const s = d.cooldown_s;
-    if (!Number.isInteger(s) || s < 1 || s > 65535) {
-      return { ok: false, error: 'At most once per: 1 second to 18 hours' };
-    }
-    args.cooldown_s = s;
-  }
-
-  return { ok: true, value: args };
-}
-
-/** One condition as the hub wants it: {entity, attr, op, value}. */
-function draftCondition(c: ConditionDraft, label: string, allowAny: boolean): Built {
-  if (!c.option) return { ok: false, error: `${label}: pick what to look at` };
-  if (c.op === 'any') {
-    if (!allowAny) return { ok: false, error: `${label}: pick a comparison` };
-    return { ok: true, value: { entity: c.option.entity, attr: c.option.attr, op: 'any' } };
-  }
-  const v = parseInput(c.option.name, c.option.vt, c.value);
-  if (!v.ok) return { ok: false, error: `${label}: ${v.error}` };
-  return { ok: true, value: { entity: c.option.entity, attr: c.option.attr, op: c.op, value: v.value } };
-}
-
-// ---- one draft for every kind of automation ------------------------------------------------
-//
-// A person wants one thing: "when this, do that". The hub keeps that in three places (a
-// rule, a schedule, a timer), so the draft carries the "when" as a kind, and the request
-// builder routes it to the right call. Nothing here talks to the hub — it is the same
-// model a future assistant would fill in.
-
-/** What starts an automation, named the way a person names it. */
-export type TriggerKind = 'device' | 'timeOfDay' | 'date' | 'delay';
-
-export interface AutomationDraft {
-  kind: TriggerKind;
-
-  /** WHEN — what starts it (kind 'device'). */
-  trigger: ConditionDraft | null;
-  /** AND — extra conditions that must hold too (kind 'device' only). */
-  conditions: ConditionDraft[];
-  /** Only between these times (kind 'device' only). */
-  window: { from: string; to: string } | null;
-  /** At most once per this many seconds (kind 'device' only). */
-  cooldown_s: number | null;
-
-  /** When it happens: "22:00" or "sunset+30" (kinds 'timeOfDay' and 'date'). */
-  time: string;
-  /** Which days it happens on (kind 'timeOfDay'). */
-  days: Days;
-  /** The one day it happens on, YYYY-MM-DD (kind 'date'). */
-  date: string | null;
-  /** How long it waits, as typed (kind 'delay'). */
-  minutes: string;
-
-  /** WHAT — what happens: a device, or a scene. */
-  action: ActionDraft | null;
-}
-
-/** An empty draft of one kind: the fields every kind has, and nothing filled in. */
-export function emptyAutomationDraft(kind: TriggerKind): AutomationDraft {
-  return {
-    kind,
-    trigger: null,
-    conditions: [],
-    window: null,
-    cooldown_s: null,
-    time: '',
-    days: 'daily',
-    date: null,
-    minutes: '',
-    action: null,
-  };
-}
-
-/** What happens, in words: "turn plug1 off", "set lamp Brightness to 80", "apply scene evening". */
-export function actionTail(action: ActionDraft | null): string {
+/** What one step does, in words: "turn plug1 off", "set lamp Brightness to 80". */
+export function actionTail(action: ActionDraft | null, groups: Group[] = []): string {
   if (!action) return 'then …';
   if (action.scene) return `apply scene ${action.scene}`;
+  if (action.group != null) {
+    const g = groups.find((x) => x.id === action.group);
+    const what = action.value.trim().toLowerCase();
+    return `turn ${g ? g.name : `group ${action.group}`} ${what === 'toggle' ? 'the other way' : what || '…'}`;
+  }
   if (!action.option) return 'then …';
   const who = action.option.label.split(' · ')[0];
   const what = action.option.label.split(' · ')[1] ?? '';
@@ -440,187 +367,266 @@ export function actionTail(action: ActionDraft | null): string {
   return `set ${who} ${what} to ${val || '…'}`.replace(/\s+/g, ' ').trim();
 }
 
-export type AutomationOp = 'rule.add' | 'schedule.add' | 'timer.add';
+export type AutomationOp = 'automation.add' | 'automation.set';
 export type AutomationRequest = Parsed<{ op: AutomationOp; args: Record<string, unknown> }>;
 
-/**
- * The "what happens" as a schedule or a timer need it: a device and an on/off, or a
- * scene by name. A schedule cannot set a brightness — the hub has no such call, so the
- * draft must not pretend otherwise.
- */
-function automationTarget(action: ActionDraft | null): Parsed<{ entity: number | null; action: Action; scene: string | null }> {
-  if (!action) return { ok: false, error: 'Pick a device' };
-  if (action.scene !== undefined && action.scene !== null) {
+/** One condition as the hub wants it: {entity, attr, op, value}. */
+function draftCondition(c: ConditionDraft, label: string, allowAny: boolean): Built {
+  if (!c.option) return { ok: false, error: `${label}: pick what to look at` };
+  if (c.op === 'any') {
+    if (!allowAny) return { ok: false, error: `${label}: pick a comparison` };
+    return { ok: true, value: { entity: c.option.entity, attr: c.option.attr, op: 'any' } };
+  }
+  const v = parseInput(c.option.name, c.option.vt, c.value);
+  if (!v.ok) return { ok: false, error: `${label}: ${v.error}` };
+  return { ok: true, value: { entity: c.option.entity, attr: c.option.attr, op: c.op, value: v.value } };
+}
+
+/** One step as the hub wants it: a device, a scene or a group, plus its wait. */
+function stepArgs(a: ActionDraft, n: number, needsWait: boolean): Built {
+  const where = n === 0 ? 'Then' : `Step ${n + 1}`;
+  if (needsWait && a.after <= 0) {
+    return { ok: false, error: `${where}: say how long to wait before it happens` };
+  }
+  if (!Number.isInteger(a.after) || a.after < 0 || a.after > MAX_AFTER_S) {
+    return { ok: false, error: `${where}: the wait is between nothing and a week` };
+  }
+  const after = a.after > 0 ? { after: a.after } : {};
+
+  if (a.scene !== undefined && a.scene !== null) {
     // An empty name means a scene is wanted, but none is chosen yet.
-    if (action.scene === '') return { ok: false, error: 'Pick a scene' };
-    return { ok: true, value: { entity: null, action: 'toggle', scene: action.scene } };
+    if (a.scene === '') return { ok: false, error: `${where}: pick a scene` };
+    return { ok: true, value: { scene: a.scene, ...after } };
   }
-  if (!action.option) return { ok: false, error: 'Pick a device' };
-  // The hub switches the device's on/off attribute — not just any yes/no.
-  if (action.option.name !== 'on_off' || action.option.vt !== 'bool') {
-    return { ok: false, error: 'A schedule or a timer can only switch a device on or off' };
+  if (a.group != null) {
+    const act = a.value.trim().toLowerCase();
+    if (act !== 'on' && act !== 'off' && act !== 'toggle') {
+      return { ok: false, error: `${where}: a group goes on, off or the other way` };
+    }
+    return { ok: true, value: { group: a.group, action: act, ...after } };
   }
-  const v = parseInput(action.option.name, action.option.vt, action.value);
-  if (!v.ok) return { ok: false, error: v.error };
-  return { ok: true, value: { entity: action.option.entity, action: v.value === true ? 'on' : 'off', scene: null } };
+  if (!a.option) return { ok: false, error: `${where}: Pick a device` };
+  const v = parseInput(a.option.name, a.option.vt, a.value);
+  if (!v.ok) return { ok: false, error: `${where}: ${v.error}` };
+  return { ok: true, value: { entity: a.option.entity, attr: a.option.attr, value: v.value, ...after } };
 }
 
 /**
- * The trigger's own fields, checked before the "what happens": a wrong time is worth
- * saying before a missing device. The dummy device makes the check about the time, the
- * date and the days only.
- */
-function automationWhen(d: AutomationDraft): Parsed<{ time: string; days: Days; date: string | null }> {
-  const date = d.kind === 'date' ? d.date : null;
-  const probe = scheduleRequest({ time: d.time, days: d.days, date, entity: 1, action: 'toggle', scene: null });
-  if (!probe.ok) return { ok: false, error: probe.error };
-  return { ok: true, value: { time: d.time, days: d.days, date } };
-}
-
-/**
- * The draft as the hub wants it. The kind picks the call, and the arguments are built
- * only from the fields that kind owns — so a rule's condition or window can never
- * travel with a schedule, where the hub has no place for it.
+ * The draft as the hub wants it. The kind decides which fields travel: a rule's
+ * condition or window can never ride along with a schedule, where the hub has no
+ * place for it. A draft that already has a number is an edit, not a new automation.
  */
 export function automationRequest(d: AutomationDraft): AutomationRequest {
-  // A scene is wanted, but nobody picked which one.
-  if (d.action && d.action.scene === '') return { ok: false, error: 'Pick a scene' };
+  const args: Record<string, unknown> = {};
+  if (d.id !== null) args.id = d.id;
+  if (d.name.trim() !== '') {
+    // The hub's own rule (core::app::valid_entity_name, mirrored by nameProblem). The
+    // field caps the length, but a name can also come from a recipe or a paste, and a
+    // refusal from the hub says `bad_args` and names nothing.
+    const why = nameProblem(d.name.trim());
+    if (why) return { ok: false, error: `Name: ${why.charAt(0).toLowerCase()}${why.slice(1)}` };
+    args.name = d.name.trim();
+  }
+  if (!d.enabled) args.enabled = false;
 
   if (d.kind === 'device') {
-    const r = draftRequest({
-      trigger: d.trigger,
-      conditions: d.conditions,
-      action: d.action,
-      window: d.window,
-      cooldown_s: d.cooldown_s,
-    });
-    return r.ok ? { ok: true, value: { op: 'rule.add', args: r.value } } : { ok: false, error: r.error };
+    if (!d.trigger) return { ok: false, error: 'When: pick what starts the automation' };
+    const when = draftCondition(d.trigger, 'When', true);
+    if (!when.ok) return { ok: false, error: when.error };
+    args.when = when.value;
+
+    if (d.conditions.length > MAX_EXTRA_CONDITIONS) {
+      return { ok: false, error: `The hub keeps ${MAX_EXTRA_CONDITIONS} extra condition. Remove one.` };
+    }
+    for (const c of d.conditions) {
+      const and = draftCondition(c, 'Only while', false);
+      if (!and.ok) return { ok: false, error: and.error };
+      args.and = and.value;
+    }
+    if (d.window) {
+      if (!validTimePoint(d.window.from) || !validTimePoint(d.window.to)) {
+        return { ok: false, error: 'Between: times must look like 18:00, sunset or sunset+30' };
+      }
+      if (d.window.from === d.window.to) return { ok: false, error: 'Between: start and end must differ' };
+      args.between = { from: d.window.from, to: d.window.to };
+    }
+    if (d.cooldown_s !== null) {
+      const s = d.cooldown_s;
+      if (!Number.isInteger(s) || s < 1 || s > 65535) {
+        return { ok: false, error: 'At most once per: 1 second to 18 hours' };
+      }
+      args.cooldown_s = s;
+    }
+  } else if (d.kind === 'timeOfDay' || d.kind === 'date') {
+    if (!validTimePoint(d.time)) {
+      return { ok: false, error: 'Pick a time, like 22:00, sunset or sunset+30' };
+    }
+    args.time = d.time;
+    if (d.kind === 'date') {
+      if (!d.date || !validDate(d.date)) return { ok: false, error: 'Pick a date' };
+      if (d.date < localDate()) return { ok: false, error: 'That date has passed' };
+      args.date = d.date;
+    } else {
+      if (Array.isArray(d.days) && d.days.length === 0) return { ok: false, error: 'Pick at least one day' };
+      args.days = d.days;
+    }
   }
 
-  if (d.kind === 'delay') {
-    const target = automationTarget(d.action);
-    if (!target.ok) return { ok: false, error: target.error };
-    const r = timerRequest({
-      entity: target.value.entity,
-      action: target.value.action,
-      minutes: d.minutes,
-      scene: target.value.scene,
-    });
-    return r.ok ? { ok: true, value: { op: 'timer.add', args: r.value } } : { ok: false, error: r.error };
+  // A timer has nothing to start it but its own wait, so every step must have one.
+  const needsWait = d.kind === 'delay';
+  if (d.actions.length === 0) return { ok: false, error: 'Add what should happen' };
+  if (d.actions.length > MAX_ACTIONS) {
+    return { ok: false, error: `An automation holds up to eight steps. Remove one.` };
   }
+  const then: Record<string, unknown>[] = [];
+  for (let i = 0; i < d.actions.length; i++) {
+    const s = stepArgs(d.actions[i]!, i, needsWait);
+    if (!s.ok) return { ok: false, error: s.error };
+    then.push(s.value as Record<string, unknown>);
+  }
+  args.then = then;
 
-  // 'timeOfDay' and 'date' are both schedules; the date is the one that runs once.
-  if (d.kind === 'date' && !d.date) return { ok: false, error: 'Pick a date' };
-  const when = automationWhen(d);
-  if (!when.ok) return { ok: false, error: when.error };
-  const target = automationTarget(d.action);
-  if (!target.ok) return { ok: false, error: target.error };
-  const r = scheduleRequest({
-    time: when.value.time,
-    days: when.value.days,
-    date: when.value.date,
-    entity: target.value.entity,
-    action: target.value.action,
-    scene: target.value.scene,
-  });
-  return r.ok ? { ok: true, value: { op: 'schedule.add', args: r.value } } : { ok: false, error: r.error };
+  return { ok: true, value: { op: d.id === null ? 'automation.add' : 'automation.set', args } };
 }
 
-/** The whole automation as one sentence: what starts it, and what happens. */
-export function automationToSentence(d: AutomationDraft): string {
+/** What starts the automation, in words: "When …", "22:00", "In 10 min". */
+function whenText(d: AutomationDraft): string {
   if (d.kind === 'device') {
-    return draftToSentence({
-      trigger: d.trigger,
-      conditions: d.conditions,
-      action: d.action,
-      window: d.window,
-      cooldown_s: d.cooldown_s,
-    });
+    const trig = d.trigger;
+    const o = trig?.option ?? null;
+    if (!trig || !o) return 'When …';
+    const who = o.label.split(' · ')[0];
+    const what = o.label.split(' · ')[1] ?? '';
+    // A presence attribute says it all in its value: "the hall sensor sees someone"
+    // reads better than "the hall sensor presence is someone is there".
+    const presence = isPresenceAttr(o.name);
+    const cmp = trig.op === 'any' ? 'changes' : opText(trig.op);
+    const val = trig.op === 'any' ? '' : ` ${conditionValueText(o, trig.value)}`;
+    const subject = presence ? who : `${who} ${what}`;
+    const middle = presence && trig.op !== 'any' ? '' : ` ${cmp}`;
+    return `When ${subject}${middle}${val}`.replace(/\s+/g, ' ').trim();
   }
-  const tail = actionTail(d.action);
   if (d.kind === 'delay') {
-    const m = Number(d.minutes.trim());
-    const when = d.minutes.trim() !== '' && Number.isFinite(m) && m > 0 ? `In ${formatCountdown(Math.round(m * 60))}` : 'In … min';
-    return `${when} → ${tail}`;
+    const first = d.actions[0]?.after ?? 0;
+    return first > 0 ? `In ${formatCountdown(first)}` : 'In … min';
   }
   if (d.kind === 'date') {
-    const when = d.date && validDate(d.date) ? `Once, ${describeDate(d.date)} at ${d.time || '…'}` : 'Once, … at …';
-    return `${when} → ${tail}`;
+    return d.date && validDate(d.date) ? `Once, ${describeDate(d.date)} at ${d.time || '…'}` : 'Once, … at …';
   }
   const days = Array.isArray(d.days) && d.days.length === 0 ? 'On … days' : describeDays(d.days);
   const time = d.time ? (isSunPoint(d.time) ? describeTimePoint(d.time) : d.time) : '…';
-  const when = isSunPoint(d.time) ? `${days} ${time}` : `${days} at ${time}`;
-  return `${when} → ${tail}`;
+  return isSunPoint(d.time) ? `${days} ${time}` : `${days} at ${time}`;
 }
 
-// ---- the examples a person starts from ----------------------------------------------------
-//
-// An empty screen is frightening, so the flow starts from examples: a ready-made
-// automation, described in words. An example fills in only what does not depend on this
-// home — the kind, the time, which way the switch goes — and leaves the devices to the
-// person, because only they know which lamp is in the hallway.
-
-/** A ready-made automation: the parts that do not depend on this home, and a label. */
-export interface PresetAutomation {
-  id: string;
-  icon: string;
-  label: string;
-  /** The example needs the hub to have a scene; without one there is nothing to apply. */
-  needsScenes?: boolean;
-  /** The draft the example opens, with only the device-independent parts filled in. */
-  make(): AutomationDraft;
+/**
+ * The whole automation as one sentence: "When the hall sensor sees someone → turn the
+ * lamp on → 30 min later, turn it off". This is what the person reads while editing,
+ * so it has to be right even when the automation is half-built.
+ */
+export function automationToSentence(d: AutomationDraft, groups: Group[] = []): string {
+  const parts: string[] = [whenText(d)];
+  for (const c of d.conditions) {
+    if (!c.option) continue;
+    const who = c.option.label.split(' · ')[0];
+    const what = c.option.label.split(' · ')[1] ?? '';
+    const presence = isPresenceAttr(c.option.name);
+    const subject = presence ? who : `${who} ${what}`;
+    const middle = presence ? '' : ` ${opText(c.op)}`;
+    parts.push(`only while ${subject}${middle} ${conditionValueText(c.option, c.value)}`.replace(/\s+/g, ' ').trim());
+  }
+  if (d.actions.length === 0) parts.push('then …');
+  // A timer's own wait is already in "In 10 min", so its first step does not repeat it.
+  const skipFirstWait = d.kind === 'delay';
+  d.actions.forEach((a, i) => {
+    const tail = actionTail(a, groups);
+    const wait = a.after > 0 && !(skipFirstWait && i === 0) ? `${formatCountdown(a.after)} later, ` : '';
+    parts.push(`${wait}${tail}`);
+  });
+  if (d.window) parts.push(`between ${describeTimePoint(d.window.from)} and ${describeTimePoint(d.window.to)}`);
+  if (d.cooldown_s) parts.push(`at most once per ${formatCountdown(d.cooldown_s)}`);
+  return parts.join(' → ');
 }
 
-export const PRESET_AUTOMATIONS: PresetAutomation[] = [
-  {
-    id: 'night-off',
-    icon: '🌙',
-    label: 'Turn something off at night',
-    make: () => ({
-      ...emptyAutomationDraft('timeOfDay'),
-      time: '23:00',
-      days: 'daily',
-      action: { option: null, value: 'off', scene: null },
-    }),
-  },
-  {
-    id: 'light-on-arrive',
-    icon: '🚶',
-    label: 'Turn the light on when I arrive',
-    make: () => ({
-      ...emptyAutomationDraft('device'),
-      // "someone is there" — but which sensor is the person's to say.
-      trigger: { option: null, op: '==', value: 'on' },
-      action: { option: null, value: 'on', scene: null },
-    }),
-  },
-  {
-    id: 'off-after-delay',
-    icon: '⏱️',
-    label: 'Turn something off after a while',
-    make: () => ({
-      ...emptyAutomationDraft('delay'),
-      action: { option: null, value: 'off', scene: null },
-    }),
-  },
-  {
-    id: 'react-to-sensor',
-    icon: '📈',
-    label: 'React to a sensor',
-    make: () => emptyAutomationDraft('device'),
-  },
-  {
-    id: 'scene-on-time',
-    icon: '🎬',
-    label: 'Apply a scene at a time',
-    needsScenes: true,
-    make: () => ({
-      ...emptyAutomationDraft('timeOfDay'),
-      days: 'daily',
-      action: { option: null, value: '', scene: '' }, // a scene is wanted, none is chosen yet
-    }),
-  },
-];
+/**
+ * A name for an automation the person did not name. Short, and about what it does —
+ * the hub keeps 15 characters, so it names the first device and the time, not the
+ * whole sentence. Empty when the draft says too little to name.
+ */
+export function suggestName(d: AutomationDraft, groups: Group[] = []): string {
+  const first = d.actions[0];
+  let who = '';
+  if (first?.scene) who = first.scene;
+  else if (first?.group != null) who = groups.find((g) => g.id === first.group)?.name ?? '';
+  else if (first?.option) who = first.option.label.split(' · ')[0] ?? '';
+  if (!who) return '';
+  let tail = '';
+  if ((d.kind === 'timeOfDay' || d.kind === 'date') && d.time) tail = ` at ${d.time}`;
+  else if (d.kind === 'delay' && (first?.after ?? 0) > 0) tail = ` in ${formatCountdown(first!.after)}`;
+  return clip(`${who}${tail}`, 15);
+}
+
+/** Cut a name to what the hub keeps, on a word boundary when one is near the end. */
+function clip(s: string, n: number): string {
+  const t = s.trim();
+  if ([...t].length <= n) return t;
+  const cut = [...t].slice(0, n).join('');
+  const space = cut.lastIndexOf(' ');
+  return (space > n - 6 ? cut.slice(0, space) : cut).trim();
+}
+
+/** Which kind of trigger an automation from the hub has. */
+function kindOf(a: Automation): TriggerKind {
+  if (a.kind === 'rule') return 'device';
+  if (a.kind === 'timer') return 'delay';
+  return a.days === 'once' ? 'date' : 'timeOfDay';
+}
+
+/** One step from the hub, as the editor holds it. */
+function actionDraftOf(s: AutomationAction, entities: Entity[]): ActionDraft {
+  const after = s.after ?? 0;
+  if (s.scene !== undefined) return { option: null, value: '', scene: s.scene, after };
+  if (s.group !== undefined) return { option: null, value: s.action ?? 'toggle', scene: null, group: s.group, after };
+  const option = attrOptions(entities).find((o) => o.entity === s.entity && o.attr === s.attr) ?? null;
+  const value = option ? inputText(option.name, option.vt, s.value ?? null) : '';
+  return { option, value, scene: null, after };
+}
+
+/** One condition from the hub, as the editor holds it. */
+function conditionDraftOf(
+  c: { entity: number; attr: number; op: CmpOp; value?: Value } | undefined,
+  entities: Entity[],
+): ConditionDraft | null {
+  if (!c) return null;
+  const option = attrOptions(entities).find((o) => o.entity === c.entity && o.attr === c.attr) ?? null;
+  const value = option && c.value !== undefined ? inputText(option.name, option.vt, c.value) : '';
+  return { option, op: c.op, value };
+}
+
+/**
+ * An automation from the hub, back as a draft the editor can change. Everything the
+ * hub knows about it travels: its number, its name, its switch, and every step with
+ * its own wait — so saving an automation nobody edited sends it back unchanged.
+ */
+export function draftFromAutomation(a: Automation, entities: Entity[]): AutomationDraft {
+  const kind = kindOf(a);
+  const d = emptyAutomationDraft(kind);
+  d.id = a.id;
+  d.name = a.name ?? '';
+  d.enabled = a.enabled ?? true;
+  d.actions = a.then.map((s) => actionDraftOf(s, entities));
+  if (kind === 'device') {
+    d.trigger = conditionDraftOf(a.when, entities);
+    const and = conditionDraftOf(a.and, entities);
+    d.conditions = and ? [and] : [];
+    d.window = a.between ? { from: a.between.from, to: a.between.to } : null;
+    d.cooldown_s = a.cooldown_s ?? null;
+  } else if (kind === 'timeOfDay' || kind === 'date') {
+    d.time = a.time ?? '';
+    if (kind === 'date') d.date = a.date ?? null;
+    else d.days = (a.days === 'once' ? 'daily' : a.days) ?? 'daily';
+  }
+  return d;
+}
 
 // ---- what can be picked ------------------------------------------------------------
 

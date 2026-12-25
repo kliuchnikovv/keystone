@@ -113,9 +113,9 @@ TEST_CASE("occupancy STATE fires a rule that commands the light on (end to end)"
   r.trigger_entity = 0x0010;
   r.trigger_attr = 0x50;
   r.match = &truthy;
-  r.action_entity = 0x0020;
-  r.action_attr = 0x01;
-  r.action_value = Value::make_bool(true);
+  r.actions.first().entity = 0x0020;
+  r.actions.first().attr = 0x01;
+  r.actions.first().value = Value::make_bool(true);
   REQUIRE(rules.add_rule(r));
 
   REQUIRE(sm.on_change(&Rules::on_state_change, &rules));
@@ -150,9 +150,9 @@ TEST_CASE("a rule does not fire when its predicate is false") {
   r.trigger_entity = 0x0010;
   r.trigger_attr = 0x50;
   r.match = &truthy;
-  r.action_entity = 0x0020;
-  r.action_attr = 0x01;
-  r.action_value = Value::make_bool(true);
+  r.actions.first().entity = 0x0020;
+  r.actions.first().attr = 0x01;
+  r.actions.first().value = Value::make_bool(true);
   rules.add_rule(r);
   sm.on_change(&Rules::on_state_change, &rules);
 
@@ -181,9 +181,9 @@ TEST_CASE("a change to an unrelated attribute does not fire the rule") {
   r.trigger_entity = 0x0010;
   r.trigger_attr = 0x50;
   r.match = &truthy;
-  r.action_entity = 0x0020;
-  r.action_attr = 0x01;
-  r.action_value = Value::make_bool(true);
+  r.actions.first().entity = 0x0020;
+  r.actions.first().attr = 0x01;
+  r.actions.first().value = Value::make_bool(true);
   rules.add_rule(r);
   sm.on_change(&Rules::on_state_change, &rules);
 
@@ -211,9 +211,9 @@ TEST_CASE("a null predicate matches any change") {
   r.trigger_entity = 0x0010;
   r.trigger_attr = 0x50;
   r.match = nullptr;  // always
-  r.action_entity = 0x0020;
-  r.action_attr = 0x01;
-  r.action_value = Value::make_bool(false);
+  r.actions.first().entity = 0x0020;
+  r.actions.first().attr = 0x01;
+  r.actions.first().value = Value::make_bool(false);
   rules.add_rule(r);
   sm.on_change(&Rules::on_state_change, &rules);
 
@@ -279,9 +279,9 @@ TEST_CASE("a data rule (op + operand) fires through the engine and can be remove
   r.match = nullptr;
   r.op = core::CmpOp::Gt;
   r.operand = Value::make_u16(100);
-  r.action_entity = 0x0020;
-  r.action_attr = 0x01;
-  r.action_value = Value::make_bool(true);
+  r.actions.first().entity = 0x0020;
+  r.actions.first().attr = 0x01;
+  r.actions.first().value = Value::make_bool(true);
   REQUIRE(rules.add_rule(r));
   REQUIRE(sm.on_change(&Rules::on_state_change, &rules));
 
@@ -315,10 +315,10 @@ TEST_CASE("data rules round-trip through save/load; in-code rules are kept and n
   Rule d1{};
   d1.trigger_entity = 0x0102; d1.trigger_attr = 0x13; d1.match = nullptr;
   d1.op = core::CmpOp::Ge; d1.operand = Value::make_u16(1500);
-  d1.action_entity = 0x0103; d1.action_attr = 0x01; d1.action_value = Value::make_bool(false);
+  d1.actions.first().entity = 0x0103; d1.actions.first().attr = 0x01; d1.actions.first().value = Value::make_bool(false);
   Rule d2 = d1;
   d2.op = core::CmpOp::Always; d2.operand = Value::make_bool(true);
-  d2.action_value = Value::make_bool(true);
+  d2.actions.first().value = Value::make_bool(true);
   REQUIRE(a.add_rule(d1));
   REQUIRE(a.add_rule(d2));
 
@@ -341,8 +341,8 @@ TEST_CASE("data rules round-trip through save/load; in-code rules are kept and n
   CHECK(b.rule_at(1)->trigger_entity == 0x0102);
   CHECK(b.rule_at(1)->op == core::CmpOp::Ge);
   CHECK(b.rule_at(1)->operand == Value::make_u16(1500));
-  CHECK(b.rule_at(1)->action_value == Value::make_bool(false));
-  CHECK(b.rule_at(2)->action_value == Value::make_bool(true));
+  CHECK(b.rule_at(1)->actions.first().value == Value::make_bool(false));
+  CHECK(b.rule_at(2)->actions.first().value == Value::make_bool(true));
 }
 
 TEST_CASE("load rejects corrupt buffers and leaves the rules untouched") {
@@ -356,16 +356,16 @@ TEST_CASE("load rejects corrupt buffers and leaves the rules untouched") {
   Rule d{};
   d.trigger_entity = 1; d.trigger_attr = 2; d.match = nullptr;
   d.op = core::CmpOp::Eq; d.operand = Value::make_u8(7);
-  d.action_entity = 3; d.action_attr = 4; d.action_value = Value::make_bool(true);
+  d.actions.first().entity = 3; d.actions.first().attr = 4; d.actions.first().value = Value::make_bool(true);
   REQUIRE(a.add_rule(d));
 
-  std::uint8_t buf[64];
+  std::uint8_t buf[128];
   const std::size_t n = a.save(buf, sizeof(buf));
   REQUIRE(n > 0);
 
   Rules b(disp, &Clock::now, &clock);
   CHECK_FALSE(b.load(buf, n - 1));          // truncated
-  std::uint8_t bad[64];
+  std::uint8_t bad[128];
   std::memcpy(bad, buf, n);
   bad[0] ^= 0xFF;
   CHECK_FALSE(b.load(bad, n));              // bad magic
@@ -399,17 +399,17 @@ TEST_CASE("the fire hook is told which rule acts, before its action goes out") {
   Rule never{};  // slot 0: another trigger, must stay silent
   never.trigger_entity = 0x0099;
   never.trigger_attr = 0x01;
-  never.action_entity = 0x0020;
-  never.action_attr = 0x01;
-  never.action_value = Value::make_bool(false);
+  never.actions.first().entity = 0x0020;
+  never.actions.first().attr = 0x01;
+  never.actions.first().value = Value::make_bool(false);
   REQUIRE(rules.add_rule(never));
   Rule r{};
   r.trigger_entity = 0x0010;
   r.trigger_attr = 0x50;
   r.match = &truthy;
-  r.action_entity = 0x0020;
-  r.action_attr = 0x01;
-  r.action_value = Value::make_bool(true);
+  r.actions.first().entity = 0x0020;
+  r.actions.first().attr = 0x01;
+  r.actions.first().value = Value::make_bool(true);
   REQUIRE(rules.add_rule(r));
   sm.on_change(&Rules::on_state_change, &rules);
 
@@ -429,7 +429,7 @@ TEST_CASE("the fire hook is told which rule acts, before its action goes out") {
         auto* s = static_cast<Seen*>(ctx);
         ++s->fired;
         s->slot = slot;
-        s->target = rule.action_entity;
+        s->target = rule.actions.first().entity;
         s->commands_at_fire = s->light->commands;
       },
       &seen);
@@ -442,4 +442,229 @@ TEST_CASE("the fire hook is told which rule acts, before its action goes out") {
   CHECK(seen.target == 0x0020);
   CHECK(seen.commands_at_fire == 0);  // told first
   CHECK(light.commands == 1);
+}
+
+// ---- action lists, names, ids and the switch (v3) --------------------------
+
+namespace {
+
+struct ListDisp {
+  int sent = 0;
+  bool send(std::uint16_t, std::uint8_t, const Value&, std::uint32_t,
+            std::uint16_t& seq) {
+    ++sent;
+    seq = static_cast<std::uint16_t>(sent);
+    return true;
+  }
+};
+
+using ListRules = core::RuleEngine<ListDisp, 4>;
+
+std::uint32_t list_now(void* c) { return *static_cast<std::uint32_t*>(c); }
+
+Rule list_rule() {
+  Rule r{};
+  r.trigger_entity = 0x10;
+  r.trigger_attr = 0x50;
+  r.match = nullptr;
+  r.op = core::CmpOp::Eq;
+  r.operand = Value::make_bool(true);
+  return r;
+}
+
+core::Action act(std::uint16_t entity, std::uint8_t attr, const Value& v,
+                 std::uint32_t delay_s = 0) {
+  core::Action a{};
+  a.entity = entity;
+  a.attr = attr;
+  a.value = v;
+  a.delay_s = delay_s;
+  return a;
+}
+
+struct SeenActions {
+  int calls = 0;
+  core::ActionList list{};
+  std::uint8_t id = 0;
+};
+
+void seen_actions(void* ctx, const Rule& rule, const core::ActionList& l,
+                  std::uint32_t) {
+  auto* s = static_cast<SeenActions*>(ctx);
+  ++s->calls;
+  s->list = l;
+  s->id = rule.id;
+}
+
+void put_v2_value(std::uint8_t* p, const Value& v) {
+  p[0] = static_cast<std::uint8_t>(v.type);
+  p[1] = v.len;
+  std::memcpy(p + 2, v.raw, 4);
+}
+
+}  // namespace
+
+TEST_CASE("a rule fires its whole list of actions") {
+  ListDisp disp;
+  std::uint32_t now = 1000;
+  ListRules eng(disp, &list_now, &now);
+  SeenActions seen;
+  eng.set_actions_hook(&seen_actions, &seen);
+
+  Rule r = list_rule();
+  r.id = 7;
+  REQUIRE(r.actions.add(act(0x20, 0x01, Value::make_bool(false))));
+  REQUIRE(r.actions.add(act(0x21, 0x01, Value::make_bool(false))));
+  REQUIRE(r.actions.add(act(0x22, 0x01, Value::make_bool(true), 1800)));
+  REQUIRE(eng.add_rule(r));
+
+  ListRules::on_state_change(&eng, 0x10, 0x50, Value::make_bool(true));
+
+  CHECK(seen.calls == 1);
+  CHECK(seen.id == 7);
+  REQUIRE(seen.list.count == 3);
+  CHECK(seen.list.items[0].entity == 0x20);
+  CHECK(seen.list.items[1].entity == 0x21);
+  CHECK(seen.list.items[2].entity == 0x22);
+  CHECK(seen.list.items[2].delay_s == 1800);
+}
+
+TEST_CASE("a disabled rule does not fire") {
+  ListDisp disp;
+  std::uint32_t now = 1000;
+  ListRules eng(disp, &list_now, &now);
+  SeenActions seen;
+  eng.set_actions_hook(&seen_actions, &seen);
+
+  Rule r = list_rule();
+  r.id = 3;
+  r.enabled = false;
+  REQUIRE(r.actions.add(act(0x20, 0x01, Value::make_bool(true))));
+  REQUIRE(eng.add_rule(r));
+
+  ListRules::on_state_change(&eng, 0x10, 0x50, Value::make_bool(true));
+
+  CHECK(seen.calls == 0);
+  CHECK(disp.sent == 0);
+}
+
+TEST_CASE("a v2 blob loads: one action, no delay, enabled, with a fresh id") {
+  std::uint8_t blob[6 + 36] = {};
+  core::detail::put_u16_le(blob, ListRules::kMagic);
+  blob[2] = 2;  // version
+  blob[3] = 0;
+  core::detail::put_u16_le(blob + 4, 1);
+  std::uint8_t* e = blob + 6;
+  core::detail::put_u16_le(e, 0x0102);
+  e[2] = 0x13;
+  e[3] = static_cast<std::uint8_t>(core::CmpOp::Ge);
+  put_v2_value(e + 4, Value::make_u16(1500));
+  core::detail::put_u16_le(e + 10, 0x0103);
+  e[12] = 0x01;
+  put_v2_value(e + 13, Value::make_bool(false));
+  core::detail::put_u16_le(e + 19, core::kNoWindow);
+  core::detail::put_u16_le(e + 21, 0);
+  core::detail::put_u16_le(e + 23, 0);
+  e[25] = 0;
+
+  ListDisp disp;
+  std::uint32_t now = 0;
+  ListRules eng(disp, &list_now, &now);
+  REQUIRE(eng.load(blob, sizeof(blob)));
+  const Rule* r = eng.rule_at(0);
+  REQUIRE(r != nullptr);
+  REQUIRE(r->actions.count == 1);
+  CHECK(r->actions.items[0].entity == 0x0103);
+  CHECK(r->actions.items[0].attr == 0x01);
+  CHECK(r->actions.items[0].value == Value::make_bool(false));
+  CHECK(r->actions.items[0].delay_s == 0);
+  CHECK(r->enabled);
+  CHECK(r->id != 0);
+  CHECK(r->name[0] == '\0');
+}
+
+TEST_CASE("a v3 blob survives a round trip with two actions and a name") {
+  ListDisp disp;
+  std::uint32_t now = 0;
+  ListRules a(disp, &list_now, &now);
+  Rule r = list_rule();
+  r.id = 12;
+  r.enabled = false;
+  std::strcpy(r.name, "Evening");
+  REQUIRE(r.actions.add(act(0x20, 0x01, Value::make_bool(true))));
+  REQUIRE(r.actions.add(act(0x21, 0x02, Value::make_u8(40), 600)));
+  REQUIRE(a.add_rule(r));
+
+  std::uint8_t buf[512];
+  const std::size_t n = a.save(buf, sizeof(buf));
+  REQUIRE(n == a.serialized_size());
+
+  ListRules b(disp, &list_now, &now);
+  REQUIRE(b.load(buf, n));
+  const Rule* got = b.rule_at(0);
+  REQUIRE(got != nullptr);
+  CHECK(got->id == 12);
+  CHECK_FALSE(got->enabled);
+  CHECK(std::strcmp(got->name, "Evening") == 0);
+  REQUIRE(got->actions.count == 2);
+  CHECK(got->actions.items[0].entity == 0x20);
+  CHECK(got->actions.items[0].delay_s == 0);
+  CHECK(got->actions.items[1].entity == 0x21);
+  CHECK(got->actions.items[1].value == Value::make_u8(40));
+  CHECK(got->actions.items[1].delay_s == 600);
+}
+
+TEST_CASE("entries are variable length: a one-action rule is shorter than an eight-action one") {
+  ListDisp disp;
+  std::uint32_t now = 0;
+  ListRules small(disp, &list_now, &now);
+  Rule one = list_rule();
+  one.id = 1;
+  REQUIRE(one.actions.add(act(0x20, 0x01, Value::make_bool(true))));
+  REQUIRE(small.add_rule(one));
+
+  ListRules big(disp, &list_now, &now);
+  Rule many = list_rule();
+  many.id = 2;
+  for (std::size_t i = 0; i < core::kMaxActions; ++i) {
+    REQUIRE(many.actions.add(act(static_cast<std::uint16_t>(0x20 + i), 0x01,
+                                 Value::make_bool(true))));
+  }
+  REQUIRE(big.add_rule(many));
+
+  CHECK(small.serialized_size() < big.serialized_size());
+  CHECK(big.serialized_size() - small.serialized_size() ==
+        (core::kMaxActions - 1) * core::kActionWireSize);
+}
+
+TEST_CASE("replace_by_id keeps the cool-down bookkeeping of the slot") {
+  ListDisp disp;
+  std::uint32_t now = 1000;
+  ListRules eng(disp, &list_now, &now);
+  SeenActions seen;
+  eng.set_actions_hook(&seen_actions, &seen);
+
+  Rule r = list_rule();
+  r.id = 5;
+  r.cooldown_s = 60;
+  REQUIRE(r.actions.add(act(0x20, 0x01, Value::make_bool(true))));
+  REQUIRE(eng.add_rule(r));
+
+  ListRules::on_state_change(&eng, 0x10, 0x50, Value::make_bool(true));
+  CHECK(seen.calls == 1);
+
+  Rule edited = r;
+  edited.actions = core::ActionList{};
+  REQUIRE(edited.actions.add(act(0x21, 0x01, Value::make_bool(false))));
+  REQUIRE(eng.replace_by_id(5, edited));
+  REQUIRE(eng.find_by_id(5) != nullptr);
+  CHECK(eng.find_by_id(5)->actions.items[0].entity == 0x21);
+
+  now = 1000 + 30 * 1000;  // still inside the cool-down
+  ListRules::on_state_change(&eng, 0x10, 0x50, Value::make_bool(true));
+  CHECK(seen.calls == 1);
+
+  now = 1000 + 61 * 1000;
+  ListRules::on_state_change(&eng, 0x10, 0x50, Value::make_bool(true));
+  CHECK(seen.calls == 2);
 }

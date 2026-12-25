@@ -63,7 +63,7 @@ async function readyClient(sock: FakeSocket): Promise<HubClient> {
   client.connect();
   sock.open();
   sock.deliver({ type: 'welcome', v: 1, hub: { name: 'h', fw: 'x', time: 0, tz: 'UTC', synced: false } });
-  sock.deliver({ type: 'snapshot', entities: [], chips: [], rules: [], schedules: [], timers: [] });
+  sock.deliver({ type: 'snapshot', entities: [], chips: [], automations: [] });
   await new Promise((r) => setTimeout(r, 0));
   expect(client.getSnapshot().status).toBe('ready');
   return client;

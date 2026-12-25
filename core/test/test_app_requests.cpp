@@ -79,11 +79,6 @@ struct Home {
   Outcome room_clear(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::room_clear(reg, r, g); }); }
   Outcome icon_set(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::icon_set(reg, r, g); }); }
   Outcome icon_clear(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::icon_clear(reg, r, g); }); }
-  Outcome rule_add(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::rule_add(reg, scenes, rules, r, g); }); }
-  Outcome rule_del(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::rule_del(rules, r, g); }); }
-  Outcome sched_add(const std::string& a, std::int32_t today = 0) { return call(a, [&](Reader& r, int g) { return core::app::schedule_add(reg, scenes, sched, r, g, today); }); }
-  Outcome sched_del(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::schedule_del(sched, r, g); }); }
-  Outcome timer_add(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::timer_add(reg, scenes, timers, r, g, 5000, 1000000); }); }
   Outcome scene_put(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::scene_put(reg, scenes, r, g); }); }
   Outcome scene_del(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::scene_del(scenes, r, g, [&](std::uint8_t id) { return busy_ids.count(id) != 0; }); }); }
   Outcome scene_apply(const std::string& a, bool accept = true) {
@@ -94,7 +89,25 @@ struct Home {
       });
     });
   }
-  Outcome timer_cancel(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::timer_cancel(timers, r, g); }); }
+  core::IdSpace ids;
+  Outcome auto_add(const std::string& a, std::int32_t today = 0) {
+    return call(a, [&](Reader& r, int g) {
+      return core::app::automation_add(reg, scenes, groups, rules, sched, timers, ids, r, g,
+                                       5000, 1000000, today);
+    });
+  }
+  Outcome auto_set(const std::string& a, std::int32_t today = 0) {
+    return call(a, [&](Reader& r, int g) {
+      return core::app::automation_set(reg, scenes, groups, rules, sched, timers, ids, r, g,
+                                       5000, 1000000, today);
+    });
+  }
+  Outcome auto_del(const std::string& a) {
+    return call(a, [&](Reader& r, int g) { return core::app::automation_del(rules, sched, timers, r, g); });
+  }
+  Outcome auto_enable(const std::string& a) {
+    return call(a, [&](Reader& r, int g) { return core::app::automation_enable(rules, sched, timers, r, g); });
+  }
   Outcome button_set(const std::string& a) { return call(a, [&](Reader& r, int g) { return core::app::button_set(reg, buttons, scenes, groups, r, g); }); }
   std::uint8_t put_id = 0;
   Outcome group_put(const std::string& a) {
@@ -140,7 +153,7 @@ struct Home {
 };
 
 const char* kRule = R"({"when":{"entity":258,"attr":80,"op":"==","value":true},)"
-                    R"("then":{"entity":257,"attr":1,"value":true},)"
+                    R"("then":[{"entity":257,"attr":1,"value":true}],)"
                     R"("between":{"from":"18:00","to":"23:00"},)"
                     R"("and":{"entity":256,"attr":19,"op":">","value":1},"cooldown_s":300})";
 
@@ -332,18 +345,18 @@ TEST_CASE("room.set puts a Matter device in a room") {
 
 // ---- rules ---------------------------------------------------------------------------
 
-TEST_CASE("rule.add builds the rule with every constraint") {
+TEST_CASE("a rule is built with every constraint") {
   Home h;
-  const auto o = h.rule_add(kRule);
+  const auto o = h.auto_add(kRule);
   REQUIRE(o.ok);
-  CHECK((o.has_index && o.index == 0));
+  CHECK((o.has_index && o.index == 1));
   REQUIRE(h.rules.rule_count() == 1);
   const Rule* r = h.rules.rule_at(0);
   CHECK((r->trigger_entity == 258 && r->trigger_attr == 0x50));
   CHECK(r->op == CmpOp::Eq);
   CHECK(r->operand == Value::make_bool(true));
-  CHECK((r->action_entity == 257 && r->action_attr == 1));
-  CHECK(r->action_value == Value::make_bool(true));
+  CHECK((r->actions.first().entity == 257 && r->actions.first().attr == 1));
+  CHECK(r->actions.first().value == Value::make_bool(true));
   CHECK((r->window_start == 18 * 60 && r->window_end == 23 * 60));
   CHECK(r->has_cond);
   CHECK((r->cond_entity == 256 && r->cond_attr == 0x13 && r->cond_op == CmpOp::Gt));
@@ -351,24 +364,24 @@ TEST_CASE("rule.add builds the rule with every constraint") {
   CHECK(r->cooldown_s == 300);
 }
 
-TEST_CASE("rule.add: a bare 'any' rule, extra fields ignored, chip telemetry as trigger") {
+TEST_CASE("a bare 'any' rule, extra fields ignored, chip telemetry as trigger") {
   Home h;
-  auto o = h.rule_add(R"({"when":{"entity":1,"attr":113,"op":"any"},"then":{"entity":257,"attr":2,"value":200},"note":"hi"})");
+  auto o = h.auto_add(R"({"when":{"entity":1,"attr":113,"op":"any"},"then":[{"entity":257,"attr":2,"value":200}],"note":"hi"})");
   REQUIRE(o.ok);
   const Rule* r = h.rules.rule_at(0);
   CHECK(r->op == CmpOp::Always);
   CHECK(r->operand.type == ValueType::U32);  // typed after the trigger attribute
-  CHECK(r->action_value == Value::make_u8(200));
+  CHECK(r->actions.first().value == Value::make_u8(200));
   CHECK(r->window_start == kNoWindow);
   CHECK_FALSE(r->has_cond);
   CHECK(r->cooldown_s == 0);
-  CHECK(h.rule_add(R"({"when":{"entity":258,"attr":80,"op":"any"},"then":{"entity":257,"attr":1,"value":false}})").index == 1);
+  CHECK(h.auto_add(R"({"when":{"entity":258,"attr":80,"op":"any"},"then":[{"entity":257,"attr":1,"value":false}]})").index == 2);
 }
 
-TEST_CASE("rule.add rejects what the console would let through, and what makes no sense") {
+TEST_CASE("a rule rejects what the console would let through, and what makes no sense") {
   Home h;
   const std::string w = R"("when":{"entity":258,"attr":80,"op":"==","value":true})";
-  const std::string t = R"("then":{"entity":257,"attr":1,"value":true})";
+  const std::string t = R"("then":[{"entity":257,"attr":1,"value":true}])";
   struct Case { std::string args; Err err; };
   const std::vector<Case> bad = {
       {"{" + w + "}", Err::BadArgs},                                                      // no then
@@ -379,12 +392,12 @@ TEST_CASE("rule.add rejects what the console would let through, and what makes n
       {R"({"when":{"entity":258,"attr":80,"op":"=~","value":true},)" + t + "}", Err::BadArgs},
       {R"({"when":{"entity":4660,"attr":80,"op":"any"},)" + t + "}", Err::NotFound},
       {R"({"when":{"entity":258,"attr":99,"op":"any"},)" + t + "}", Err::NotFound},
-      {"{" + w + R"(,"then":{"entity":4660,"attr":1,"value":true}})", Err::NotFound},
-      {"{" + w + R"(,"then":{"entity":257,"attr":99,"value":true}})", Err::NotFound},
-      {"{" + w + R"(,"then":{"entity":256,"attr":19,"value":5}})", Err::ReadOnly},           // power_w is read-only
-      {"{" + w + R"(,"then":{"entity":259,"attr":1,"value":true}})", Err::ReadOnly},         // read-only on_off
-      {"{" + w + R"(,"then":{"entity":1,"attr":113,"value":5}})", Err::NotFound},            // chips cannot be commanded
-      {"{" + w + R"(,"then":{"entity":257,"attr":2,"value":300}})", Err::BadArgs},           // u8 range
+      {"{" + w + R"(,"then":[{"entity":4660,"attr":1,"value":true}]})", Err::NotFound},
+      {"{" + w + R"(,"then":[{"entity":257,"attr":99,"value":true}]})", Err::NotFound},
+      {"{" + w + R"(,"then":[{"entity":256,"attr":19,"value":5}]})", Err::ReadOnly},           // power_w is read-only
+      {"{" + w + R"(,"then":[{"entity":259,"attr":1,"value":true}]})", Err::ReadOnly},         // read-only on_off
+      {"{" + w + R"(,"then":[{"entity":1,"attr":113,"value":5}]})", Err::NotFound},            // chips cannot be commanded
+      {"{" + w + R"(,"then":[{"entity":257,"attr":2,"value":300}]})", Err::BadArgs},           // u8 range
       {"{" + w + "," + t + R"(,"between":{"from":"10:00","to":"10:00"}})", Err::BadArgs},
       {"{" + w + "," + t + R"(,"between":{"from":"24:00","to":"10:00"}})", Err::BadArgs},
       {"{" + w + "," + t + R"(,"between":{"from":"9:00","to":"10:00"}})", Err::BadArgs},
@@ -399,144 +412,151 @@ TEST_CASE("rule.add rejects what the console would let through, and what makes n
   };
   for (const auto& c : bad) {
     CAPTURE(c.args);
-    const auto o = h.rule_add(c.args);
+    const auto o = h.auto_add(c.args);
     CHECK_FALSE(o.ok);
     CHECK(o.err == c.err);
   }
   CHECK(h.rules.rule_count() == 0);  // nothing half-added
 }
 
-TEST_CASE("rule table limit and rule.del") {
+TEST_CASE("rule table limit and automation.del") {
   Home h;
-  for (int i = 0; i < 4; ++i) REQUIRE(h.rule_add(kRule).ok);
-  CHECK(h.rule_add(kRule).err == Err::TableFull);
-  CHECK(h.rule_del(R"({"index":1})").ok);
+  std::vector<std::int64_t> made;
+  for (int i = 0; i < 4; ++i) {
+    const auto o = h.auto_add(kRule);
+    REQUIRE(o.ok);
+    made.push_back(o.index);
+  }
+  CHECK(h.auto_add(kRule).err == Err::TableFull);
+  CHECK(h.auto_del("{\"id\":" + std::to_string(made[1]) + "}").ok);
   CHECK(h.rules.rule_count() == 3);
-  CHECK(h.rule_del(R"({"index":3})").err == Err::NotFound);
-  CHECK(h.rule_del(R"({"index":-1})").err == Err::BadArgs);
-  CHECK(h.rule_del(R"({"index":"0"})").err == Err::BadArgs);
-  CHECK(h.rule_del(R"({})").err == Err::BadArgs);
+  CHECK(h.auto_del("{\"id\":" + std::to_string(made[1]) + "}").err == Err::NotFound);
+  CHECK(h.auto_del(R"({"id":-1})").err == Err::BadArgs);
+  CHECK(h.auto_del(R"({"id":"0"})").err == Err::BadArgs);
+  CHECK(h.auto_del(R"({})").err == Err::BadArgs);
 }
 
 // ---- schedules -----------------------------------------------------------------------
 
-TEST_CASE("schedule.add: days as a word, a list, or omitted; toggle is the U8 2 convention") {
+TEST_CASE("a schedule: days as a word, a list, or omitted; toggle is the U8 2 convention") {
   Home h;
-  auto o = h.sched_add(R"({"time":"22:00","days":"weekdays","entity":256,"action":"off"})");
+  auto o = h.auto_add(R"({"time":"22:00","days":"weekdays","then":[{"entity":256,"action":"off"}]})");
   REQUIRE(o.ok);
   CHECK(o.index == 0);
   const auto* s = h.sched.get(0);
-  CHECK((s->entity_id == 256 && s->attr_id == 1 && s->minute_of_day == 22 * 60));
+  CHECK((s->actions.first().entity == 256 && s->actions.first().attr == 1 && s->minute_of_day == 22 * 60));
   CHECK(s->weekdays == kWeekdays);
-  CHECK(s->value == Value::make_bool(false));
+  CHECK(s->actions.first().value == Value::make_bool(false));
 
-  REQUIRE(h.sched_add(R"({"time":"06:30","days":["mon","fri"],"entity":257,"action":"toggle"})").ok);
+  REQUIRE(h.auto_add(R"({"time":"06:30","days":["mon","fri"],"then":[{"entity":257,"action":"toggle"}]})").ok);
   CHECK(h.sched.get(1)->weekdays == ((1u << 1) | (1u << 5)));
-  CHECK(h.sched.get(1)->value == Value::make_u8(2));
+  CHECK(h.sched.get(1)->actions.first().value == Value::make_u8(2));
 
-  REQUIRE(h.sched_add(R"({"time":"07:00","entity":257,"action":"on"})").ok);  // days omitted
+  REQUIRE(h.auto_add(R"({"time":"07:00","then":[{"entity":257,"action":"on"}]})").ok);  // days omitted
   CHECK(h.sched.get(2)->weekdays == kEveryDay);
 }
 
-TEST_CASE("schedule.add: a date makes a one-off; it excludes days and cannot be in the past") {
+TEST_CASE("a date makes a one-off; it excludes days and cannot be in the past") {
   Home h;
   const std::int32_t today = core::civil_day_number(2026, 10, 12);
-  auto o = h.sched_add(R"({"time":"19:00","date":"2026-10-20","entity":256,"action":"on"})", today);
+  auto o = h.auto_add(R"({"time":"19:00","date":"2026-10-20","then":[{"entity":256,"action":"on"}]})", today);
   REQUIRE(o.ok);
-  const auto* s = h.sched.get(static_cast<std::size_t>(o.index));
+  const auto* s = h.sched.find_by_id(static_cast<std::uint8_t>(o.index));
   CHECK(s->once_day == core::civil_day_number(2026, 10, 20));
   CHECK(s->minute_of_day == 19 * 60);
-  REQUIRE(h.sched_add(R"({"time":"19:00","date":"2026-10-12","entity":256,"action":"on"})", today).ok);  // today is fine
-  CHECK(h.sched_add(R"({"time":"19:00","date":"2026-10-11","entity":256,"action":"on"})", today).err == Err::BadArgs);
-  CHECK(h.sched_add(R"({"time":"19:00","date":"2026-10-11","entity":256,"action":"on"})").ok);  // clock unknown: not judged
-  CHECK(h.sched_add(R"({"time":"19:00","date":"2026-10-20","days":"daily","entity":256,"action":"on"})", today).err == Err::BadArgs);
-  CHECK(h.sched_add(R"({"time":"19:00","date":"2026-02-30","entity":256,"action":"on"})", today).err == Err::BadArgs);
-  CHECK(h.sched_add(R"({"time":"19:00","date":"tomorrow","entity":256,"action":"on"})", today).err == Err::BadArgs);
-  CHECK(h.sched_add(R"({"time":"19:00","date":20261020,"entity":256,"action":"on"})", today).err == Err::BadArgs);
+  REQUIRE(h.auto_add(R"({"time":"19:00","date":"2026-10-12","then":[{"entity":256,"action":"on"}]})", today).ok);  // today is fine
+  CHECK(h.auto_add(R"({"time":"19:00","date":"2026-10-11","then":[{"entity":256,"action":"on"}]})", today).err == Err::BadArgs);
+  CHECK(h.auto_add(R"({"time":"19:00","date":"2026-10-11","then":[{"entity":256,"action":"on"}]})").ok);  // clock unknown: not judged
+  CHECK(h.auto_add(R"({"time":"19:00","date":"2026-10-20","days":"daily","then":[{"entity":256,"action":"on"}]})", today).err == Err::BadArgs);
+  CHECK(h.auto_add(R"({"time":"19:00","date":"2026-02-30","then":[{"entity":256,"action":"on"}]})", today).err == Err::BadArgs);
+  CHECK(h.auto_add(R"({"time":"19:00","date":"tomorrow","then":[{"entity":256,"action":"on"}]})", today).err == Err::BadArgs);
+  CHECK(h.auto_add(R"({"time":"19:00","date":20261020,"then":[{"entity":256,"action":"on"}]})", today).err == Err::BadArgs);
 }
 
-TEST_CASE("schedule.add and schedule.del reject bad input and reuse freed slots") {
+TEST_CASE("a schedule rejects bad input and reuse freed slots") {
   Home h;
-  const char* good = R"("time":"22:00","days":"daily","entity":256,"action":"off")";
+  const char* good = R"("time":"22:00","days":"daily","then":[{"entity":256,"action":"off"}])";
   struct Case { const char* args; Err err; };
   const Case bad[] = {
-      {R"({"time":"24:00","days":"daily","entity":256,"action":"off"})", Err::BadArgs},
-      {R"({"time":"9:30","days":"daily","entity":256,"action":"off"})", Err::BadArgs},
-      {R"({"time":"22:60","days":"daily","entity":256,"action":"off"})", Err::BadArgs},
-      {R"({"days":"daily","entity":256,"action":"off"})", Err::BadArgs},
-      {R"({"time":"22:00","days":"someday","entity":256,"action":"off"})", Err::BadArgs},
-      {R"({"time":"22:00","days":[],"entity":256,"action":"off"})", Err::BadArgs},
-      {R"({"time":"22:00","days":["funday"],"entity":256,"action":"off"})", Err::BadArgs},
-      {R"({"time":"22:00","days":5,"entity":256,"action":"off"})", Err::BadArgs},
-      {R"({"time":"22:00","days":"daily","entity":256,"action":"dim"})", Err::BadArgs},
+      {R"({"time":"24:00","days":"daily","then":[{"entity":256,"action":"off"}]})", Err::BadArgs},
+      {R"({"time":"9:30","days":"daily","then":[{"entity":256,"action":"off"}]})", Err::BadArgs},
+      {R"({"time":"22:60","days":"daily","then":[{"entity":256,"action":"off"}]})", Err::BadArgs},
+      {R"({"days":"daily","then":[{"entity":256,"action":"off"}]})", Err::BadArgs},
+      {R"({"time":"22:00","days":"someday","then":[{"entity":256,"action":"off"}]})", Err::BadArgs},
+      {R"({"time":"22:00","days":[],"then":[{"entity":256,"action":"off"}]})", Err::BadArgs},
+      {R"({"time":"22:00","days":["funday"],"then":[{"entity":256,"action":"off"}]})", Err::BadArgs},
+      {R"({"time":"22:00","days":5,"then":[{"entity":256,"action":"off"}]})", Err::BadArgs},
+      {R"({"time":"22:00","days":"daily","then":[{"entity":256,"action":"dim"}]})", Err::BadArgs},
       {R"({"time":"22:00","days":"daily","entity":256})", Err::BadArgs},
       {R"({"time":"22:00","days":"daily","action":"off"})", Err::BadArgs},
-      {R"({"time":"22:00","days":"daily","entity":258,"action":"off"})", Err::BadArgs},   // sensor: no on/off
-      {R"({"time":"22:00","days":"daily","entity":259,"action":"off"})", Err::BadArgs},   // read-only on/off
-      {R"({"time":"22:00","days":"daily","entity":1,"action":"off"})", Err::NotFound},    // chip
-      {R"({"time":"22:00","days":"daily","entity":4660,"action":"off"})", Err::NotFound},
+      {R"({"time":"22:00","days":"daily","then":[{"entity":258,"action":"off"}]})", Err::BadArgs},   // sensor: no on/off
+      {R"({"time":"22:00","days":"daily","then":[{"entity":259,"action":"off"}]})", Err::BadArgs},   // read-only on/off
+      {R"({"time":"22:00","days":"daily","then":[{"entity":1,"action":"off"}]})", Err::NotFound},    // chip
+      {R"({"time":"22:00","days":"daily","then":[{"entity":4660,"action":"off"}]})", Err::NotFound},
   };
   for (const auto& c : bad) {
     CAPTURE(c.args);
-    const auto o = h.sched_add(c.args);
+    const auto o = h.auto_add(c.args);
     CHECK_FALSE(o.ok);
     CHECK(o.err == c.err);
   }
   CHECK(h.sched.active_count() == 0);
 
-  for (int i = 0; i < 4; ++i) REQUIRE(h.sched_add(std::string("{") + good + "}").ok);
-  CHECK(h.sched_add(std::string("{") + good + "}").err == Err::TableFull);
-  CHECK(h.sched_del(R"({"index":2})").ok);
-  CHECK(h.sched_add(std::string("{") + good + "}").index == 2);  // the freed slot comes back
-  CHECK(h.sched_del(R"({"index":9})").err == Err::NotFound);
-  CHECK(h.sched_del(R"({"index":-1})").err == Err::BadArgs);
+  for (int i = 0; i < 4; ++i) REQUIRE(h.auto_add(std::string("{") + good + "}").ok);
+  CHECK(h.auto_add(std::string("{") + good + "}").err == Err::TableFull);
+  const std::int64_t third = h.sched.get(2)->id;
+  CHECK(h.auto_del("{\"id\":" + std::to_string(third) + "}").ok);
+  const auto again = h.auto_add(std::string("{") + good + "}");
+  REQUIRE(again.ok);            // the freed slot comes back
+  CHECK(again.index != third);  // its number does not
+  CHECK(h.auto_del(R"({"id":99})").err == Err::NotFound);
+  CHECK(h.auto_del(R"({"id":-1})").err == Err::BadArgs);
 }
 
 // ---- timers --------------------------------------------------------------------------
 
-TEST_CASE("timer.add sets the delay, timer.cancel removes it") {
+TEST_CASE("a timer takes its delay from the step, and delete removes it") {
   Home h;
-  auto o = h.timer_add(R"({"entity":256,"action":"off","delay_s":600})");
+  auto o = h.auto_add(R"({"then":[{"entity":256,"action":"off","after":600}]})");
   REQUIRE(o.ok);
-  CHECK(o.index == 0);
   const auto* t = h.timers.get(0);
   REQUIRE(t != nullptr);
-  CHECK((t->entity_id == 256 && t->attr_id == 1));
-  CHECK(t->value == Value::make_bool(false));
+  CHECK((t->action.entity == 256 && t->action.attr == 1));
+  CHECK(t->action.value == Value::make_bool(false));
   CHECK(t->when_monotonic_ms == 5000u + 600000u);
   CHECK((t->has_wall_deadline && t->deadline_epoch_s == 1000000u + 600u));
-  REQUIRE(h.timer_add(R"({"entity":257,"action":"toggle","delay_s":1})").ok);
-  CHECK(h.timers.get(1)->value == Value::make_u8(2));
-  CHECK(h.timer_cancel(R"({"index":0})").ok);
+  REQUIRE(h.auto_add(R"({"then":[{"entity":257,"action":"toggle","after":1}]})").ok);
+  CHECK(h.timers.get(1)->action.value == Value::make_u8(2));
+  CHECK(h.auto_del("{\"id\":" + std::to_string(o.index) + "}").ok);
   CHECK(h.timers.get(0) == nullptr);
-  CHECK(h.timer_cancel(R"({"index":0})").err == Err::NotFound);
-  CHECK(h.timer_cancel(R"({"index":"x"})").err == Err::BadArgs);
+  CHECK(h.auto_del("{\"id\":" + std::to_string(o.index) + "}").err == Err::NotFound);
+  CHECK(h.auto_del(R"({"id":"x"})").err == Err::BadArgs);
 }
 
-TEST_CASE("timer.add rejects bad delays, actions and targets; the table has a limit") {
+TEST_CASE("a timer rejects bad delays, actions and targets; the table has a limit") {
   Home h;
   struct Case { const char* args; Err err; };
   const Case bad[] = {
-      {R"({"entity":256,"action":"on","delay_s":0})", Err::BadArgs},
-      {R"({"entity":256,"action":"on","delay_s":-5})", Err::BadArgs},
-      {R"({"entity":256,"action":"on","delay_s":604801})", Err::BadArgs},
-      {R"({"entity":256,"action":"on","delay_s":1.5})", Err::BadArgs},
-      {R"({"entity":256,"action":"on","delay_s":"60"})", Err::BadArgs},
-      {R"({"entity":256,"action":"on"})", Err::BadArgs},
-      {R"({"entity":256,"action":"blink","delay_s":5})", Err::BadArgs},
-      {R"({"entity":258,"action":"on","delay_s":5})", Err::BadArgs},
-      {R"({"entity":4660,"action":"on","delay_s":5})", Err::NotFound},
-      {R"({"entity":1,"action":"on","delay_s":5})", Err::NotFound},
+      {R"({"then":[{"entity":256,"action":"on","after":0}]})", Err::BadArgs},
+      {R"({"then":[{"entity":256,"action":"on","after":-5}]})", Err::BadArgs},
+      {R"({"then":[{"entity":256,"action":"on","after":604801}]})", Err::BadArgs},
+      {R"({"then":[{"entity":256,"action":"on","after":1.5}]})", Err::BadArgs},
+      {R"({"then":[{"entity":256,"action":"on","after":"60"}]})", Err::BadArgs},
+      {R"({"then":[{"entity":256,"action":"on"}]})", Err::BadArgs},
+      {R"({"then":[{"entity":256,"action":"blink","after":5}]})", Err::BadArgs},
+      {R"({"then":[{"entity":258,"action":"on","after":5}]})", Err::BadArgs},
+      {R"({"then":[{"entity":4660,"action":"on","after":5}]})", Err::NotFound},
+      {R"({"then":[{"entity":1,"action":"on","after":5}]})", Err::NotFound},
   };
   for (const auto& c : bad) {
     CAPTURE(c.args);
-    const auto o = h.timer_add(c.args);
+    const auto o = h.auto_add(c.args);
     CHECK_FALSE(o.ok);
     CHECK(o.err == c.err);
   }
-  CHECK(h.timer_add(R"({"entity":256,"action":"on","delay_s":604800})").ok);  // the upper bound itself
-  for (int i = 0; i < 3; ++i) REQUIRE(h.timer_add(R"({"entity":256,"action":"on","delay_s":10})").ok);
-  CHECK(h.timer_add(R"({"entity":256,"action":"on","delay_s":10})").err == Err::TableFull);
+  CHECK(h.auto_add(R"({"then":[{"entity":256,"action":"on","after":604800}]})").ok);  // the upper bound itself
+  for (int i = 0; i < 3; ++i) REQUIRE(h.auto_add(R"({"then":[{"entity":256,"action":"on","after":10}]})").ok);
+  CHECK(h.auto_add(R"({"then":[{"entity":256,"action":"on","after":10}]})").err == Err::TableFull);
 }
 
 TEST_CASE("encode_res_ok_index carries the new index") {
@@ -792,20 +812,20 @@ TEST_CASE("a schedule or timer can apply a scene instead of switching one device
   REQUIRE(h.scene_put(kEvening).ok);
   const std::uint8_t id = h.scenes.find("evening")->id;
 
-  auto o = h.sched_add(R"({"time":"22:00","days":"weekdays","scene":"evening"})");
+  auto o = h.auto_add(R"({"time":"22:00","days":"weekdays","then":[{"scene":"evening"}]})");
   REQUIRE(o.ok);
-  const auto* s = h.sched.get(static_cast<std::size_t>(o.index));
+  const auto* s = h.sched.find_by_id(static_cast<std::uint8_t>(o.index));
   REQUIRE(s != nullptr);
-  CHECK(s->entity_id == core::kSceneTarget);
-  CHECK(s->attr_id == id);
+  CHECK(s->actions.first().entity == core::kSceneTarget);
+  CHECK(s->actions.first().attr == id);
   CHECK(s->minute_of_day == 22 * 60);
 
-  o = h.timer_add(R"({"delay_s":60,"scene":"evening"})");
+  o = h.auto_add(R"({"then":[{"scene":"evening","after":60}]})");
   REQUIRE(o.ok);
-  const auto* t = h.timers.get(static_cast<std::size_t>(o.index));
+  const auto* t = h.timers.get(0);
   REQUIRE(t != nullptr);
-  CHECK(t->entity_id == core::kSceneTarget);
-  CHECK(t->attr_id == id);
+  CHECK(t->action.entity == core::kSceneTarget);
+  CHECK(t->action.attr == id);
 }
 
 TEST_CASE("a scene target is refused when ambiguous, unknown or malformed") {
@@ -815,19 +835,19 @@ TEST_CASE("a scene target is refused when ambiguous, unknown or malformed") {
   const Case bad[] = {
       {R"({"time":"22:00","scene":"evening","entity":256})", Err::BadArgs},
       {R"({"time":"22:00","scene":"evening","action":"on"})", Err::BadArgs},
-      {R"({"time":"22:00","scene":"nope"})", Err::NotFound},
+      {R"({"time":"22:00","then":[{"scene":"nope"}]})", Err::NotFound},
       {R"({"time":"22:00","scene":"Bad Name"})", Err::BadArgs},
       {R"({"time":"22:00","scene":5})", Err::BadArgs},
       {R"({"time":"22:00"})", Err::BadArgs},  // neither
   };
   for (const auto& c : bad) {
     CAPTURE(c.args);
-    const auto o = h.sched_add(c.args);
+    const auto o = h.auto_add(c.args);
     CHECK_FALSE(o.ok);
     CHECK(o.err == c.err);
   }
   CHECK(h.sched.active_count() == 0);
-  CHECK(h.timer_add(R"({"delay_s":5,"scene":"nope"})").err == Err::NotFound);
+  CHECK(h.auto_add(R"({"then":[{"scene":"nope","after":5}]})").err == Err::NotFound);
   CHECK(h.timers.active_count() == 0);
 }
 
@@ -835,18 +855,18 @@ TEST_CASE("a rule can apply a scene") {
   Home h;
   REQUIRE(h.scene_put(kEvening).ok);
   const std::uint8_t id = h.scenes.find("evening")->id;
-  const auto o = h.rule_add(R"({"when":{"entity":258,"attr":80,"op":"==","value":true},"then":{"scene":"evening"},"cooldown_s":30})");
+  const auto o = h.auto_add(R"({"when":{"entity":258,"attr":80,"op":"==","value":true},"then":[{"scene":"evening"}],"cooldown_s":30})");
   REQUIRE(o.ok);
-  const auto* r = h.rules.rule_at(static_cast<std::size_t>(o.index));
+  const auto* r = h.rules.find_by_id(static_cast<std::uint8_t>(o.index));
   REQUIRE(r != nullptr);
-  CHECK(r->action_entity == core::kSceneTarget);
-  CHECK(r->action_attr == id);
+  CHECK(r->actions.first().entity == core::kSceneTarget);
+  CHECK(r->actions.first().attr == id);
 
-  for (const char* bad : {R"({"when":{"entity":258,"attr":80,"op":"any"},"then":{"scene":"nope"}})",
-                          R"({"when":{"entity":258,"attr":80,"op":"any"},"then":{"scene":"evening","entity":257}})",
-                          R"({"when":{"entity":258,"attr":80,"op":"any"},"then":{"scene":"evening","value":true}})"}) {
+  for (const char* bad : {R"({"when":{"entity":258,"attr":80,"op":"any"},"then":[{"scene":"nope"}]})",
+                          R"({"when":{"entity":258,"attr":80,"op":"any"},"then":[{"scene":"evening","entity":257}]})",
+                          R"({"when":{"entity":258,"attr":80,"op":"any"},"then":[{"scene":"evening","value":true}]})"}) {
     CAPTURE(bad);
-    CHECK_FALSE(h.rule_add(bad).ok);
+    CHECK_FALSE(h.auto_add(bad).ok);
   }
   CHECK(h.rules.rule_count() == 1);
 }
@@ -863,43 +883,54 @@ TEST_CASE("a scene that something uses cannot be deleted") {
   CHECK(h.scene_del(R"({"name":"evening"})").ok);
 }
 
-TEST_CASE("schedules, timers and rules that apply a scene are written with the scene's name") {
+TEST_CASE("an automation that applies a scene is written with the scene's name") {
   Home h;
   REQUIRE(h.scene_put(kEvening).ok);
-  REQUIRE(h.sched_add(R"({"time":"22:00","scene":"evening"})").ok);
-  REQUIRE(h.rule_add(R"({"when":{"entity":258,"attr":80,"op":"any"},"then":{"scene":"evening"}})").ok);
+  const std::uint8_t sid = h.scenes.find("evening")->id;
   char buf[512];
+  core::app::ActionView act{};
+  act.entity = core::kSceneTarget;
+  act.attr = sid;
+  act.value = Value::make_bool(true);
+  act.scene = "evening";
+  core::app::AutomationView v;
+  v.id = 1;
+  v.kind = "schedule";
+  v.actions = &act;
+  v.action_count = 1;
+  v.has_time = true;
+  v.minute_of_day = 22 * 60;
   JsonWriter w(buf, sizeof(buf));
-  core::app::write_schedule(w, 0, *h.sched.get(0), "evening");
-  CHECK(std::string(w.c_str()) == R"({"index":0,"time":"22:00","days":"daily","scene":"evening"})");
-  JsonWriter t(buf, sizeof(buf));
-  core::app::write_timer(t, core::app::TimerView{1, core::kSceneTarget, 4, Value::make_bool(true), 30, "evening"});
-  CHECK(std::string(t.c_str()) == R"({"index":1,"scene":"evening","left_s":30})");
-  JsonWriter ru(buf, sizeof(buf));
-  core::app::write_rule(ru, 0, *h.rules.rule_at(0), "evening");
-  CHECK(std::string(ru.c_str()).find(R"("then":{"scene":"evening"})") != std::string::npos);
+  core::app::write_automation(w, v);
+  CHECK(std::string(w.c_str()).find(R"("then":[{"scene":"evening"}])") != std::string::npos);
+
+  act.scene = nullptr;  // the scene is gone: the step is still visible
   JsonWriter gone(buf, sizeof(buf));
-  core::app::write_rule(gone, 0, *h.rules.rule_at(0), nullptr);
-  CHECK(std::string(gone.c_str()).find(R"("then":{"scene":"?"})") != std::string::npos);
+  core::app::write_automation(gone, v);
+  CHECK(std::string(gone.c_str()).find(R"("then":[{"scene":"?"}])") != std::string::npos);
 }
 
 // ---- sun-relative times ---------------------------------------------------------------------
 
-TEST_CASE("schedule.add accepts sunrise/sunset times with an offset, and writes them back the same way") {
+TEST_CASE("a schedule accepts sunrise/sunset times with an offset, and writes them back the same way") {
   Home h;
   for (const char* t : {"sunset", "sunset+30", "sunrise-15", "sunrise+180"}) {
     CAPTURE(t);
-    const auto o = h.sched_add(std::string(R"({"time":")") + t + R"(","days":"daily","entity":256,"action":"on"})");
+    const auto o = h.auto_add(std::string(R"({"time":")") + t + R"(","days":"daily","then":[{"entity":256,"action":"on"}]})");
     REQUIRE(o.ok);
     char buf[160];
     JsonWriter w(buf, sizeof(buf));
-    core::app::write_schedule(w, 0, *h.sched.get(static_cast<std::size_t>(o.index)));
+    core::app::AutomationView v;
+    v.kind = "schedule";
+    v.has_time = true;
+    v.minute_of_day = h.sched.find_by_id(static_cast<std::uint8_t>(o.index))->minute_of_day;
+    core::app::write_automation(w, v);
     CHECK(std::string(w.c_str()).find(std::string(R"("time":")") + t + "\"") != std::string::npos);
-    CHECK(h.sched_del(std::string(R"({"index":)") + std::to_string(o.index) + "}").ok);
+    CHECK(h.auto_del(std::string(R"({"id":)") + std::to_string(o.index) + "}").ok);
   }
   for (const char* bad : {"sunset+181", "sunrise-181", "sunset+", "Sunset", "noon", "25:00", "sunset 30"}) {
     CAPTURE(bad);
-    const auto o = h.sched_add(std::string(R"({"time":")") + bad + R"(","entity":256,"action":"on"})");
+    const auto o = h.auto_add(std::string(R"({"time":")") + bad + R"(","then":[{"entity":256,"action":"on"}]})");
     CHECK_FALSE(o.ok);
     CHECK(o.err == Err::BadArgs);
   }
@@ -908,22 +939,25 @@ TEST_CASE("schedule.add accepts sunrise/sunset times with an offset, and writes 
 
 TEST_CASE("a rule window can start or end at the sun") {
   Home h;
-  const std::string base = R"({"when":{"entity":258,"attr":80,"op":"any"},"then":{"entity":257,"attr":1,"value":true},"between":)";
-  auto o = h.rule_add(base + R"({"from":"sunset","to":"23:00"}})");
+  const std::string base = R"({"when":{"entity":258,"attr":80,"op":"any"},"then":[{"entity":257,"attr":1,"value":true}],"between":)";
+  auto o = h.auto_add(base + R"({"from":"sunset","to":"23:00"}})");
   REQUIRE(o.ok);
-  const auto* r = h.rules.rule_at(static_cast<std::size_t>(o.index));
+  const auto* r = h.rules.find_by_id(static_cast<std::uint8_t>(o.index));
   CHECK(r->window_start == core::solar_point(true, 0));
   CHECK(r->window_end == 23 * 60);
   char buf[512];
   JsonWriter w(buf, sizeof(buf));
-  core::app::write_rule(w, 0, *r);
+  core::app::AutomationView v;
+  v.window_start = r->window_start;
+  v.window_end = r->window_end;
+  core::app::write_automation(w, v);
   CHECK(std::string(w.c_str()).find(R"("between":{"from":"sunset","to":"23:00"})") != std::string::npos);
 
-  CHECK(h.rule_add(base + R"({"from":"sunset+30","to":"sunrise-15"}})").ok);
+  CHECK(h.auto_add(base + R"({"from":"sunset+30","to":"sunrise-15"}})").ok);
   for (const char* bad : {R"({"from":"sunset","to":"sunset"}})", R"({"from":"sunset+999","to":"23:00"}})",
                           R"({"from":"dusk","to":"23:00"}})", R"({"from":"sunset"}})"}) {
     CAPTURE(bad);
-    CHECK_FALSE(h.rule_add(base + bad).ok);
+    CHECK_FALSE(h.auto_add(base + bad).ok);
   }
   CHECK(h.rules.rule_count() == 2);
 }
@@ -1797,4 +1831,284 @@ TEST_CASE("button.bind refuses a group the radio could never reach") {
   REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":257})").ok);
   CHECK(h.button_bind_group(R"({"entity":260,"group":)" + std::to_string(gid) + "}").err ==
         Err::BadArgs);
+}
+
+// ---- automations: one family of requests ----------------------------------
+
+TEST_CASE("the hub picks the table from what starts the automation") {
+  Home h;
+  REQUIRE(h.auto_add(R"({"when":{"entity":258,"attr":80,"op":"any"},
+                         "then":[{"entity":257,"attr":1,"value":true}]})").ok);
+  CHECK(h.rules.rule_count() == 1);
+  CHECK(h.sched.active_count() == 0);
+
+  REQUIRE(h.auto_add(R"({"time":"22:00","then":[{"entity":256,"action":"off"}]})").ok);
+  CHECK(h.sched.active_count() == 1);
+
+  REQUIRE(h.auto_add(R"({"then":[{"entity":256,"action":"off","after":600}]})").ok);
+  CHECK(h.timers.active_count() == 1);
+
+  CHECK(h.auto_add(R"({"when":{"entity":258,"attr":80,"op":"any"},"time":"22:00",
+                       "then":[{"entity":256,"action":"off"}]})").err == Err::BadArgs);
+}
+
+TEST_CASE("then takes a list, and each item may carry its own after") {
+  Home h;
+  const auto o = h.auto_add(R"({"when":{"entity":258,"attr":80,"op":"any"},"then":[
+      {"entity":256,"action":"off"},
+      {"entity":257,"attr":1,"value":true,"after":1800}]})");
+  REQUIRE_MESSAGE(o.ok, o.msg);
+  const Rule* r = h.rules.find_by_id(static_cast<std::uint8_t>(o.index));
+  REQUIRE(r != nullptr);
+  REQUIRE(r->actions.count == 2);
+  CHECK(r->actions.items[0].entity == 256);
+  CHECK(r->actions.items[0].delay_s == 0);
+  CHECK(r->actions.items[1].entity == 257);
+  CHECK(r->actions.items[1].delay_s == 1800);
+}
+
+TEST_CASE("an action may be a device, a scene or a visible group") {
+  Home h;
+  REQUIRE(h.scene_put(R"({"name":"evening","actions":[{"entity":256,"attr":1,"value":false}]})").ok);
+  REQUIRE(h.group_put(R"({"name":"lamps","members":[256,257]})").ok);
+  const std::uint8_t gid = h.put_id;
+
+  const auto o = h.auto_add(std::string(R"({"time":"22:00","then":[)") +
+                            R"({"entity":256,"action":"off"},)" +
+                            R"({"scene":"evening"},)" +
+                            R"({"group":)" + std::to_string(gid) + R"(,"action":"toggle"}]})");
+  REQUIRE_MESSAGE(o.ok, o.msg);
+  const auto* s = h.sched.find_by_id(static_cast<std::uint8_t>(o.index));
+  REQUIRE(s != nullptr);
+  REQUIRE(s->actions.count == 3);
+  CHECK(s->actions.items[0].entity == 256);
+  CHECK(s->actions.items[1].entity == core::kSceneTarget);
+  CHECK(s->actions.items[2].entity == core::kGroupTarget);
+  CHECK(s->actions.items[2].attr == gid);
+  CHECK(s->actions.items[2].value == Value::make_u8(2));  // toggle
+}
+
+TEST_CASE("more than eight actions is refused") {
+  Home h;
+  std::string then = R"({"time":"22:00","then":[)";
+  for (int i = 0; i < 9; ++i) {
+    if (i) then += ",";
+    then += R"({"then":[{"entity":256,"action":"off"}]})";
+  }
+  then += "]}";
+  CHECK(h.auto_add(then).err == Err::TableFull);
+  CHECK(h.sched.active_count() == 0);
+}
+
+TEST_CASE("a read-only attribute in then is refused") {
+  Home h;
+  CHECK(h.auto_add(R"({"time":"22:00","then":[{"entity":256,"attr":19,"value":5}]})").err == Err::ReadOnly);
+  CHECK(h.auto_add(R"({"time":"22:00","then":[{"entity":259,"action":"off"}]})").err == Err::BadArgs);
+}
+
+TEST_CASE("an after longer than seven days is refused") {
+  Home h;
+  CHECK(h.auto_add(R"({"time":"22:00","then":[{"entity":256,"action":"off","after":604801}]})").err == Err::BadArgs);
+  CHECK(h.auto_add(R"({"time":"22:00","then":[{"entity":256,"action":"off","after":604800}]})").ok);
+}
+
+TEST_CASE("a name that is not a valid entity name is refused") {
+  Home h;
+  const char* body = R"(,"then":[{"entity":256,"action":"off"}]})";
+  CHECK(h.auto_add(std::string(R"({"time":"22:00","name":"  ")") + body).err == Err::BadArgs);
+  CHECK(h.auto_add(std::string(R"({"time":"22:00","name":"0x10")") + body).err == Err::BadArgs);
+  CHECK(h.auto_add(std::string(R"({"time":"22:00","name":"sixteen characte")") + body).err == Err::BadArgs);
+  const auto o = h.auto_add(std::string(R"({"time":"22:00","name":"Evening lights")") + body);
+  REQUIRE(o.ok);
+  CHECK(std::string(h.sched.find_by_id(static_cast<std::uint8_t>(o.index))->name) == "Evening lights");
+}
+
+TEST_CASE("a timer needs a delay on every step") {
+  Home h;
+  CHECK(h.auto_add(R"({"then":[{"entity":256,"action":"off"}]})").err == Err::BadArgs);
+  CHECK(h.auto_add(R"({"then":[{"entity":256,"action":"off","after":60},
+                               {"then":[{"entity":257,"action":"off"}]}]})").err == Err::BadArgs);
+  CHECK(h.timers.active_count() == 0);
+}
+
+TEST_CASE("automation.set edits in place and keeps the id; an unknown id is not found") {
+  Home h;
+  const auto o = h.auto_add(R"({"time":"22:00","then":[{"entity":256,"action":"off"}]})");
+  REQUIRE(o.ok);
+  const std::uint8_t id = static_cast<std::uint8_t>(o.index);
+
+  CHECK(h.auto_set(std::string(R"({"id":)") + std::to_string(id) +
+                   R"(,"time":"23:00","then":[{"entity":257,"action":"on"}]})").ok);
+  CHECK(h.sched.active_count() == 1);
+  const auto* s = h.sched.find_by_id(id);
+  REQUIRE(s != nullptr);
+  CHECK(s->minute_of_day == 23 * 60);
+  CHECK(s->actions.items[0].entity == 257);
+
+  CHECK(h.auto_set(R"({"id":200,"time":"23:00","then":[{"entity":257,"action":"on"}]})").err == Err::NotFound);
+  CHECK(h.auto_set(R"({"time":"23:00","then":[{"entity":257,"action":"on"}]})").err == Err::BadArgs);
+}
+
+TEST_CASE("automation.set refuses a one-off whose date has gone by") {
+  Home h;
+  const std::int32_t today = core::civil_day_number(2026, 10, 12);
+  const auto o = h.auto_add(R"({"time":"19:00","date":"2026-10-20","then":[{"entity":256,"action":"on"}]})", today);
+  REQUIRE(o.ok);
+  const std::string id = std::to_string(o.index);
+  CHECK(h.auto_set("{\"id\":" + id + R"(,"time":"19:00","date":"2026-10-11","then":[{"entity":256,"action":"on"}]})", today)
+            .err == Err::BadArgs);
+  CHECK(h.auto_set("{\"id\":" + id + R"(,"time":"19:00","date":"2026-10-21","then":[{"entity":256,"action":"on"}]})", today).ok);
+}
+
+TEST_CASE("automation.enable switches a rule or a schedule off; a timer has no switch") {
+  Home h;
+  const auto rule = h.auto_add(R"({"when":{"entity":258,"attr":80,"op":"any"},
+                                   "then":[{"entity":257,"attr":1,"value":true}]})");
+  REQUIRE(rule.ok);
+  CHECK(h.auto_enable("{\"id\":" + std::to_string(rule.index) + ",\"on\":false}").ok);
+  CHECK_FALSE(h.rules.find_by_id(static_cast<std::uint8_t>(rule.index))->enabled);
+  CHECK(h.auto_enable("{\"id\":" + std::to_string(rule.index) + ",\"on\":true}").ok);
+  CHECK(h.rules.find_by_id(static_cast<std::uint8_t>(rule.index))->enabled);
+
+  const auto timer = h.auto_add(R"({"then":[{"entity":256,"action":"off","after":600}]})");
+  REQUIRE(timer.ok);
+  CHECK(h.auto_enable("{\"id\":" + std::to_string(timer.index) + ",\"on\":false}").err == Err::BadArgs);
+  CHECK(h.auto_enable(R"({"id":200,"on":false})").err == Err::NotFound);
+}
+
+TEST_CASE("automation.enable reads the word the clients send") {
+  // The app, the console, hub-check and the protocol document all say `on`; a hub that
+  // reads something else answers bad_args to every switch, and nothing in the suites
+  // notices, because the test was written from the hub's own side.
+  Home h;
+  const auto rule = h.auto_add(R"({"when":{"entity":258,"attr":80,"op":"any"},
+                                   "then":[{"entity":257,"attr":1,"value":true}]})");
+  REQUIRE(rule.ok);
+  const auto id = std::to_string(rule.index);
+  CHECK(h.auto_enable("{\"id\":" + id + ",\"on\":false}").ok);
+  CHECK_FALSE(h.rules.find_by_id(static_cast<std::uint8_t>(rule.index))->enabled);
+  CHECK(h.auto_enable("{\"id\":" + id + ",\"on\":true}").ok);
+  CHECK(h.rules.find_by_id(static_cast<std::uint8_t>(rule.index))->enabled);
+  // Saying nothing at all is still an error, and it names the word the client should send.
+  CHECK(h.auto_enable("{\"id\":" + id + "}").err == Err::BadArgs);
+}
+
+TEST_CASE("automation.del by id removes that one, and the others keep their ids") {
+  Home h;
+  const char* body = R"({"time":"22:00","then":[{"entity":256,"action":"off"}]})";
+  const auto a = h.auto_add(body);
+  const auto b = h.auto_add(body);
+  const auto c = h.auto_add(body);
+  REQUIRE((a.ok && b.ok && c.ok));
+  CHECK(a.index != b.index);
+
+  CHECK(h.auto_del("{\"id\":" + std::to_string(b.index) + "}").ok);
+  CHECK(h.sched.active_count() == 2);
+  CHECK(h.sched.find_by_id(static_cast<std::uint8_t>(a.index)) != nullptr);
+  CHECK(h.sched.find_by_id(static_cast<std::uint8_t>(c.index)) != nullptr);
+  CHECK(h.sched.find_by_id(static_cast<std::uint8_t>(b.index)) == nullptr);
+
+  CHECK(h.auto_del("{\"id\":" + std::to_string(b.index) + "}").err == Err::NotFound);
+
+  // A new automation never takes the number that just went away.
+  const auto d = h.auto_add(body);
+  REQUIRE(d.ok);
+  CHECK(d.index != b.index);
+}
+
+TEST_CASE("deleting a timer takes away every step it was still waiting on") {
+  Home h;
+  const auto o = h.auto_add(R"({"then":[{"entity":256,"action":"off","after":600},
+                                        {"entity":257,"action":"off","after":1200}]})");
+  REQUIRE_MESSAGE(o.ok, o.msg);
+  CHECK(h.timers.active_count() == 2);
+  CHECK(h.auto_del("{\"id\":" + std::to_string(o.index) + "}").ok);
+  CHECK(h.timers.active_count() == 0);
+}
+
+TEST_CASE("turning an automation off takes away the steps it was still waiting on") {
+  Home h;
+  const auto o = h.auto_add(R"({"when":{"entity":258,"attr":80,"op":"any"},
+                                "then":[{"entity":257,"attr":1,"value":true}]})");
+  REQUIRE(o.ok);
+  const std::uint8_t id = static_cast<std::uint8_t>(o.index);
+  // the rule has already fired once and a later step is waiting
+  core::Action later{};
+  later.entity = 256;
+  later.attr = 1;
+  later.value = Value::make_bool(false);
+  later.delay_s = 1800;
+  REQUIRE(h.timers.arm(id, false, "Heater", later, 5000, 1000000) >= 0);
+  CHECK(h.timers.active_count() == 1);
+
+  CHECK(h.auto_enable("{\"id\":" + std::to_string(o.index) + ",\"on\":false}").ok);
+  CHECK(h.timers.active_count() == 0);  // the switch stops what was in flight too
+}
+
+TEST_CASE("an edit that does not fit leaves the automation as it was") {
+  Home h;
+  const char* sched = R"({"time":"22:00","then":[{"entity":256,"action":"off"}]})";
+  const auto keep = h.auto_add(sched);
+  REQUIRE(keep.ok);
+  // fill the rule table, so turning this schedule into a rule cannot fit
+  for (int i = 0; i < 4; ++i) REQUIRE(h.auto_add(kRule).ok);
+
+  const auto o = h.auto_set("{\"id\":" + std::to_string(keep.index) +
+                            R"(,"when":{"entity":258,"attr":80,"op":"any"},)"
+                            R"("then":[{"entity":257,"attr":1,"value":true}]})");
+  CHECK(o.err == Err::TableFull);
+  const auto* s = h.sched.find_by_id(static_cast<std::uint8_t>(keep.index));
+  REQUIRE(s != nullptr);  // the schedule is still there
+  CHECK(s->minute_of_day == 22 * 60);
+}
+
+TEST_CASE("an automation can be edited in place even when its table is full") {
+  Home h;
+  std::vector<std::int64_t> made;
+  for (int i = 0; i < 4; ++i) {
+    const auto o = h.auto_add(kRule);
+    REQUIRE(o.ok);
+    made.push_back(o.index);
+  }
+  CHECK(h.auto_add(kRule).err == Err::TableFull);  // the table really is full
+  const auto o = h.auto_set("{\"id\":" + std::to_string(made[0]) +
+                            R"(,"when":{"entity":258,"attr":80,"op":"any"},)"
+                            R"("then":[{"entity":257,"attr":2,"value":5}]})");
+  REQUIRE_MESSAGE(o.ok, o.msg);
+  CHECK(h.rules.find_by_id(static_cast<std::uint8_t>(made[0]))->actions.first().attr == 2);
+}
+
+// The request that took the real hub down (hub-check, 25.12.2026): a rule whose trigger
+// names an entity that does not exist. The answer was right — `not_found`, "when: no such
+// entity" — and the brain then jumped to the address of the string literal "when" and
+// panicked (InstructionFetchError at 0x3c134158, which is "when" in .flash.rodata).
+// The host suite never asked for an unknown trigger, so nothing here saw it.
+TEST_CASE("automation.add refuses a trigger entity that does not exist") {
+  Home f;
+  const auto o = f.auto_add(R"({"when":{"entity":65000,"attr":19,"op":">","value":65000},)"
+                            R"("then":[{"entity":256,"attr":1,"value":false}]})");
+  CHECK_FALSE(o.ok);
+  CHECK(o.err == Err::NotFound);
+  CHECK(std::string(o.msg) == "when: no such entity");
+  CHECK(f.rules.rule_count() == 0);
+}
+
+// The refusal message is built without printf: on the hub it is the deepest frame of the
+// request path, and that is what overran the main task's stack (see the panic above). The
+// words must stay exactly what they were, truncation included.
+TEST_CASE("a refusal names the place and the reason, and fits its buffer") {
+  Home f;
+  CHECK(std::string(f.auto_add(R"({"when":{"entity":65000,"attr":19,"op":">","value":1},)"
+                               R"("then":[{"entity":256,"attr":1,"value":false}]})").msg)
+        == "when: no such entity");
+  CHECK(std::string(f.auto_add(R"({"when":{"entity":256,"attr":200,"op":">","value":1},)"
+                               R"("then":[{"entity":256,"attr":1,"value":false}]})").msg)
+        == "when: no such attribute");
+  CHECK(std::string(f.auto_add(R"({"when":{"attr":19,"op":">","value":1},)"
+                               R"("then":[{"entity":256,"attr":1,"value":false}]})").msg)
+        == "when: entity");
+  // A scene action says which item is wrong, by index.
+  CHECK(std::string(f.scene_put(R"({"name":"n","actions":[{"entity":256,"attr":1,"value":true},)"
+                                R"({"entity":65000,"attr":1,"value":true}]})").msg)
+        == "actions[1]: no such entity");
 }

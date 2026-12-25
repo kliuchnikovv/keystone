@@ -427,3 +427,10 @@ TEST_CASE("history JSON: the live push has the page's event shape") {
   BasicJsonReader<1024> r;
   CHECK(r.parse(buf, w.size()));
 }
+
+TEST_CASE("the renumbering milestone is an event of its own") {
+  // Automations got numbers in one release. Events older than this one point at slots
+  // that mean nothing now, so the app must be able to see where that line is.
+  CHECK(static_cast<std::uint8_t>(core::EventKind::Renumbered) <= core::kEventKindMax);
+  CHECK(std::string(core::app::event_kind_name(core::EventKind::Renumbered)) == "renumbered");
+}
