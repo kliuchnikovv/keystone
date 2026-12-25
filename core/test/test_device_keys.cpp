@@ -265,3 +265,17 @@ TEST_CASE("an emptied list still saves a readable blob") {
   CHECK(back.load(blob, n));
   CHECK(back.count() == 0);
 }
+
+TEST_CASE("the fingerprint of a known key is a known string") {
+  // A literal, because the app computes this too (app/src/devicekey.ts) and
+  // the two must agree: the app recognises itself in the hub's device list by
+  // deriving this from its own key. Checking only the shape would let the two
+  // implementations drift apart and nobody would see it until a person looked
+  // at a list where no phone was theirs. Cross-checked against an independent
+  // implementation before it was written down.
+  char fp[20];
+  DeviceKeys::fingerprint(key_n(1).data(), fp);
+  CHECK(std::string(fp) == "269K-44P5-MDH6-HFZS");
+  DeviceKeys::fingerprint(key_n(2).data(), fp);
+  CHECK(std::string(fp) == "24QX-3X45-9K3S-RQ8R");
+}
