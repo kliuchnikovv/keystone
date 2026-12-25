@@ -996,3 +996,22 @@ describe('a remote bound straight to a group', () => {
     await a.req('group.del', { id });
   });
 });
+
+describe('the mock hub and the hub agree about a name', () => {
+  // The app's whole suite trusts the mock to refuse what the hub refuses. A name the
+  // mock takes and the hub does not is how a bad name reaches a person: the suite stays
+  // green, and the real hub answers bad_args about a name the app wrote itself.
+  it('refuses the names core::app::valid_entity_name refuses', async () => {
+    const c = client();
+    c.connect();
+    await ready(c);
+    const body = (name: string) => ({ name, time: '03:33', days: 'daily', then: [{ entity: 0x0100, action: 'off' }] });
+    const taken: string[] = [];
+    for (const name of ['My plug!', ':30', '123', ' leading', 'trailing ', 'a'.repeat(16)]) {
+      const r = await c.req('automation.add', body(name)).then(() => 'ok', (e: { code?: string }) => String(e.code));
+      if (r === 'ok') taken.push(name);
+    }
+    expect(taken).toEqual([]);
+    await expect(c.req('automation.add', body('Hall light'))).resolves.toBeTruthy();
+  });
+});

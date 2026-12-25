@@ -443,7 +443,7 @@ using Dispatcher = core::CommandDispatcher<Registry>;
 using Rules = core::RuleEngine<Dispatcher>;
 // The pending-action table. Sixteen rows, not eight: a single automation can leave
 // up to eight steps waiting, so eight rows was one automation's worth for the whole home.
-using Timers = core::TimerTable<16>;
+using Timers = core::TimerTable<32>;  // spec §4.4: sixteen was a miscount, not a budget
 using Schedules = core::ScheduleTable<8>;
 using Reconciler = core::Reconciler<Dispatcher>;
 
@@ -608,7 +608,12 @@ core::CmdSource cmd_src_of(const char* kind) {
   if (std::strcmp(kind, "rule") == 0) return core::CmdSource::Rule;
   if (std::strcmp(kind, "schedule") == 0) return core::CmdSource::Schedule;
   if (std::strcmp(kind, "timer") == 0) return core::CmdSource::Timer;
-  return std::strcmp(kind, "app") == 0 ? core::CmdSource::App : core::CmdSource::Console;
+  if (std::strcmp(kind, "app") == 0) return core::CmdSource::App;
+  // An automation whose kind we could no longer look up (it was deleted while its step
+  // waited). It was still an automation: saying "the console" would name an actor that
+  // did nothing, which is the one thing this field exists to prevent.
+  if (std::strcmp(kind, "automation") == 0) return core::CmdSource::Rule;
+  return core::CmdSource::Console;
 }
 
 void ev_emit(core::Event e) {
@@ -2946,6 +2951,13 @@ bool runner_send(void* /*ctx*/, const core::Action& a) {
                                              ? core::EventKind::Schedule
                                              : core::EventKind::Rule);
   if (a.entity == core::kSceneTarget) {
+    // Check before the event, as the group branch does: a step whose scene was deleted
+    // must read as a refusal, not as something that happened.
+    if (g_scenes == nullptr || g_scenes->find_by_id(a.attr) == nullptr) {
+      ESP_LOGW(kTag, "%s #%u: scene %u is gone", g_runner_what.kind,
+               static_cast<unsigned>(g_runner_what.ref), static_cast<unsigned>(a.attr));
+      return false;
+    }
     ev_attr(trigger, a.entity, a.attr, nullptr, 0, g_runner_what.ref);
     queue_scene(a.attr);
     return true;
@@ -2971,10 +2983,17 @@ bool runner_send(void* /*ctx*/, const core::Action& a) {
     }
     v = hubproto::Value::make_bool(!cur.as_bool());
   }
-  ev_attr(trigger, a.entity, a.attr, &v, 0, g_runner_what.ref);
   CmdSrcScope src(cmd_src_of(g_runner_what.kind));
   std::uint16_t seq = 0;
-  g_disp->send(a.entity, a.attr, v, g_runner_what.now, seq);
+  // The dispatcher refuses an entity the registry no longer holds. Writing the event
+  // first would put "the automation turned the heater off" in the history of a step
+  // that never left the hub.
+  if (!g_disp->send(a.entity, a.attr, v, g_runner_what.now, seq)) {
+    ESP_LOGW(kTag, "%s #%u: entity 0x%04x is gone", g_runner_what.kind,
+             static_cast<unsigned>(g_runner_what.ref), static_cast<unsigned>(a.entity));
+    return false;
+  }
+  ev_attr(trigger, a.entity, a.attr, &v, 0, g_runner_what.ref);
   ESP_LOGI(kTag, "%s #%u: entity 0x%04x attr 0x%02x (seq=%u)", g_runner_what.kind,
            static_cast<unsigned>(g_runner_what.ref), static_cast<unsigned>(a.entity),
            static_cast<unsigned>(a.attr), static_cast<unsigned>(seq));
@@ -2985,6 +3004,16 @@ void runner_failed(void* /*ctx*/, const core::Action& a, core::ActionFail why) {
   ESP_LOGW(kTag, "automation #%u: step for 0x%04x %s", static_cast<unsigned>(g_runner_what.ref),
            static_cast<unsigned>(a.entity),
            why == core::ActionFail::NoRoom ? "has nowhere to wait" : "has nowhere to go");
+  // Spec §4.4: a step that could not be taken is never dropped in silence — the person
+  // sees it in the history, the same entry an undelivered command gets. A line on the
+  // serial console reaches nobody who owns this house.
+  // NoRoom is a failure of the hub, not of the device, so it is "Fail", not
+  // "Unreachable": the device was reachable, the hub had nowhere to park the step.
+  ev_attr(core::EventKind::CmdFailed, a.entity, a.attr, nullptr,
+          static_cast<std::uint8_t>(why == core::ActionFail::NoRoom
+                                        ? hubproto::CmdAckStatus::Fail
+                                        : hubproto::CmdAckStatus::Unreachable),
+          g_runner_what.ref);
 }
 
 // Run one automation's list: its immediate steps go out, its later ones are parked.
@@ -2997,10 +3026,23 @@ void run_automation(std::uint8_t id, bool visible, const char* name, const char*
   g_runner->run(id, visible, name, list, now, epoch);
 }
 
+// Which of the three kinds the automation that parked this step turned out to be. The
+// row does not carry it (and should not: an edit can change the kind under it), so we
+// ask the tables, the way every other id lookup here does.
+const char* owner_kind(const core::PendingAction& row) {
+  if (row.visible) return "timer";
+  if (g_rules == nullptr || g_sched == nullptr || g_timers == nullptr) return "automation";
+  core::app::AutoKind k = core::app::AutoKind::Timer;
+  if (!core::app::detail::find_kind(*g_rules, *g_sched, *g_timers, row.owner, k)) {
+    return "automation";  // deleted while its step waited; still not the console
+  }
+  return k == core::app::AutoKind::Rule ? "rule" : (k == core::app::AutoKind::Schedule ? "schedule" : "timer");
+}
+
 // One step whose wait is over.
 void fire_pending(const core::PendingAction& row, std::uint32_t now) {
   if (g_runner == nullptr) return;
-  g_runner_what = RunnerWhat{row.visible ? "timer" : "automation", row.owner, now};
+  g_runner_what = RunnerWhat{owner_kind(row), row.owner, now};
   g_runner->fire(row.action);
 }
 
@@ -4727,6 +4769,8 @@ struct AppSource {
     // gets. A field left out of write_automation is a field the clients are never told
     // about: it is stored, the snapshot never goes out, and the app shows it until the
     // next reconnect takes it away. (A group's picture was lost exactly that way.)
+    // One buffer for all of it: this runs on the main task's 8 KB stack, and two 1 KB
+    // arrays alive at once is a kilobyte the compiler may or may not fold away.
     char tmp[1024];
     const std::size_t n_autos = rules.rule_count() + n_sched + n_timers;
     for (std::size_t i = 0; i < n_autos; ++i) {
@@ -4737,17 +4781,16 @@ struct AppSource {
       core::app::write_automation(w, v);
       mix(tmp, w.size());
     }
-    char big[1024];
     for (std::size_t i = 0; i < n_scenes; ++i) {
-      core::JsonWriter w(big, sizeof(big));
+      core::JsonWriter w(tmp, sizeof(tmp));
       core::app::write_scene(w, *scenes.get(scene_slots[i]));
-      mix(big, w.size());
+      mix(tmp, w.size());
     }
     for (std::size_t i = 0; i < n_buttons; ++i) {
-      core::JsonWriter w(big, sizeof(big));
+      core::JsonWriter w(tmp, sizeof(tmp));
       const auto* b = buttons.get(button_slots[i]);
       core::app::write_button(w, *b, bind_is_pending(b->entity_id), &snapshot_scene_name);
-      mix(big, w.size());
+      mix(tmp, w.size());
     }
     for (std::size_t i = 0; i < n_groups; ++i) {
       // A group is structure: its name, room, picture, visibility and members all change what

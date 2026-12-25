@@ -1208,9 +1208,11 @@ Outcome automation_enable(Engine& rules, Sched& sched, Timers& timers, const Rea
   if (args < 0 || !detail::get_int(r, args, "id", raw) || raw < 1 || raw > 0xFF) {
     return Outcome::fail(Err::BadArgs, "id");
   }
+  // The word on the wire is `on`, the same one every client and the protocol document
+  // use. (`enabled` is what the automation itself carries inside add and set.)
   bool on = false;
-  if (!r.get_bool(r.find(args, "enabled"), on)) {
-    return Outcome::fail(Err::BadArgs, "enabled: true or false");
+  if (!r.get_bool(r.find(args, "on"), on)) {
+    return Outcome::fail(Err::BadArgs, "on: true or false");
   }
   const auto id = static_cast<std::uint8_t>(raw);
   AutoKind was = AutoKind::Timer;

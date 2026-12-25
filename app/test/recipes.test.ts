@@ -2,6 +2,7 @@
 // here is not shown greyed out with "you need a motion sensor" — it is not shown.
 import { describe, expect, it } from 'vitest';
 import { recipesFor } from '../src/model/recipes';
+import { nameProblem } from '../src/model/names';
 import { initialState, type HomeState } from '../src/protocol/store';
 import type { Entity } from '../src/protocol/messages';
 import { defaultEntities } from '../tools/mock-hub/hub';
@@ -81,6 +82,21 @@ describe('recipes', () => {
     expect(built.ask!.candidates[0]!.entity).toBe(0x101);
     // Everything else is already filled in, so only the choice is left.
     expect(built.draft.trigger?.option?.entity).toBe(0xfe01);
+  });
+
+  it('every recipe fills in a name the hub will take', () => {
+    // A recipe writes the name for the person, so a name the hub refuses is a `bad_args`
+    // about something they never typed — and the editor's maxLength does not catch a
+    // value set in code. The rule here is the hub's own (core::app::valid_entity_name).
+    const h = home([phone(), plug(0x100, 'heater'), plug(0x102, 'plug2'), light(0x101, 'hall')]);
+    const bad: string[] = [];
+    for (const r of recipesFor(h)) {
+      const built = r.build(h);
+      if (!built) continue;
+      const why = nameProblem(built.draft.name);
+      if (why) bad.push(`${r.id}: "${built.draft.name}" — ${why}`);
+    }
+    expect(bad).toEqual([]);
   });
 
   it('asks nothing when there is only one candidate', () => {

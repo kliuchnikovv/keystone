@@ -3,6 +3,7 @@
 // real hub's rules where the protocol states them (handshake timeout, 3 clients,
 // failed-auth lockout, validation, re-broadcast after mutations).
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
+import { nameProblem } from '../../src/model/names';
 import { WebSocketServer, type WebSocket, type RawData } from 'ws';
 import {
   MAX_FRAME_BYTES,
@@ -628,7 +629,11 @@ export class MockHub {
         const editing = msg.op === 'automation.set';
         let old: Automation | undefined;
         if (editing) {
-          if (typeof args.id !== 'number') return no('bad_args', 'id');
+          // The hub's range, not just "a number": an id outside 1..255 is bad_args there,
+          // and a mock that answers not_found hides it.
+          if (typeof args.id !== 'number' || !Number.isInteger(args.id) || args.id < 1 || args.id > 255) {
+            return no('bad_args', 'id');
+          }
           old = this.automations.find((a) => a.id === args.id);
           if (!old) return no('not_found', 'no such automation');
         }
@@ -1355,7 +1360,10 @@ export class MockHub {
     const bad = (code: ErrorCode, message: string) => ({ code, message });
     let name: string | null = null;
     if (a.name !== undefined) {
-      if (typeof a.name !== 'string' || [...a.name].length > 15 || a.name.trim() === '') return bad('bad_args', 'name');
+      // The hub's rule, not a looser one of our own: `nameProblem` mirrors
+      // core::app::valid_entity_name, and a mock that takes more than the hub does is
+      // how a bad name ships green.
+      if (typeof a.name !== 'string' || nameProblem(a.name) !== null) return bad('bad_args', 'name');
       name = a.name;
     }
     let enabled = true;

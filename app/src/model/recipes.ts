@@ -106,6 +106,9 @@ function anySwitchable(entities: Entity[]): { entity: Entity; sw: Attr }[] {
   return out;
 }
 
+// A recipe writes the name, so it has to be a name the hub takes: at most 15 characters
+// (core::app::valid_entity_name). The guard test in test/recipes.test.ts holds every
+// recipe to that, because the editor's maxLength does not catch a name set in code.
 /** Every recipe this home can run, best first. */
 export function recipesFor(home: HomeState): Recipe[] {
   const entities = home.entities;
@@ -173,7 +176,7 @@ export function recipesFor(home: HomeState): Recipe[] {
         // it goes off. This is the heater, and it is why a step carries its own wait.
         draft.trigger = condition(first.entity, first.sw, 'on');
         draft.actions = [step(first.entity, first.sw, 'off', 1800)];
-        draft.name = 'Off after 30 min';
+        draft.name = 'Off after 30m';
         return {
           draft,
           ask: all.length > 1 ? { slot: 0, candidates: all.map((x) => optionFor(x.entity, x.sw)) } : null,
@@ -193,7 +196,7 @@ export function recipesFor(home: HomeState): Recipe[] {
         draft.time = '23:00';
         draft.days = 'daily';
         draft.actions = all.slice(0, 8).map((x) => step(x.entity, x.sw, 'off'));
-        draft.name = 'All off at night';
+        draft.name = 'All off tonight';
         return { draft, ask: null };
       },
     });

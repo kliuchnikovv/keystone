@@ -18,6 +18,7 @@ import type {
 } from '../protocol/messages';
 import { attrLabel, formatValue } from './format';
 import { deviceTitle, primarySwitch } from './devices';
+import { nameProblem } from './names';
 import { sceneNameProblem } from './names';
 
 // ---- wording -----------------------------------------------------------------------
@@ -418,7 +419,14 @@ function stepArgs(a: ActionDraft, n: number, needsWait: boolean): Built {
 export function automationRequest(d: AutomationDraft): AutomationRequest {
   const args: Record<string, unknown> = {};
   if (d.id !== null) args.id = d.id;
-  if (d.name.trim() !== '') args.name = d.name.trim();
+  if (d.name.trim() !== '') {
+    // The hub's own rule (core::app::valid_entity_name, mirrored by nameProblem). The
+    // field caps the length, but a name can also come from a recipe or a paste, and a
+    // refusal from the hub says `bad_args` and names nothing.
+    const why = nameProblem(d.name.trim());
+    if (why) return { ok: false, error: `Name: ${why.charAt(0).toLowerCase()}${why.slice(1)}` };
+    args.name = d.name.trim();
+  }
   if (!d.enabled) args.enabled = false;
 
   if (d.kind === 'device') {

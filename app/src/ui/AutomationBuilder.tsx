@@ -458,14 +458,19 @@ export function AutomationBuilder({ entities, scenes, groups = [], hasLocation, 
           placeholder={suggestName(draft, groups) || 'what you call it'}
           maxLength={15}
         />
-        <ChipRow>
-          <Chip
-            label={draft.enabled ? 'On' : 'Off'}
-            a11y={draft.enabled ? 'Switch this automation off' : 'Switch this automation on'}
-            selected={draft.enabled}
-            onPress={() => setDraft((d) => ({ ...d, enabled: !d.enabled }))}
-          />
-        </ChipRow>
+        {draft.kind !== 'delay' && (
+          // A wait-only automation runs once, so the hub has no switch for it
+          // (automation.enable answers bad_args, and its card shows no switch either).
+          // Offering one here would let a person switch off something that still fires.
+          <ChipRow>
+            <Chip
+              label={draft.enabled ? 'On' : 'Off'}
+              a11y={draft.enabled ? 'Switch this automation off' : 'Switch this automation on'}
+              selected={draft.enabled}
+              onPress={() => setDraft((d) => ({ ...d, enabled: !d.enabled }))}
+            />
+          </ChipRow>
+        )}
       </View>
 
       <ErrorText text={error} />

@@ -345,86 +345,27 @@ class RuleEngine {
     std::uint8_t next = ids != nullptr ? ids->last() : id_counter_;
     if (ver == 3 && p[3] > next) next = p[3];
 
-    Rule loaded[MaxRules];
-    std::size_t off = kHeaderSize;
-    for (std::size_t i = 0; i < n; ++i) {
-      Rule& r = loaded[i];
-      r = Rule{};
-      if (ver != 3) {
-        const std::size_t esz = ver == 1 ? kEntryWireSizeV1 : kEntryWireSizeV2;
-        if (len < off + esz) return false;
-        const std::uint8_t* e = p + off;
-        r.trigger_entity = detail::get_u16_le(e);
-        r.trigger_attr = e[2];
-        if (e[3] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
-        r.op = static_cast<CmpOp>(e[3]);
-        r.match = nullptr;
-        if (!get_value(e + 4, r.operand)) return false;
-        Action a{};
-        a.entity = detail::get_u16_le(e + 10);
-        a.attr = e[12];
-        if (!get_value(e + 13, a.value)) return false;
-        r.actions.add(a);
-        if (ver == 2) {
-          r.window_start = detail::get_u16_le(e + 19);
-          r.window_end = detail::get_u16_le(e + 21);
-          if (!window_ok(r)) return false;
-          r.cooldown_s = detail::get_u16_le(e + 23);
-          if (e[25] > 1) return false;
-          r.has_cond = e[25] == 1;
-          r.cond_entity = detail::get_u16_le(e + 26);
-          r.cond_attr = e[28];
-          if (e[29] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
-          r.cond_op = static_cast<CmpOp>(e[29]);
-          if (r.has_cond && !get_value(e + 30, r.cond_operand)) return false;
-        }
-        // Everything a v1/v2 rule does not carry: it is on, it has no name of
-        // its own, and it gets the next free number.
-        r.enabled = true;
-        next = static_cast<std::uint8_t>(next + 1);
-        if (next == 0) next = 1;
-        r.id = next;
-        off += esz;
-        continue;
+    // Two passes, no staging array: sixteen Rules is 3 KB of stack, and `load` runs
+    // from the brain's 8 KB main task. The first pass parses every entry and throws it
+    // away — it answers only "is the whole blob good?", which is what all-or-nothing
+    // needs — and the second parses again, straight into the table.
+    {
+      Rule scratch;
+      std::size_t probe_off = kHeaderSize;
+      std::uint8_t probe_next = next;
+      for (std::size_t i = 0; i < n; ++i) {
+        if (!parse_entry(p, len, probe_off, ver, probe_next, scratch)) return false;
       }
-      if (len < off + kEntryFixedV3) return false;
-      const std::uint8_t* e = p + off;
-      r.trigger_entity = detail::get_u16_le(e);
-      r.trigger_attr = e[2];
-      if (e[3] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
-      r.op = static_cast<CmpOp>(e[3]);
-      r.match = nullptr;
-      if (!get_value(e + 4, r.operand)) return false;
-      r.window_start = detail::get_u16_le(e + 10);
-      r.window_end = detail::get_u16_le(e + 12);
-      if (!window_ok(r)) return false;
-      r.cooldown_s = detail::get_u16_le(e + 14);
-      if (e[16] > 1) return false;
-      r.has_cond = e[16] == 1;
-      r.cond_entity = detail::get_u16_le(e + 17);
-      r.cond_attr = e[19];
-      if (e[20] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
-      r.cond_op = static_cast<CmpOp>(e[20]);
-      if (r.has_cond && !get_value(e + 21, r.cond_operand)) return false;
-      r.id = e[27];
-      if (e[28] > 1) return false;
-      r.enabled = e[28] == 1;
-      std::memcpy(r.name, e + 29, kAutomationNameCap);
-      r.name[kAutomationNameCap - 1] = '\0';
-      const std::uint8_t cnt = e[60];
-      if (cnt > kMaxActions) return false;
-      if (len < off + kEntryFixedV3 + static_cast<std::size_t>(cnt) * kActionWireSize) return false;
-      for (std::uint8_t k = 0; k < cnt; ++k) {
-        Action a{};
-        if (!get_action(e + kEntryFixedV3 + static_cast<std::size_t>(k) * kActionWireSize, a)) return false;
-        r.actions.add(a);
-      }
-      if (r.id > next) next = r.id;
-      off += entry_size(r);
     }
+
     int w = 0;
     for (int i = 0; i < count_; ++i) if (rules_[i].match != nullptr) rules_[w++] = rules_[i];
-    for (std::size_t i = 0; i < n; ++i) rules_[w++] = loaded[i];
+    std::size_t off = kHeaderSize;
+    for (std::size_t i = 0; i < n; ++i) {
+      // Cannot fail: the first pass read the same bytes with the same rules.
+      if (!parse_entry(p, len, off, ver, next, rules_[w])) return false;
+      ++w;
+    }
     count_ = w;
     for (int i = 0; i < count_; ++i) fired_[i] = false;  // cool-downs restart
     id_counter_ = next;
@@ -434,6 +375,85 @@ class RuleEngine {
 
 
  private:
+  // One stored rule, from `p + off`, advancing `off` and raising `next` past any id it
+  // carries. False means the blob is bad from here on.
+  bool parse_entry(const std::uint8_t* p, std::size_t len, std::size_t& off, std::uint8_t ver,
+                   std::uint8_t& next, Rule& r) const noexcept {
+    r = Rule{};
+    if (ver != 3) {
+      const std::size_t esz = ver == 1 ? kEntryWireSizeV1 : kEntryWireSizeV2;
+      if (len < off + esz) return false;
+      const std::uint8_t* e = p + off;
+      r.trigger_entity = detail::get_u16_le(e);
+      r.trigger_attr = e[2];
+      if (e[3] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
+      r.op = static_cast<CmpOp>(e[3]);
+      r.match = nullptr;
+      if (!get_value(e + 4, r.operand)) return false;
+      Action a{};
+      a.entity = detail::get_u16_le(e + 10);
+      a.attr = e[12];
+      if (!get_value(e + 13, a.value)) return false;
+      r.actions.add(a);
+      if (ver == 2) {
+        r.window_start = detail::get_u16_le(e + 19);
+        r.window_end = detail::get_u16_le(e + 21);
+        if (!window_ok(r)) return false;
+        r.cooldown_s = detail::get_u16_le(e + 23);
+        if (e[25] > 1) return false;
+        r.has_cond = e[25] == 1;
+        r.cond_entity = detail::get_u16_le(e + 26);
+        r.cond_attr = e[28];
+        if (e[29] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
+        r.cond_op = static_cast<CmpOp>(e[29]);
+        if (r.has_cond && !get_value(e + 30, r.cond_operand)) return false;
+      }
+      // Everything a v1/v2 rule does not carry: it is on, it has no name of
+      // its own, and it gets the next free number.
+      r.enabled = true;
+      next = static_cast<std::uint8_t>(next + 1);
+      if (next == 0) next = 1;
+      r.id = next;
+      off += esz;
+      return true;
+    }
+    if (len < off + kEntryFixedV3) return false;
+    const std::uint8_t* e = p + off;
+    r.trigger_entity = detail::get_u16_le(e);
+    r.trigger_attr = e[2];
+    if (e[3] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
+    r.op = static_cast<CmpOp>(e[3]);
+    r.match = nullptr;
+    if (!get_value(e + 4, r.operand)) return false;
+    r.window_start = detail::get_u16_le(e + 10);
+    r.window_end = detail::get_u16_le(e + 12);
+    if (!window_ok(r)) return false;
+    r.cooldown_s = detail::get_u16_le(e + 14);
+    if (e[16] > 1) return false;
+    r.has_cond = e[16] == 1;
+    r.cond_entity = detail::get_u16_le(e + 17);
+    r.cond_attr = e[19];
+    if (e[20] > static_cast<std::uint8_t>(CmpOp::Ge)) return false;
+    r.cond_op = static_cast<CmpOp>(e[20]);
+    if (r.has_cond && !get_value(e + 21, r.cond_operand)) return false;
+    r.id = e[27];
+    if (e[28] > 1) return false;
+    r.enabled = e[28] == 1;
+    std::memcpy(r.name, e + 29, kAutomationNameCap);
+    r.name[kAutomationNameCap - 1] = '\0';
+    const std::uint8_t cnt = e[60];
+    if (cnt > kMaxActions) return false;
+    if (len < off + kEntryFixedV3 + static_cast<std::size_t>(cnt) * kActionWireSize) return false;
+    for (std::uint8_t k = 0; k < cnt; ++k) {
+      Action a{};
+      if (!get_action(e + kEntryFixedV3 + static_cast<std::size_t>(k) * kActionWireSize, a)) return false;
+      r.actions.add(a);
+    }
+    if (r.id > next) next = r.id;
+    off += entry_size(r);
+    return true;
+  }
+
   // A window is either absent or two different, resolvable time points.
   static bool window_ok(const Rule& r) noexcept {
     if (r.window_start == kNoWindow) return true;

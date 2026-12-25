@@ -614,7 +614,7 @@ describe('The recipes screen', () => {
     click('Save automation');
     await waitFor(() =>
       expect(onSubmit).toHaveBeenCalledWith('automation.add', {
-        name: 'All off at night',
+        name: 'All off tonight',
         time: '23:00',
         days: 'daily',
         then: [

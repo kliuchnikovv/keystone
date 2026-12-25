@@ -307,73 +307,92 @@ class ScheduleTable {
     std::uint8_t next = ids != nullptr ? ids->last() : id_counter_;
     if (ver == 3 && p[3] > next) next = p[3];
 
-    Schedule loaded[MaxSchedules];
+    // Two passes rather than a staging array: eight Schedules is 1.4 KB of stack, and
+    // `load` runs from the brain's 8 KB main task. The first pass only answers "is the
+    // whole blob good?" — which is what all-or-nothing needs — and nothing is touched
+    // until it says yes.
+    {
+      Schedule scratch;
+      std::size_t probe_off = kHeaderSize;
+      std::uint8_t probe_next = next;
+      for (std::size_t i = 0; i < n; ++i) {
+        if (!parse_entry(p, len, probe_off, ver, probe_next, scratch)) return false;
+      }
+    }
+
+    clear();
     std::size_t off = kHeaderSize;
     for (std::size_t i = 0; i < n; ++i) {
-      Schedule& s = loaded[i];
-      s = Schedule{};
-      if (ver != 3) {
-        const std::size_t entry = ver == 1 ? kEntryWireSizeV1 : kEntryWireSizeV2;
-        if (len < off + entry) return false;
-        const std::uint8_t* e = p + off;
-        const auto vt = static_cast<hubproto::ValueType>(e[3]);
-        if (hubproto::value_size(vt) == 0 || e[4] != hubproto::value_size(vt)) return false;
-        const std::uint16_t minute = detail::get_u16_le(e + 9);
-        if (!valid_point(minute) || (e[11] & kEveryDay) == 0) return false;
-        hubproto::Value v{};
-        v.type = vt;
-        v.len = e[4];
-        std::memcpy(v.raw, e + 5, 4);
-        s.active = true;
-        s.actions = one_action(detail::get_u16_le(e), e[2], v);
-        s.minute_of_day = minute;
-        s.weekdays = static_cast<std::uint8_t>(e[11] & kEveryDay);
-        s.last_fired_day = static_cast<std::int32_t>(detail::get_u32_le(e + 12));
-        if (ver == 2) {
-          s.once_day = static_cast<std::int32_t>(detail::get_u32_le(e + 16));
-          if (s.once_day < 0) return false;
-        }
-        s.enabled = true;
-        next = static_cast<std::uint8_t>(next + 1);
-        if (next == 0) next = 1;
-        s.id = next;
-        off += entry;
-        continue;
-      }
-      if (len < off + kEntryFixedV3) return false;
-      const std::uint8_t* e = p + off;
-      const std::uint16_t minute = detail::get_u16_le(e);
-      if (!valid_point(minute) || (e[2] & kEveryDay) == 0) return false;
-      s.active = true;
-      s.minute_of_day = minute;
-      s.weekdays = static_cast<std::uint8_t>(e[2] & kEveryDay);
-      s.last_fired_day = static_cast<std::int32_t>(detail::get_u32_le(e + 3));
-      s.once_day = static_cast<std::int32_t>(detail::get_u32_le(e + 7));
-      if (s.once_day < 0) return false;
-      s.id = e[11];
-      if (e[12] > 1) return false;
-      s.enabled = e[12] == 1;
-      std::memcpy(s.name, e + 13, kAutomationNameCap);
-      s.name[kAutomationNameCap - 1] = '\0';
-      const std::uint8_t cnt = e[44];
-      if (cnt == 0 || cnt > kMaxActions) return false;
-      if (len < off + kEntryFixedV3 + static_cast<std::size_t>(cnt) * kActionWireSize) return false;
-      for (std::uint8_t k = 0; k < cnt; ++k) {
-        Action a{};
-        if (!get_action(e + kEntryFixedV3 + static_cast<std::size_t>(k) * kActionWireSize, a)) return false;
-        s.actions.add(a);
-      }
-      if (s.id > next) next = s.id;
-      off += entry_size(s);
+      // Cannot fail: the first pass read the same bytes with the same rules.
+      if (!parse_entry(p, len, off, ver, next, items_[i])) return false;
     }
-    clear();
-    for (std::size_t i = 0; i < n; ++i) items_[i] = loaded[i];
     id_counter_ = next;
     if (ids != nullptr) ids->observe(next);
     return true;
   }
 
  private:
+  // One stored schedule, from `p + off`, advancing `off` and raising `next` past any id
+  // it carries. False means the blob is bad from here on.
+  bool parse_entry(const std::uint8_t* p, std::size_t len, std::size_t& off, std::uint8_t ver,
+                   std::uint8_t& next, Schedule& s) const noexcept {
+    s = Schedule{};
+    if (ver != 3) {
+      const std::size_t entry = ver == 1 ? kEntryWireSizeV1 : kEntryWireSizeV2;
+      if (len < off + entry) return false;
+      const std::uint8_t* e = p + off;
+      const auto vt = static_cast<hubproto::ValueType>(e[3]);
+      if (hubproto::value_size(vt) == 0 || e[4] != hubproto::value_size(vt)) return false;
+      const std::uint16_t minute = detail::get_u16_le(e + 9);
+      if (!valid_point(minute) || (e[11] & kEveryDay) == 0) return false;
+      hubproto::Value v{};
+      v.type = vt;
+      v.len = e[4];
+      std::memcpy(v.raw, e + 5, 4);
+      s.active = true;
+      s.actions = one_action(detail::get_u16_le(e), e[2], v);
+      s.minute_of_day = minute;
+      s.weekdays = static_cast<std::uint8_t>(e[11] & kEveryDay);
+      s.last_fired_day = static_cast<std::int32_t>(detail::get_u32_le(e + 12));
+      if (ver == 2) {
+        s.once_day = static_cast<std::int32_t>(detail::get_u32_le(e + 16));
+        if (s.once_day < 0) return false;
+      }
+      s.enabled = true;
+      next = static_cast<std::uint8_t>(next + 1);
+      if (next == 0) next = 1;
+      s.id = next;
+      off += entry;
+      return true;
+    }
+    if (len < off + kEntryFixedV3) return false;
+    const std::uint8_t* e = p + off;
+    const std::uint16_t minute = detail::get_u16_le(e);
+    if (!valid_point(minute) || (e[2] & kEveryDay) == 0) return false;
+    s.active = true;
+    s.minute_of_day = minute;
+    s.weekdays = static_cast<std::uint8_t>(e[2] & kEveryDay);
+    s.last_fired_day = static_cast<std::int32_t>(detail::get_u32_le(e + 3));
+    s.once_day = static_cast<std::int32_t>(detail::get_u32_le(e + 7));
+    if (s.once_day < 0) return false;
+    s.id = e[11];
+    if (e[12] > 1) return false;
+    s.enabled = e[12] == 1;
+    std::memcpy(s.name, e + 13, kAutomationNameCap);
+    s.name[kAutomationNameCap - 1] = '\0';
+    const std::uint8_t cnt = e[44];
+    if (cnt == 0 || cnt > kMaxActions) return false;
+    if (len < off + kEntryFixedV3 + static_cast<std::size_t>(cnt) * kActionWireSize) return false;
+    for (std::uint8_t k = 0; k < cnt; ++k) {
+      Action a{};
+      if (!get_action(e + kEntryFixedV3 + static_cast<std::size_t>(k) * kActionWireSize, a)) return false;
+      s.actions.add(a);
+    }
+    if (s.id > next) next = s.id;
+    off += entry_size(s);
+    return true;
+  }
+
   std::uint8_t next_id() noexcept {
     id_counter_ = static_cast<std::uint8_t>(id_counter_ + 1);
     if (id_counter_ == 0) id_counter_ = 1;

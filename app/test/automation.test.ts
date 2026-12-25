@@ -700,3 +700,28 @@ describe('the unified automation draft, the other way round', () => {
     expect(Object.keys(r.value.args).sort()).toEqual(['then', 'when']);
   });
 });
+
+describe('the name the person types', () => {
+  it('is checked here, with the hub\'s own rule, not only by the hub', () => {
+    // The field caps the length, but a name can also arrive from a recipe or a paste,
+    // and the hub's rule is more than a length. A refusal from the hub reads
+    // "bad_args" and names nothing; this one names the field.
+    const d: AutomationDraft = {
+      ...emptyAutomationDraft('timeOfDay'), time: '22:00', days: 'daily',
+      actions: [{ option: opt('lamp · Power'), value: 'off', scene: null, after: 0 }],
+    };
+    for (const bad of ['My plug!', ':30', '123', '\u{1F600}'.repeat(8)]) {
+      const r = automationRequest({ ...d, name: bad });
+      expect(r.ok, `"${bad}" should be refused`).toBe(false);
+      if (!r.ok) expect(r.error).toMatch(/^Name: /);
+    }
+    const good = automationRequest({ ...d, name: 'Hall light' });
+    expect(good.ok).toBe(true);
+    if (good.ok) expect(good.value.args.name).toBe('Hall light');
+    // Spaces at the edges are trimmed rather than refused: the hub would take the
+    // trimmed name, and nagging about a stray space is not worth a person's time.
+    const padded = automationRequest({ ...d, name: '  Hall light  ' });
+    expect(padded.ok).toBe(true);
+    if (padded.ok) expect(padded.value.args.name).toBe('Hall light');
+  });
+});

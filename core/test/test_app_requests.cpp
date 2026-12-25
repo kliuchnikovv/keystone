@@ -1965,15 +1965,32 @@ TEST_CASE("automation.enable switches a rule or a schedule off; a timer has no s
   const auto rule = h.auto_add(R"({"when":{"entity":258,"attr":80,"op":"any"},
                                    "then":[{"entity":257,"attr":1,"value":true}]})");
   REQUIRE(rule.ok);
-  CHECK(h.auto_enable("{\"id\":" + std::to_string(rule.index) + ",\"enabled\":false}").ok);
+  CHECK(h.auto_enable("{\"id\":" + std::to_string(rule.index) + ",\"on\":false}").ok);
   CHECK_FALSE(h.rules.find_by_id(static_cast<std::uint8_t>(rule.index))->enabled);
-  CHECK(h.auto_enable("{\"id\":" + std::to_string(rule.index) + ",\"enabled\":true}").ok);
+  CHECK(h.auto_enable("{\"id\":" + std::to_string(rule.index) + ",\"on\":true}").ok);
   CHECK(h.rules.find_by_id(static_cast<std::uint8_t>(rule.index))->enabled);
 
   const auto timer = h.auto_add(R"({"then":[{"entity":256,"action":"off","after":600}]})");
   REQUIRE(timer.ok);
-  CHECK(h.auto_enable("{\"id\":" + std::to_string(timer.index) + ",\"enabled\":false}").err == Err::BadArgs);
-  CHECK(h.auto_enable(R"({"id":200,"enabled":false})").err == Err::NotFound);
+  CHECK(h.auto_enable("{\"id\":" + std::to_string(timer.index) + ",\"on\":false}").err == Err::BadArgs);
+  CHECK(h.auto_enable(R"({"id":200,"on":false})").err == Err::NotFound);
+}
+
+TEST_CASE("automation.enable reads the word the clients send") {
+  // The app, the console, hub-check and the protocol document all say `on`; a hub that
+  // reads something else answers bad_args to every switch, and nothing in the suites
+  // notices, because the test was written from the hub's own side.
+  Home h;
+  const auto rule = h.auto_add(R"({"when":{"entity":258,"attr":80,"op":"any"},
+                                   "then":[{"entity":257,"attr":1,"value":true}]})");
+  REQUIRE(rule.ok);
+  const auto id = std::to_string(rule.index);
+  CHECK(h.auto_enable("{\"id\":" + id + ",\"on\":false}").ok);
+  CHECK_FALSE(h.rules.find_by_id(static_cast<std::uint8_t>(rule.index))->enabled);
+  CHECK(h.auto_enable("{\"id\":" + id + ",\"on\":true}").ok);
+  CHECK(h.rules.find_by_id(static_cast<std::uint8_t>(rule.index))->enabled);
+  // Saying nothing at all is still an error, and it names the word the client should send.
+  CHECK(h.auto_enable("{\"id\":" + id + "}").err == Err::BadArgs);
 }
 
 TEST_CASE("automation.del by id removes that one, and the others keep their ids") {
@@ -2024,7 +2041,7 @@ TEST_CASE("turning an automation off takes away the steps it was still waiting o
   REQUIRE(h.timers.arm(id, false, "Heater", later, 5000, 1000000) >= 0);
   CHECK(h.timers.active_count() == 1);
 
-  CHECK(h.auto_enable("{\"id\":" + std::to_string(o.index) + ",\"enabled\":false}").ok);
+  CHECK(h.auto_enable("{\"id\":" + std::to_string(o.index) + ",\"on\":false}").ok);
   CHECK(h.timers.active_count() == 0);  // the switch stops what was in flight too
 }
 
