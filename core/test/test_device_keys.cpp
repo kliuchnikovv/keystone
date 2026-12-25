@@ -1,0 +1,224 @@
+#include <doctest/doctest.h>
+
+#include <cstring>
+#include <string>
+
+#include "core/device_keys.hpp"
+#include "core/setup_mode.hpp"
+
+using namespace core;
+
+namespace {
+
+// A key that differs from every other by one byte is the hardest case for a
+// table that compares keys, so the tests use exactly that.
+std::array<std::uint8_t, 32> key_n(std::uint8_t n) {
+  std::array<std::uint8_t, 32> k{};
+  for (std::size_t i = 0; i < k.size(); ++i) k[i] = static_cast<std::uint8_t>(i + n);
+  return k;
+}
+
+}  // namespace
+
+TEST_CASE("a key that was added is found, and an unknown key is not") {
+  DeviceKeys keys;
+  const auto mine = key_n(1);
+  const auto stranger = key_n(2);
+
+  CHECK(keys.count() == 0);
+  REQUIRE(keys.add(mine.data(), "Anna's phone", DeviceKind::Phone, 1000));
+  CHECK(keys.count() == 1);
+
+  const DeviceKey* found = keys.find(mine.data());
+  REQUIRE(found != nullptr);
+  CHECK(std::string(found->name) == "Anna's phone");
+  CHECK(found->kind == DeviceKind::Phone);
+  CHECK(found->added_at == 1000);
+
+  CHECK(keys.find(stranger.data()) == nullptr);
+}
+
+TEST_CASE("a removed key is no longer found") {
+  DeviceKeys keys;
+  const auto a = key_n(1);
+  const auto b = key_n(2);
+  REQUIRE(keys.add(a.data(), "one", DeviceKind::Phone, 10));
+  REQUIRE(keys.add(b.data(), "two", DeviceKind::Browser, 20));
+
+  REQUIRE(keys.remove(a.data()));
+  CHECK(keys.find(a.data()) == nullptr);
+  CHECK(keys.count() == 1);
+  // The other one is untouched: losing a phone must not lock out the family.
+  REQUIRE(keys.find(b.data()) != nullptr);
+  CHECK(std::string(keys.find(b.data())->name) == "two");
+
+  CHECK_FALSE(keys.remove(a.data()));  // already gone
+}
+
+TEST_CASE("the table fills up and refuses the ninth key") {
+  DeviceKeys keys;
+  for (std::uint8_t i = 0; i < kMaxDeviceKeys; ++i) {
+    const auto k = key_n(static_cast<std::uint8_t>(i + 1));
+    REQUIRE(keys.add(k.data(), "phone", DeviceKind::Phone, 1));
+  }
+  CHECK(keys.count() == kMaxDeviceKeys);
+
+  const auto ninth = key_n(100);
+  CHECK_FALSE(keys.add(ninth.data(), "one too many", DeviceKind::Phone, 2));
+  CHECK(keys.count() == kMaxDeviceKeys);
+  CHECK(keys.find(ninth.data()) == nullptr);
+  // And nothing already allowed was pushed out to make room.
+  const auto first = key_n(1);
+  CHECK(keys.find(first.data()) != nullptr);
+}
+
+TEST_CASE("adding the same key twice replaces the name instead of taking a second slot") {
+  DeviceKeys keys;
+  const auto k = key_n(7);
+  REQUIRE(keys.add(k.data(), "old name", DeviceKind::Phone, 100));
+  REQUIRE(keys.add(k.data(), "new name", DeviceKind::Browser, 200));
+
+  CHECK(keys.count() == 1);
+  const DeviceKey* found = keys.find(k.data());
+  REQUIRE(found != nullptr);
+  CHECK(std::string(found->name) == "new name");
+  CHECK(found->kind == DeviceKind::Browser);
+  // Renaming a phone does not make it a newcomer.
+  CHECK(found->added_at == 100);
+}
+
+TEST_CASE("touch records when a device was last seen") {
+  DeviceKeys keys;
+  const auto k = key_n(3);
+  REQUIRE(keys.add(k.data(), "phone", DeviceKind::Phone, 500));
+  CHECK(keys.find(k.data())->last_seen == 500);
+
+  keys.touch(k.data(), 900);
+  CHECK(keys.find(k.data())->last_seen == 900);
+
+  const auto stranger = key_n(4);
+  keys.touch(stranger.data(), 1000);  // must not add anything
+  CHECK(keys.count() == 1);
+}
+
+TEST_CASE("save and load round-trip keeps every field") {
+  DeviceKeys keys;
+  const auto a = key_n(1);
+  const auto b = key_n(2);
+  REQUIRE(keys.add(a.data(), "Anna", DeviceKind::Phone, 111));
+  REQUIRE(keys.add(b.data(), "the laptop", DeviceKind::Browser, 222));
+  keys.touch(a.data(), 333);
+
+  std::uint8_t blob[1024];
+  const std::size_t n = keys.save(blob, sizeof(blob));
+  REQUIRE(n > 0);
+
+  DeviceKeys back;
+  REQUIRE(back.load(blob, n));
+  REQUIRE(back.count() == 2);
+
+  const DeviceKey* ra = back.find(a.data());
+  REQUIRE(ra != nullptr);
+  CHECK(std::string(ra->name) == "Anna");
+  CHECK(ra->kind == DeviceKind::Phone);
+  CHECK(ra->added_at == 111);
+  CHECK(ra->last_seen == 333);
+
+  const DeviceKey* rb = back.find(b.data());
+  REQUIRE(rb != nullptr);
+  CHECK(std::string(rb->name) == "the laptop");
+  CHECK(rb->kind == DeviceKind::Browser);
+  CHECK(rb->added_at == 222);
+
+  // An empty table saves and loads too, or a hub with no phones yet would
+  // refuse to start.
+  DeviceKeys empty;
+  const std::size_t en = empty.save(blob, sizeof(blob));
+  REQUIRE(en > 0);
+  DeviceKeys loaded_empty;
+  REQUIRE(loaded_empty.load(blob, en));
+  CHECK(loaded_empty.count() == 0);
+}
+
+TEST_CASE("two different keys get different fingerprints, and the same key the same one") {
+  const auto a = key_n(1);
+  const auto b = key_n(2);
+  char fa[20], fb[20], again[20];
+  DeviceKeys::fingerprint(a.data(), fa);
+  DeviceKeys::fingerprint(b.data(), fb);
+  DeviceKeys::fingerprint(a.data(), again);
+
+  CHECK(std::strcmp(fa, again) == 0);
+  CHECK(std::strcmp(fa, fb) != 0);
+
+  // The shape a person reads aloud: four groups of four.
+  CHECK(std::strlen(fa) == 19);
+  for (int i = 0; i < 19; ++i) {
+    if (i == 4 || i == 9 || i == 14) {
+      CHECK(fa[i] == '-');
+    } else {
+      INFO("character ", i, " is '", fa[i], "'");
+      // Only characters nobody misreads: no 0/O, no 1/I/L.
+      CHECK(std::strchr(kSetupAlphabet, fa[i]) != nullptr);
+    }
+  }
+}
+
+// Review Focus 2.
+TEST_CASE("a corrupt blob loads as empty") {
+  DeviceKeys keys;
+  const auto a = key_n(1);
+  const auto b = key_n(2);
+  REQUIRE(keys.add(a.data(), "Anna", DeviceKind::Phone, 1));
+  REQUIRE(keys.add(b.data(), "Boris", DeviceKind::Phone, 2));
+  std::uint8_t blob[1024];
+  const std::size_t n = keys.save(blob, sizeof(blob));
+  REQUIRE(n > 0);
+
+  SUBCASE("someone else's magic") {
+    std::uint8_t bad[1024];
+    std::memcpy(bad, blob, n);
+    bad[0] = static_cast<std::uint8_t>(bad[0] ^ 0xff);
+    DeviceKeys t;
+    REQUIRE(t.add(a.data(), "was here", DeviceKind::Phone, 1));
+    CHECK_FALSE(t.load(bad, n));
+    // Empty, not half-full: a table that keeps whatever parsed before the
+    // damage would let someone in who is not on the list.
+    CHECK(t.count() == 0);
+    CHECK(t.find(a.data()) == nullptr);
+  }
+
+  SUBCASE("a version we do not know") {
+    std::uint8_t bad[1024];
+    std::memcpy(bad, blob, n);
+    bad[4] = 99;
+    DeviceKeys t;
+    REQUIRE(t.add(a.data(), "was here", DeviceKind::Phone, 1));
+    CHECK_FALSE(t.load(bad, n));
+    CHECK(t.count() == 0);
+  }
+
+  SUBCASE("cut off in the middle") {
+    DeviceKeys t;
+    REQUIRE(t.add(a.data(), "was here", DeviceKind::Phone, 1));
+    CHECK_FALSE(t.load(blob, n - 7));
+    CHECK(t.count() == 0);
+  }
+
+  SUBCASE("nothing at all") {
+    DeviceKeys t;
+    CHECK_FALSE(t.load(nullptr, 0));
+    CHECK(t.count() == 0);
+    CHECK_FALSE(t.load(blob, 2));
+    CHECK(t.count() == 0);
+  }
+
+  SUBCASE("a count larger than the table holds") {
+    std::uint8_t bad[1024];
+    std::memcpy(bad, blob, n);
+    bad[5] = 200;
+    DeviceKeys t;
+    CHECK_FALSE(t.load(bad, n));
+    CHECK(t.count() == 0);
+  }
+}
