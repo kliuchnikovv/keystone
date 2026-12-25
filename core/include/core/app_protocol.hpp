@@ -11,6 +11,7 @@
 
 #include "core/button_map.hpp"
 #include "core/event_log.hpp"
+#include "core/device_keys.hpp"
 #include "core/json.hpp"
 #include "core/presence.hpp"
 #include "core/rule_engine.hpp"
@@ -1097,6 +1098,30 @@ inline void write_timer(JsonWriter& w, const TimerView& t) noexcept {
   w.kv("left_s", t.left_s).end_object();
 }
 
+// ---- devices: who may control this home -------------------------------------------
+//
+// The public key itself never leaves the hub: every client would then hold
+// every other device's key, and the fingerprint is all a person needs in order
+// to tell one phone from another.
+//
+// There is deliberately no "this is you" flag. A snapshot is encoded once and
+// broadcast to every client, so no single value of such a flag could be right
+// for all of them, and re-encoding the whole snapshot per client — on every
+// rename, rule and schedule — would cost the hub real time for something the
+// app already knows: it holds its own key, and its own fingerprint is the same
+// function of it. The app matches the list against that.
+
+inline void write_device(JsonWriter& w, const DeviceKey& d) noexcept {
+  char fp[20];
+  DeviceKeys::fingerprint(d.pub, fp);
+  w.begin_object()
+      .kv("name", d.name)
+      .kv("fingerprint", fp)
+      .kv("kind", d.kind == DeviceKind::Browser ? "browser" : "phone")
+      .kv("last_seen", static_cast<std::int64_t>(d.last_seen))
+      .end_object();
+}
+
 // ---- snapshot, chunked to fit a frame --------------------------------------------
 
 // The snapshot can exceed one frame with many entities, so it is sent as parts:
@@ -1105,8 +1130,8 @@ inline void write_timer(JsonWriter& w, const TimerView& t) noexcept {
 // part with "last":true completes it. A Source provides, per section, a count and
 // a writer for item i (the brain adapts its registry, rules, … to this):
 //   size_t count(Section) ; void write(Section, size_t i, JsonWriter&)
-enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes, Buttons, Groups };
-inline constexpr int kSections = 8;
+enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes, Buttons, Groups, Devices };
+inline constexpr int kSections = 9;
 
 inline const char* section_key(Section s) noexcept {
   switch (s) {
@@ -1118,6 +1143,7 @@ inline const char* section_key(Section s) noexcept {
     case Section::Scenes: return "scenes";
     case Section::Buttons: return "buttons";
     case Section::Groups: return "groups";
+    case Section::Devices: return "devices";
   }
   return "";
 }

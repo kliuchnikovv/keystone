@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "esp_err.h"
 #include "esp_http_server.h"
@@ -78,7 +79,8 @@ std::uint32_t g_gen = 0;
 // The hub's channel identity and the list of devices allowed to use it.
 core::crypto::X25519Key g_id_priv{}, g_id_pub{};
 bool g_have_identity = false;
-const core::DeviceKeys* g_allowed = nullptr;
+core::DeviceKeys* g_allowed = nullptr;
+bool g_enrolled = false;
 bool g_legacy_ok = false;
 
 // An IK responder spends four X25519 operations — about 700 ms on this chip
@@ -569,7 +571,10 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
 bool legacy_text_allowed() {
   Guard g;
   if (g_legacy_ok) return true;
-  return g_allowed == nullptr || g_allowed->count() == 0;
+  // NOT "the list is empty": a damaged list reads as empty, and so does a list
+  // whose last device was revoked. Either of those falling back to the token
+  // would undo the revoking, which is the whole point of the list.
+  return !g_enrolled;
 }
 
 // Message 1 of the handshake. Everything expensive happens outside the lock:
@@ -760,7 +765,7 @@ void set_identity(const core::crypto::X25519Key& priv, const core::crypto::X2551
   g_have_identity = true;
 }
 
-void set_allowed(const core::DeviceKeys* keys) {
+void set_allowed(core::DeviceKeys* keys) {
   if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
   Guard g;
   g_allowed = keys;
@@ -770,6 +775,76 @@ void set_legacy_token_allowed(bool on) {
   if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
   Guard g;
   g_legacy_ok = on;
+}
+
+void set_enrolled(bool ever) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  g_enrolled = ever;
+}
+
+bool allow_device(const std::uint8_t pub[32], const char* name, core::DeviceKind kind,
+                  std::uint32_t now_s) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  if (g_allowed == nullptr) return false;
+  if (!g_allowed->add(pub, name, kind, now_s)) return false;
+  g_enrolled = true;
+  return true;
+}
+
+bool revoke_device(const std::uint8_t pub[32]) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  std::vector<int> drop;
+  bool removed = false;
+  {
+    Guard g;
+    if (g_allowed == nullptr) return false;
+    removed = g_allowed->remove(pub);
+    if (removed) {
+      for (auto& c : g_clients) {
+        if (c.fd >= 0 && c.sealed && std::memcmp(c.peer_pub, pub, 32) == 0) drop.push_back(c.fd);
+      }
+    }
+  }
+  // Outside the lock: closing a session calls back into the server, and the
+  // close handler takes this mutex.
+  for (const int fd : drop) {
+    ESP_LOGW(kTag, "fd=%d: its device was revoked, closing", fd);
+    if (g_server != nullptr) httpd_sess_trigger_close(g_server, fd);
+  }
+  return removed;
+}
+
+std::size_t save_devices(std::uint8_t* out, std::size_t cap) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  return g_allowed != nullptr ? g_allowed->save(out, cap) : 0;
+}
+
+std::size_t device_count() {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  return g_allowed != nullptr ? g_allowed->count() : 0;
+}
+
+bool device_at(std::size_t i, core::DeviceKey& out) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  if (g_allowed == nullptr) return false;
+  const core::DeviceKey* d = g_allowed->at(i);
+  if (d == nullptr) return false;
+  out = *d;
+  return true;
+}
+
+bool device_of(int fd, std::uint8_t out[32]) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  const Client* c = find_locked(fd);
+  if (c == nullptr || !c->sealed) return false;
+  std::memcpy(out, c->peer_pub, 32);
+  return true;
 }
 
 bool start(const char* token, HubInfoFn info, bool force_plain) {

@@ -4118,6 +4118,7 @@ int cmd_ota(int argc, char** argv) {
 int cmd_webtoken(int argc, char** argv);  // defined with the app glue, below
 int cmd_devices(int argc, char** argv);   // defined with the app glue, below
 void persist_device_keys();              // defined with the app glue, below
+bool restore_device_keys();              // defined with the app glue, below
 int cmd_setup(int argc, char** argv);
 int cmd_webplain(int argc, char** argv);
 int cmd_relay(int argc, char** argv);
@@ -4475,6 +4476,7 @@ struct AppSource {
       case core::app::Section::Scenes: return n_scenes;
       case core::app::Section::Buttons: return n_buttons;
       case core::app::Section::Groups: return n_groups;
+      case core::app::Section::Devices: return appsrv::device_count();
     }
     return 0;
   }
@@ -4516,6 +4518,11 @@ struct AppSource {
       case core::app::Section::Groups:
         core::app::write_group(w, *g_groups->get(group_slots[i]));
         break;
+      case core::app::Section::Devices: {
+        core::DeviceKey d{};
+        if (appsrv::device_at(i, d)) core::app::write_device(w, d);
+        break;
+      }
     }
   }
 
@@ -4589,6 +4596,17 @@ struct AppSource {
       mix(&tm->entity_id, sizeof(tm->entity_id));
       mix(&tm->attr_id, 1);
       mix(tm->value.raw, 4);
+    }
+    // Who is allowed in. Without this a device added or revoked would be in
+    // the hub's list and in nobody's app until some unrelated change happened
+    // to move the fingerprint — the same trap the group icon fell into.
+    // `last_seen` is deliberately left out: it moves constantly and would
+    // re-send the whole snapshot for nothing.
+    core::DeviceKey dk{};
+    for (std::size_t i = 0; appsrv::device_at(i, dk); ++i) {
+      mix(dk.pub, sizeof(dk.pub));
+      mix(dk.name, std::strlen(dk.name));
+      mix(&dk.kind, 1);
     }
     return h;
   }
@@ -4860,7 +4878,8 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
           // The phone that sets the hub up is its first allowed device, saved
           // before the network changes: the reply goes out over the old link,
           // and the phone comes back on the new one expecting to be known.
-          if (g_devices.add(dev_key, "setup", core::DeviceKind::Phone, static_cast<std::uint32_t>(now / 1000))) {
+          if (appsrv::allow_device(dev_key, "setup", core::DeviceKind::Phone,
+                                   static_cast<std::uint32_t>(now / 1000))) {
             persist_device_keys();
             char fp[20];
             core::DeviceKeys::fingerprint(dev_key, fp);
@@ -5247,6 +5266,32 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
       xSemaphoreGive(g_btn_mu);
       for (std::size_t i = 0; i < n; ++i) send_bind_group(bus, rebind[i], gid, true);
     }
+  } else if (!std::strcmp(op, "device.revoke")) {
+    char want[24] = {};
+    o = core::app::device_revoke_parse(reader, m.args, want, sizeof(want));
+    if (o.ok) {
+      core::DeviceKey d{};
+      bool done = false;
+      for (std::size_t i = 0; !done && appsrv::device_at(i, d); ++i) {
+        char fp[20];
+        core::DeviceKeys::fingerprint(d.pub, fp);
+        if (std::strcmp(fp, want) != 0) continue;
+        // The server removes the key and closes that device's sockets as one
+        // step, under the lock the handshake reads. A phone revoking itself is
+        // allowed and ordinary — the person is handing it on — and the socket
+        // this reply goes out on is one of the ones that closes.
+        if (appsrv::revoke_device(d.pub)) {
+          persist_device_keys();
+          ESP_LOGW(kTag, "app: device %s (%s) revoked", d.name, fp);
+          done = true;
+        }
+      }
+      if (!done) o = Outcome::fail(Err::NotFound, "no such device");
+    }
+  } else if (!std::strcmp(op, "device.list")) {
+    // Nothing to do: the list is a snapshot section, and the reply below makes
+    // the client re-read it. Here so that an app can ask without guessing.
+    o = Outcome::done();
   } else if (!std::strcmp(op, "group.del")) {
     o = core::app::group_del(*g_groups, reader, m.args, [&](std::uint8_t id) {
       if (g_buttons == nullptr || g_btn_mu == nullptr) return false;
@@ -5678,32 +5723,41 @@ core::DeviceKeys g_devices;
 
 void persist_device_keys() {
   std::uint8_t blob[core::DeviceKeys::kMaxBlob];
-  const std::size_t n = g_devices.save(blob, sizeof(blob));
+  // Read under the server's lock: the server task walks this table on every
+  // handshake, and a save that races a remove reads a half-shifted array.
+  const std::size_t n = appsrv::save_devices(blob, sizeof(blob));
+  if (n == 0) return;
   nvs_handle_t h;
   if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return;
-  if (n > 0) nvs_set_blob(h, kDevKeysKey, blob, n);
-  else nvs_erase_key(h, kDevKeysKey);
+  // An empty table is still written, never erased. The presence of this blob
+  // is what says "this hub has had devices": erasing it when the last one is
+  // revoked would make the hub look factory-fresh and re-open the clear-text
+  // path to anyone holding the token.
+  nvs_set_blob(h, kDevKeysKey, blob, n);
   nvs_commit(h);
   nvs_close(h);
 }
 
-void restore_device_keys() {
+// Returns whether this hub has ever had a device enrolled — which is not the
+// same as whether any is allowed now.
+bool restore_device_keys() {
   nvs_handle_t h;
-  if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return;
+  if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return false;
   std::uint8_t blob[core::DeviceKeys::kMaxBlob];
   std::size_t sz = sizeof(blob);
   const bool have = nvs_get_blob(h, kDevKeysKey, blob, &sz) == ESP_OK;
   nvs_close(h);
-  if (!have) return;
+  if (!have) return false;
   if (!g_devices.load(blob, sz)) {
     // The table is empty after a failed load, by design. Say so loudly: the
     // hub has just locked every phone out, and the person needs to know why
     // rather than discover it at the door.
-    ESP_LOGE(kTag, "the list of allowed devices is damaged — NO device can connect until one is "
-                   "enrolled again through setup");
+    ESP_LOGE(kTag, "the list of allowed devices is damaged — NO device can connect; the hub will "
+                   "not fall back to the token, so recovery is `devices legacy on` on this console");
   } else {
     ESP_LOGI(kTag, "%u device(s) allowed to connect", static_cast<unsigned>(g_devices.count()));
   }
+  return true;  // a blob existed: this hub has had devices, damaged list or not
 }
 
 // The hub's channel identity: made once, on the first boot that needs it, and
@@ -5957,23 +6011,20 @@ int cmd_devices(int argc, char** argv) {
       printf("usage: devices revoke <fingerprint|name>\n");
       return 1;
     }
-    for (std::size_t i = 0; i < g_devices.count(); ++i) {
-      const core::DeviceKey* d = g_devices.at(i);
+    core::DeviceKey d{};
+    for (std::size_t i = 0; appsrv::device_at(i, d); ++i) {
       char fp[20];
-      core::DeviceKeys::fingerprint(d->pub, fp);
-      if (std::strcmp(fp, argv[2]) == 0 || std::strcmp(d->name, argv[2]) == 0) {
-        char name[core::kMaxDeviceNameBytes + 1];
-        std::snprintf(name, sizeof(name), "%s", d->name);
-        std::uint8_t key[32];
-        std::memcpy(key, d->pub, sizeof(key));
-        g_devices.remove(key);
-        persist_device_keys();
-        // A revoked phone that is connected right now keeps its channel until
-        // it sends its next frame, where the list is read again.
-        printf("%s (%s) can no longer connect\n", name, fp);
-        ESP_LOGW(kTag, "device %s (%s) revoked", name, fp);
-        return 0;
+      core::DeviceKeys::fingerprint(d.pub, fp);
+      if (std::strcmp(fp, argv[2]) != 0 && std::strcmp(d.name, argv[2]) != 0) continue;
+      // The server closes that device's live sockets as it removes the key.
+      if (!appsrv::revoke_device(d.pub)) {
+        printf("could not revoke '%s'\n", argv[2]);
+        return 1;
       }
+      persist_device_keys();
+      printf("%s (%s) can no longer connect\n", d.name, fp);
+      ESP_LOGW(kTag, "device %s (%s) revoked", d.name, fp);
+      return 0;
     }
     printf("no device called '%s'\n", argv[2]);
     return 1;
@@ -5986,21 +6037,21 @@ int cmd_devices(int argc, char** argv) {
 
   if (g_hub_key_hex[0] == '\0') printf("this hub has no channel key yet\n");
   else printf("hub key: %s\n", g_hub_key_hex);
-  if (g_devices.count() == 0) {
-    printf("no device is allowed yet — the first one comes in through setup\n");
+  if (appsrv::device_count() == 0) {
+    printf("no device is allowed\n");
     return 0;
   }
   const std::uint32_t now = static_cast<std::uint32_t>(esp_timer_get_time() / 1000000);
-  for (std::size_t i = 0; i < g_devices.count(); ++i) {
-    const core::DeviceKey* d = g_devices.at(i);
+  core::DeviceKey d{};
+  for (std::size_t i = 0; appsrv::device_at(i, d); ++i) {
     char fp[20];
-    core::DeviceKeys::fingerprint(d->pub, fp);
-    const char* kind = d->kind == core::DeviceKind::Browser ? "browser" : "phone";
-    if (d->last_seen == 0) {
-      printf("  %-15s %s  %-7s  never seen\n", d->name, fp, kind);
+    core::DeviceKeys::fingerprint(d.pub, fp);
+    const char* kind = d.kind == core::DeviceKind::Browser ? "browser" : "phone";
+    if (d.last_seen == 0) {
+      printf("  %-15s %s  %-7s  never seen\n", d.name, fp, kind);
     } else {
-      printf("  %-15s %s  %-7s  seen %us ago\n", d->name, fp, kind,
-             static_cast<unsigned>(now > d->last_seen ? now - d->last_seen : 0));
+      printf("  %-15s %s  %-7s  seen %us ago\n", d.name, fp, kind,
+             static_cast<unsigned>(now > d.last_seen ? now - d.last_seen : 0));
     }
   }
   return 0;
@@ -6812,8 +6863,9 @@ extern "C" void app_main(void) {
       appsrv::set_identity(priv, pub);
       ble_setup::set_hub_key(g_hub_key_hex);
     }
-    restore_device_keys();
+    const bool enrolled = restore_device_keys();
     appsrv::set_allowed(&g_devices);
+    appsrv::set_enrolled(enrolled);
   }
   {
     char tok[core::app::kMaxToken + 1] = {};

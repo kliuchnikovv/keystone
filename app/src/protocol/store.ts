@@ -1,7 +1,7 @@
 // What the client knows about the home, and the pure function that updates it from
 // hub messages. Immutable: every change returns a new object (cheap structural
 // sharing), so it plugs straight into React's useSyncExternalStore.
-import type { Button, Chip, DeviceOtaSession, Entity, Group, HubInfo, MatterEvent, Rule, Scene, Schedule, ServerMessage, Timer } from './messages';
+import type { AllowedDevice, Button, Chip, DeviceOtaSession, Entity, Group, HubInfo, MatterEvent, Rule, Scene, Schedule, ServerMessage, Timer } from './messages';
 
 export type ConnectionStatus =
   | 'idle' // not started
@@ -31,6 +31,8 @@ export interface HomeState {
   scenes: Scene[];
   groups: Group[];
   buttons: Button[];
+  /** Who is allowed to control this home. */
+  allowedDevices: AllowedDevice[];
   deviceOta: Record<number, DeviceOtaSession>;
   matter: MatterEvent | null;
 }
@@ -49,6 +51,7 @@ export const initialState: HomeState = {
   scenes: [],
   groups: [],
   buttons: [],
+  allowedDevices: [],
   deviceOta: {},
   matter: null,
 };
@@ -113,6 +116,7 @@ export function reduce(s: HomeState, m: ServerMessage): HomeState {
         scenes: [...base.scenes, ...(m.scenes ?? [])],
         groups: [...base.groups, ...(m.groups ?? [])],
         buttons: [...base.buttons, ...(m.buttons ?? []).map(withoutZeroBinding)],
+        allowedDevices: [...base.allowedDevices, ...(m.devices ?? [])],
       };
       return (m.last ?? true) ? { ...next, status: 'ready', error: null } : next;
     }

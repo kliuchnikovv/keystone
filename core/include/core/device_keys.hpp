@@ -20,7 +20,7 @@
 #include <cstring>
 
 #include "core/endian.hpp"
-#include "core/matter_identity.hpp"
+#include "core/utf8_name.hpp"
 #include "core/setup_mode.hpp"
 #include "core/sha256.hpp"
 
@@ -59,7 +59,7 @@ class DeviceKeys {
     }
     // Cut a long name at a character boundary, never inside a UTF-8 sequence:
     // the name is the person's own words and travels back to them in the app.
-    matter::node_label_for(name, slot->name, sizeof(slot->name));
+    copy_utf8_truncated(name, slot->name, sizeof(slot->name));
     slot->kind = kind;
     return true;
   }

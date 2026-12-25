@@ -228,7 +228,23 @@ export interface Snapshot {
   scenes?: Scene[];
   buttons?: Button[];
   groups?: Group[];
+  devices?: AllowedDevice[];
 }
+
+/**
+ * A device allowed to control this home (docs/app-protocol.md). The public key
+ * itself never leaves the hub — the fingerprint is what a person reads, and it
+ * is also how the app recognises itself in this list: it holds its own key and
+ * derives the same fingerprint from it.
+ */
+export interface AllowedDevice {
+  name: string;
+  fingerprint: string;
+  kind: 'phone' | 'browser';
+  /** Hub uptime seconds when it last spoke; 0 = never since this boot. */
+  last_seen: number;
+}
+
 export interface StateEvent {
   type: 'state';
   entity: number;

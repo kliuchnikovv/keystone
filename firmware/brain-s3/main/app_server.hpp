@@ -76,13 +76,39 @@ void set_identity(const core::crypto::X25519Key& priv, const core::crypto::X2551
 // Who may open a channel. The server only READS this table; the main loop owns
 // it, saves it and edits it. A null pointer means nobody is allowed yet, which
 // is how a brand-new hub starts.
-void set_allowed(const core::DeviceKeys* keys);
+// The table itself stays in main.cpp; the server holds the pointer and is the
+// only one allowed to touch it from here on, so reads and writes share a lock.
+void set_allowed(core::DeviceKeys* keys);
 
 // Accept the old unsealed token path from a hub that already has device keys.
 // Off by default: a debugging escape, not a fallback (design doc §12). A hub
 // with no device keys at all accepts it regardless — that is how the first
 // phone is enrolled, and there is nothing to protect yet.
 void set_legacy_token_allowed(bool on);
+
+// Whether this hub has ever had a device enrolled. "Nobody is allowed" and
+// "nobody was ever enrolled" are different: a fresh hub lets the first phone
+// in over clear text (there is no other way to enrol it), a hub whose last
+// phone was revoked — or whose list came back damaged — must not.
+void set_enrolled(bool ever);
+
+// The device list is read by the server task on every handshake and written by
+// the main loop, so every change goes through these: they take the same mutex
+// the reads take. Each returns whether the table changed.
+bool allow_device(const std::uint8_t pub[32], const char* name, core::DeviceKind kind,
+                  std::uint32_t now_s);
+
+// Revoking also closes the sockets of that device, right now. A revoked phone
+// that keeps its channel until it happens to send something is not revoked.
+bool revoke_device(const std::uint8_t pub[32]);
+
+// Reading the table, under the same lock. save_devices returns the blob size.
+std::size_t save_devices(std::uint8_t* out, std::size_t cap);
+std::size_t device_count();
+bool device_at(std::size_t i, core::DeviceKey& out);
+
+// The key of the device on this socket, or false when it is not sealed.
+bool device_of(int fd, std::uint8_t out[32]);
 
 // Main loop side.
 bool next(Inbound& out);                              // non-blocking

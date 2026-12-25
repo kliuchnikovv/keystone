@@ -549,6 +549,34 @@ if (process.argv.includes('--mutate')) {
       const want = ['bad_args', 'bad_args', 'bad_args', 'bad_args', 'bad_args', 'read_only', 'not_found', 'not_found', 'not_found'];
       return JSON.stringify(got) === JSON.stringify(want) && c.getSnapshot().scenes.length === before.scenes ? true : got.join(',');
     });
+    // Who may control this home. Enrolling a device needs the sealed channel,
+    // so on a hub that has none these say what they could not check rather
+    // than passing on an empty list — a green tick for a list nobody is in
+    // would be the most misleading result this tool could print.
+    await check('device.revoke takes a key away, and every client sees it go', async () => {
+      const before = c.getSnapshot().allowedDevices;
+      if (before.length < 2) return `skipped: the hub has ${before.length} device(s); needs 2`;
+      const mine = await c.req('device.list').then(() => true, () => false);
+      if (!mine) return 'device.list was refused';
+      // Not the one this connection is using: that is the next check.
+      // The last one on the list: this connection's own device is enrolled
+      // first, through setup, so it is not the one picked here.
+      const victim = before[before.length - 1]!;
+      await c.req('device.revoke', { fingerprint: victim.fingerprint }).catch(() => undefined);
+      return (await waitFor(() => !c.getSnapshot().allowedDevices.some((d) => d.fingerprint === victim.fingerprint)))
+        ? true
+        : 'the revoked device is still in the snapshot';
+    });
+    await check('device.revoke arguments are checked', async () => {
+      const got = [
+        await code(c.req('device.revoke', {})),
+        await code(c.req('device.revoke', { fingerprint: '' })),
+        // Well-formed, but no device wears it.
+        await code(c.req('device.revoke', { fingerprint: 'ZZZZ-ZZZZ-ZZZZ-ZZZZ' })),
+      ];
+      const want = ['bad_args', 'bad_args', 'not_found'];
+      return JSON.stringify(got) === JSON.stringify(want) ? true : got.join(',');
+    });
     // A schedule (never fires: 03:33 daily, removed at once), a timer (an hour) and a rule (power > 65000 W)
     // that apply a scene; the scene is kept while any of them uses it.
     await check('schedule / timer / rule can apply a scene; a scene in use cannot be deleted', async () => {

@@ -222,3 +222,46 @@ TEST_CASE("a corrupt blob loads as empty") {
     CHECK(t.count() == 0);
   }
 }
+
+TEST_CASE("revoking the key of the live session is allowed and reported") {
+  // Review Focus 4. A phone revoking itself is a real thing to do: the person
+  // is handing the phone on, or selling it, and is standing in the app at the
+  // time. The hub must not refuse — nor quietly keep the key — and the caller
+  // has to learn it happened so it can close that very socket.
+  DeviceKeys keys;
+  std::uint8_t mine[32], other[32];
+  std::memset(mine, 0x11, sizeof(mine));
+  std::memset(other, 0x22, sizeof(other));
+  REQUIRE(keys.add(mine, "my phone", DeviceKind::Phone, 10));
+  REQUIRE(keys.add(other, "spare", DeviceKind::Phone, 11));
+
+  CHECK(keys.remove(mine));          // the caller is told, and closes the socket on this
+  CHECK(keys.count() == 1);
+  CHECK(keys.find(mine) == nullptr);  // and the key is really gone, not merely hidden
+  CHECK(keys.find(other) != nullptr);
+
+  // Revoking it a second time says so: nothing was removed, nothing to close.
+  CHECK_FALSE(keys.remove(mine));
+}
+
+TEST_CASE("an emptied list still saves a readable blob") {
+  // "Nobody is allowed" and "nobody was ever enrolled" are different states,
+  // and the hub treats them differently: a fresh hub lets the first phone in
+  // over clear text, a hub whose last phone was revoked must not. The only
+  // thing that tells them apart is whether a blob exists at all, so an empty
+  // table has to save one rather than nothing.
+  DeviceKeys keys;
+  std::uint8_t k[32];
+  std::memset(k, 0x33, sizeof(k));
+  REQUIRE(keys.add(k, "only phone", DeviceKind::Phone, 1));
+  REQUIRE(keys.remove(k));
+  CHECK(keys.count() == 0);
+
+  std::uint8_t blob[DeviceKeys::kMaxBlob];
+  const std::size_t n = keys.save(blob, sizeof(blob));
+  CHECK(n > 0);
+
+  DeviceKeys back;
+  CHECK(back.load(blob, n));
+  CHECK(back.count() == 0);
+}

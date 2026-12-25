@@ -1800,39 +1800,25 @@ TEST_CASE("button.bind refuses a group the radio could never reach") {
         Err::BadArgs);
 }
 
-TEST_CASE("device.revoke names one device by its public key") {
-  auto parse = [](const std::string& args, std::uint8_t* key) {
+TEST_CASE("device.revoke names one device by the fingerprint the app was shown") {
+  auto parse = [](const std::string& args, char* fp, std::size_t cap) {
     const std::string frame = R"({"type":"req","id":1,"op":"device.revoke","args":)" + args + "}";
     Reader r;
     const ClientMsg m = decode_client(r, frame.data(), frame.size());
     REQUIRE(m.kind == ClientMsg::Kind::Req);
-    return core::app::device_revoke_parse(r, m.args, key);
+    return core::app::device_revoke_parse(r, m.args, fp, cap);
   };
-  std::uint8_t key[32] = {};
-  const char* k64 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-  const std::string good = std::string(R"({"key":")") + k64 + R"("})";
-  REQUIRE(parse(good, key).ok);
-  for (int i = 0; i < 32; ++i) CHECK(key[i] == i);
+  char fp[24] = {};
+  REQUIRE(parse(R"({"fingerprint":"269K-44P5-MDH6-HFZS"})", fp, sizeof(fp)).ok);
+  CHECK(std::string(fp) == "269K-44P5-MDH6-HFZS");
 
-  // Upper case is the same key: a person may paste it either way.
-  std::uint8_t upper[32] = {};
-  REQUIRE(parse(R"({"key":"000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F"})", upper).ok);
-  CHECK(std::memcmp(upper, key, 32) == 0);
-
-  for (const char* bad : {
-           R"({})",
-           R"({"key":""})",
-           R"({"key":"00010203"})",                                                      // far too short
-           R"({"key":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e"})",  // 62
-           R"({"key":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1"})", // 63, odd
-           R"({"key":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0"})", // 65
-           R"({"key":"zz0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"})",  // not hex
-           R"({"key":123})",
-           R"({"key":null})",
-       }) {
+  // Not the key: the key is never in the snapshot, so a client naming one
+  // either guessed it or got it somewhere it should not have.
+  for (const char* bad : {R"({})", R"({"fingerprint":""})", R"({"fingerprint":123})",
+                          R"({"fingerprint":null})", R"({"key":"00"})"}) {
     INFO(bad);
-    std::uint8_t ignored[32] = {};
-    const auto o = parse(bad, ignored);
+    char out[24] = {};
+    const auto o = parse(bad, out, sizeof(out));
     CHECK_FALSE(o.ok);
     CHECK(o.err == Err::BadArgs);
   }

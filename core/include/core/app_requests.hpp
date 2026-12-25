@@ -1332,12 +1332,16 @@ Outcome setup_parse(const Reader& r, int args, char* ssid, std::size_t ssid_cap,
 // same 32 bytes the handshake carries. The app shows the fingerprint, which is
 // for eyes, not for matching.
 
-/** `device.revoke {key}`: this phone may not open the door any more. */
+/** `device.revoke {fingerprint}`: this phone may not open the door any more.
+ *
+ *  By fingerprint, not by key, because the key is deliberately not in the
+ *  snapshot — a client can only name a device by what it was shown, and the
+ *  hub resolves the fingerprint against its own table. `out` takes the
+ *  fingerprint as typed; the hub does the matching. */
 template <typename Reader>
-Outcome device_revoke_parse(const Reader& r, int args, std::uint8_t key[32]) {
-  char hex[80] = {};
-  if (!r.get_string(r.find(args, "key"), hex, sizeof(hex)) || !parse_hex_key(hex, key)) {
-    return Outcome::fail(Err::BadArgs, "key: 64 hex characters");
+Outcome device_revoke_parse(const Reader& r, int args, char* fingerprint, std::size_t cap) {
+  if (!r.get_string(r.find(args, "fingerprint"), fingerprint, cap) || fingerprint[0] == '\0') {
+    return Outcome::fail(Err::BadArgs, "fingerprint");
   }
   return Outcome::done();
 }
