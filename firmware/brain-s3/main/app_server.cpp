@@ -138,12 +138,19 @@ std::uint32_t peer_ip(int fd) {
   return 0;
 }
 
-bool locked_out(std::uint32_t ip) {
-  Guard g;
+// The mutex is NOT recursive, so there are two of these on purpose: a caller
+// that already holds it must use the _locked one, or the server task blocks on
+// itself and the hub's web server never answers again.
+bool locked_out_locked(std::uint32_t ip) {
   for (auto& l : g_locks) {
     if (l.ip == ip && l.fails >= kAuthFailLimit && now_ms() < l.until_ms) return true;
   }
   return false;
+}
+
+bool locked_out(std::uint32_t ip) {
+  Guard g;
+  return locked_out_locked(ip);
 }
 void note_failure(std::uint32_t ip) {
   Guard g;
@@ -219,13 +226,24 @@ void compute_fingerprint() {
 
 // ---- esp_http_server session hooks ----------------------------------------------
 
+// Everything about whoever used this slot before. Call it when a slot is taken
+// and when it is given back: a slot that kept `sealed` from its last occupant
+// would hand the next connection an authenticated channel it never earned, and
+// would seal that connection's frames under a stranger's keys.
+void reset_slot_locked(Client& c) {
+  c.authed = false;
+  c.setup_only = false;
+  c.sealed = false;
+  c.noise = core::noise::Session{};
+  std::memset(c.peer_pub, 0, sizeof(c.peer_pub));
+}
+
 esp_err_t on_open(httpd_handle_t, int fd) {
   Guard g;
   for (auto& c : g_clients) {
     if (c.fd >= 0) continue;
+    reset_slot_locked(c);
     c.fd = fd;
-    c.authed = false;
-    c.setup_only = false;
     c.gen = ++g_gen;
     c.deadline_ms = now_ms() + kHelloTimeoutMs;
     c.ip = peer_ip(fd);
@@ -244,8 +262,7 @@ void on_close(httpd_handle_t, int fd) {
                static_cast<unsigned>(authed_count_locked() - (c->authed ? 1 : 0)),
                static_cast<unsigned>(esp_get_free_heap_size()));
       c->fd = -1;
-      c->authed = false;
-      c->setup_only = false;
+      reset_slot_locked(*c);
     }
   }
   close(fd);
@@ -415,10 +432,13 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
     bool good = false;
     bool via_setup = false;
     if (sealed_now) {
-      // The Noise handshake already proved which device this is, and its key
-      // was matched against the allowed list before the channel came up.
-      // Asking for a token on top would add nothing to check.
-      good = true;
+      // The Noise handshake already proved which device this is. The list is
+      // read again all the same: a key revoked in the seconds between the
+      // handshake and this frame must not get in on the strength of a
+      // handshake that was fine at the time.
+      Guard g;
+      Client* c = find_locked(fd);
+      good = c != nullptr && g_allowed != nullptr && g_allowed->find(c->peer_pub) != nullptr;
     } else if (m.token_ok) {
       Guard g;
       good = g_token[0] != '\0' && ct_equal(m.token, g_token);
@@ -435,17 +455,23 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
       return ESP_FAIL;
     }
     clear_failures(ip);
+    // Decided under the lock, answered after it: reply() seals the frame for a
+    // sealed client, and sealing takes the same mutex.
+    bool busy = false;
     {
       Guard g;
-      if (authed_count_locked() >= kMaxClients) {
-        encode_error(w, -1, Err::Busy);
-        reply(req, w);
-        return ESP_FAIL;
+      busy = authed_count_locked() >= kMaxClients;
+      if (!busy) {
+        if (Client* c = find_locked(fd)) {
+          c->authed = true;
+          c->setup_only = via_setup;
+        }
       }
-      if (Client* c = find_locked(fd)) {
-        c->authed = true;
-        c->setup_only = via_setup;
-      }
+    }
+    if (busy) {
+      encode_error(w, -1, Err::Busy);
+      reply(req, w);
+      return ESP_FAIL;
     }
     HubInfo info{"home", "?", 0, "UTC", false};
     if (g_info != nullptr) g_info(info);
@@ -568,7 +594,7 @@ esp_err_t handshake(httpd_req_t* req, int fd, const std::uint8_t* in, std::size_
     Client* c = find_locked(fd);
     if (c == nullptr) return ESP_FAIL;
     ip = c->ip;
-    if (locked_out(ip)) return ESP_FAIL;
+    if (locked_out_locked(ip)) return ESP_FAIL;
     if (!handshake_budget_locked(now_ms())) {
       ESP_LOGW(kTag, "fd=%d: too many handshakes just now, refusing before spending the processor", fd);
       return ESP_FAIL;
