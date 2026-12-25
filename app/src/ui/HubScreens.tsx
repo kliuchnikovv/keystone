@@ -7,7 +7,8 @@ import type { HubConnection } from '../hooks/useHub';
 import { chipRows, chipSummary } from '../model/health';
 import { encodeHubInvite } from '../model/hubInvite';
 import type { HomeState } from '../protocol/store';
-import { AccessCard, FirmwareCard, HubActionsCard } from './HubCards';
+import { AccessCard, AllowedDevicesCard, FirmwareCard, HubActionsCard } from './HubCards';
+import { useDeviceFingerprint } from '../hooks/useDeviceFingerprint';
 import { HubSummaryCard, LocationCard, MatterBridgeCard } from './HubScreen';
 import { HubSubScreen, SectionLabel } from './HubSubScreen';
 import { PresenceCard } from './PresenceCard';
@@ -75,10 +76,14 @@ export function NetworkScreen({
   onUseRelay?(url: string): void;
   onBack(): void;
 }) {
+  // Which row is this phone: the hub cannot say, because a snapshot is one
+  // frame sent to every client, so the app works it out from its own key.
+  const myFingerprint = useDeviceFingerprint();
   return (
     <HubSubScreen title="Network" onBack={onBack}>
       <WifiCard home={home} commands={commands} />
       <AccessCard client={client} commands={commands} {...(hubUrl ? { hubUrl } : {})} {...(onTokenChange ? { onTokenChange } : {})} {...(onUseRelay ? { onUseRelay } : {})} />
+      <AllowedDevicesCard home={home} client={client} myFingerprint={myFingerprint} />
     </HubSubScreen>
   );
 }
