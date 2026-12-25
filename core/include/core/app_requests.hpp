@@ -169,13 +169,39 @@ bool parse_action(const Reader& r, int obj, hubproto::Value& out) {
   return true;
 }
 
+// "<where>: <detail>", truncated to fit. Spelled out rather than handed to snprintf
+// because this is the deepest frame of the request path on the hub, and printf's own
+// frame is what pushed the brain's main task over the end of its stack (a refused
+// `automation.add` answered correctly and then jumped into .rodata).
+inline void say(char* out, std::size_t cap, const char* where, const char* detail) noexcept {
+  std::size_t n = 0;
+  for (const char* p = where; *p != '\0' && n + 1 < cap; ++p) out[n++] = *p;
+  if (n + 1 < cap) out[n++] = ':';
+  if (n + 1 < cap) out[n++] = ' ';
+  for (const char* p = detail; *p != '\0' && n + 1 < cap; ++p) out[n++] = *p;
+  out[n] = '\0';
+}
+
+// "<prefix>[<i>]", for naming the item of a list that is wrong. Same reason as `say`.
+inline void say_at(char* out, std::size_t cap, const char* prefix, unsigned i) noexcept {
+  std::size_t n = 0;
+  for (const char* p = prefix; *p != '\0' && n + 1 < cap; ++p) out[n++] = *p;
+  if (n + 1 < cap) out[n++] = '[';
+  char digits[12];
+  std::size_t d = 0;
+  do { digits[d++] = static_cast<char>('0' + i % 10); i /= 10; } while (i != 0 && d < sizeof(digits));
+  while (d > 0 && n + 1 < cap) out[n++] = digits[--d];
+  if (n + 1 < cap) out[n++] = ']';
+  out[n] = '\0';
+}
+
 // Resolve {"entity": n, "attr": m} inside `obj` against the registry.
 template <typename Reg, typename Reader>
 bool lookup(const Reg& reg, const Reader& r, int obj, bool allow_chip, std::uint16_t& entity,
             std::uint8_t& attr, const AttrState*& state, Outcome& fail, const char* where) {
   char what[40];
   auto bad = [&](Err e, const char* detail) {
-    std::snprintf(what, sizeof(what), "%s: %s", where, detail);
+    say(what, sizeof(what), where, detail);
     fail = Outcome::fail(e, what);
     return false;
   };
@@ -1263,7 +1289,7 @@ Outcome scene_put(const Reg& reg, Scenes& scenes, const Reader& r, int args) {
   for (std::size_t i = 0; i < n; ++i) {
     const int item = r.at(list, static_cast<int>(i));
     char where[24];
-    std::snprintf(where, sizeof(where), "actions[%u]", static_cast<unsigned>(i));
+    detail::say_at(where, sizeof(where), "actions", static_cast<unsigned>(i));
     const AttrState* st = nullptr;
     if (!detail::lookup(reg, r, item, false, acts[i].entity_id, acts[i].attr_id, st, fail, where)) return fail;
     if ((st->flags & hubproto::kFlagWritable) == 0) return Outcome::fail(Err::ReadOnly, "action: attribute is read-only");

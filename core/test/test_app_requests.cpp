@@ -2077,3 +2077,38 @@ TEST_CASE("an automation can be edited in place even when its table is full") {
   REQUIRE_MESSAGE(o.ok, o.msg);
   CHECK(h.rules.find_by_id(static_cast<std::uint8_t>(made[0]))->actions.first().attr == 2);
 }
+
+// The request that took the real hub down (hub-check, 25.12.2026): a rule whose trigger
+// names an entity that does not exist. The answer was right — `not_found`, "when: no such
+// entity" — and the brain then jumped to the address of the string literal "when" and
+// panicked (InstructionFetchError at 0x3c134158, which is "when" in .flash.rodata).
+// The host suite never asked for an unknown trigger, so nothing here saw it.
+TEST_CASE("automation.add refuses a trigger entity that does not exist") {
+  Home f;
+  const auto o = f.auto_add(R"({"when":{"entity":65000,"attr":19,"op":">","value":65000},)"
+                            R"("then":[{"entity":256,"attr":1,"value":false}]})");
+  CHECK_FALSE(o.ok);
+  CHECK(o.err == Err::NotFound);
+  CHECK(std::string(o.msg) == "when: no such entity");
+  CHECK(f.rules.rule_count() == 0);
+}
+
+// The refusal message is built without printf: on the hub it is the deepest frame of the
+// request path, and that is what overran the main task's stack (see the panic above). The
+// words must stay exactly what they were, truncation included.
+TEST_CASE("a refusal names the place and the reason, and fits its buffer") {
+  Home f;
+  CHECK(std::string(f.auto_add(R"({"when":{"entity":65000,"attr":19,"op":">","value":1},)"
+                               R"("then":[{"entity":256,"attr":1,"value":false}]})").msg)
+        == "when: no such entity");
+  CHECK(std::string(f.auto_add(R"({"when":{"entity":256,"attr":200,"op":">","value":1},)"
+                               R"("then":[{"entity":256,"attr":1,"value":false}]})").msg)
+        == "when: no such attribute");
+  CHECK(std::string(f.auto_add(R"({"when":{"attr":19,"op":">","value":1},)"
+                               R"("then":[{"entity":256,"attr":1,"value":false}]})").msg)
+        == "when: entity");
+  // A scene action says which item is wrong, by index.
+  CHECK(std::string(f.scene_put(R"({"name":"n","actions":[{"entity":256,"attr":1,"value":true},)"
+                                R"({"entity":65000,"attr":1,"value":true}]})").msg)
+        == "actions[1]: no such entity");
+}

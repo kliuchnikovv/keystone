@@ -5050,7 +5050,10 @@ void hub_action_request(HubAction kind, std::uint32_t now, std::uint32_t delay_m
 void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp, Registry& reg, Rules& rules,
                     Schedules& sched, Timers& timers, Scenes& scenes, std::uint32_t now) {
   using namespace core::app;
-  core::JsonReader reader;
+  // Static, not a local: a reader is ~1 KB of tokens, and this runs on the main task's
+  // 8 KB stack, under a frame that was already within 176 bytes of the end. One caller
+  // (the main loop drains the queue), so there is nobody to share it with.
+  static core::JsonReader reader;
   const ClientMsg m = decode_client(reader, in.text, in.len);
   char b[192];
   core::JsonWriter w(b, sizeof(b));
@@ -5765,6 +5768,19 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
   }
   hub_send(in.fd, b, w.size());
   ESP_LOGI(kTag, "app: req %s -> %s%s%s", op, o.ok ? "ok" : err_name(o.err), o.msg[0] ? " " : "", o.msg);
+  // How close the request path came to the end of this task's stack. It went over once
+  // (a refused automation.add answered correctly, then jumped into .rodata and panicked),
+  // and nothing said a word beforehand — the deepest point is inside a request, so the
+  // mark is read right after one. Logged only when it is low, and only when it gets
+  // worse, so a healthy hub is silent.
+  {
+    static unsigned worst = 0xFFFFFFFFu;
+    const auto left = static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr));
+    if (left < 1024 && left < worst) {
+      worst = left;
+      ESP_LOGW(kTag, "the main task is down to %u bytes of stack (after req %s)", left, op);
+    }
+  }
 }
 
 void app_hub_info(core::app::HubInfo& h) {
