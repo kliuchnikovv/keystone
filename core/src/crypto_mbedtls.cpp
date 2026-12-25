@@ -15,7 +15,6 @@
 #include <mbedtls/ecp.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/gcm.h>
-#include <mbedtls/hkdf.h>
 #include <mbedtls/md.h>
 #include <mbedtls/platform_util.h>
 
@@ -64,6 +63,20 @@ void clamp(std::uint8_t s[32]) {
 // Noise, section 12.3: for AESGCM the 96-bit nonce is 32 bits of zeros
 // followed by n BIG-endian. (ChaChaPoly is the little-endian one; mixing them
 // up is invisible at n = 0 and wrong from n = 1 on.)
+// ESP-IDF's hardware AES-GCM refuses a null buffer outright ("No input
+// supplied"), even for a zero-length one, while the software mbedTLS accepts
+// it. A Noise handshake seals an EMPTY payload on its last step, so without
+// this every handshake would fail on the chip and pass on the host.
+const std::uint8_t* never_null(const std::uint8_t* p) {
+  static const std::uint8_t kNothing = 0;
+  return (p != nullptr) ? p : &kNothing;
+}
+
+std::uint8_t* never_null_out(std::uint8_t* p) {
+  static std::uint8_t kNothing = 0;
+  return (p != nullptr) ? p : &kNothing;
+}
+
 void noise_nonce(std::uint64_t counter, std::uint8_t iv[12]) {
   std::memset(iv, 0, 4);
   for (int i = 0; i < 8; ++i) {
@@ -142,7 +155,8 @@ bool aead_seal(const std::uint8_t key[32], std::uint64_t nonce,
   bool ok = false;
   if (mbedtls_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 256) == 0) {
     ok = mbedtls_gcm_crypt_and_tag(&ctx, MBEDTLS_GCM_ENCRYPT, plain_len, iv, sizeof(iv),
-                                   ad, ad_len, plain, out, kTagSize,
+                                   never_null(ad), ad_len, never_null(plain),
+                                   never_null_out(out), kTagSize,
                                    out + plain_len) == 0;
   }
   mbedtls_gcm_free(&ctx);
@@ -166,8 +180,9 @@ bool aead_open(const std::uint8_t key[32], std::uint64_t nonce,
   mbedtls_gcm_init(&ctx);
   bool ok = false;
   if (mbedtls_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 256) == 0) {
-    ok = mbedtls_gcm_auth_decrypt(&ctx, ct_len, iv, sizeof(iv), ad, ad_len,
-                                  sealed + ct_len, kTagSize, sealed, out) == 0;
+    ok = mbedtls_gcm_auth_decrypt(&ctx, ct_len, iv, sizeof(iv), never_null(ad), ad_len,
+                                  sealed + ct_len, kTagSize, never_null(sealed),
+                                  never_null_out(out)) == 0;
   }
   mbedtls_gcm_free(&ctx);
   if (!ok) {
@@ -186,23 +201,45 @@ bool hkdf_sha256(const std::uint8_t* salt, std::size_t salt_len,
   std::memset(out1, 0, 32);
   std::memset(out2, 0, 32);
 
+  // HKDF (RFC 5869) written out over HMAC rather than mbedtls_hkdf: ESP-IDF
+  // builds mbedTLS with MBEDTLS_HKDF_C off, and turning it on would mean an
+  // sdkconfig edit in every firmware app that ever links core. HMAC-SHA256 is
+  // always there. RFC 5869 test case 3 is what says this is right.
   const mbedtls_md_info_t* md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
   if (md == nullptr) return false;
 
-  std::uint8_t prk[32];
-  bool ok = mbedtls_hkdf_extract(md, salt, salt_len, ikm, ikm_len, prk) == 0;
+  // Extract. An absent salt is a string of HashLen zeros, as the RFC says.
+  static const std::uint8_t kZeroSalt[32] = {};
+  const std::uint8_t* use_salt = (salt_len > 0) ? salt : kZeroSalt;
+  const std::size_t use_salt_len = (salt_len > 0) ? salt_len : sizeof(kZeroSalt);
 
-  // Expanding 64 bytes with an empty info gives T(1) || T(2), which is exactly
-  // Noise's pair of outputs.
-  std::uint8_t okm[64];
+  std::uint8_t prk[32];
+  bool ok = mbedtls_md_hmac(md, use_salt, use_salt_len, ikm, ikm_len, prk) == 0;
+
+  // Expand with an empty info: T(1) = HMAC(prk, 0x01),
+  // T(2) = HMAC(prk, T(1) || 0x02). Those two are Noise's pair of outputs.
+  std::uint8_t t1[32], t2[32];
   if (ok) {
-    ok = mbedtls_hkdf_expand(md, prk, sizeof(prk), nullptr, 0, okm, sizeof(okm)) == 0;
+    const std::uint8_t one = 0x01;
+    ok = mbedtls_md_hmac(md, prk, sizeof(prk), &one, 1, t1) == 0;
   }
   if (ok) {
-    std::memcpy(out1, okm, 32);
-    std::memcpy(out2, okm + 32, 32);
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    const std::uint8_t two = 0x02;
+    ok = mbedtls_md_setup(&ctx, md, 1) == 0 &&
+         mbedtls_md_hmac_starts(&ctx, prk, sizeof(prk)) == 0 &&
+         mbedtls_md_hmac_update(&ctx, t1, sizeof(t1)) == 0 &&
+         mbedtls_md_hmac_update(&ctx, &two, 1) == 0 &&
+         mbedtls_md_hmac_finish(&ctx, t2) == 0;
+    mbedtls_md_free(&ctx);
   }
-  mbedtls_platform_zeroize(okm, sizeof(okm));
+  if (ok) {
+    std::memcpy(out1, t1, 32);
+    std::memcpy(out2, t2, 32);
+  }
+  mbedtls_platform_zeroize(t1, sizeof(t1));
+  mbedtls_platform_zeroize(t2, sizeof(t2));
   mbedtls_platform_zeroize(prk, sizeof(prk));
   return ok;
 }

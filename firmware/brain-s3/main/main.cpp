@@ -85,6 +85,7 @@
 #include "core/thread_dataset.hpp"
 #include "core/wifi_policy.hpp"
 #include "esp_heap_caps.h"
+#include "core/noise.hpp"
 #include "esp_app_desc.h"
 #include "esp_attr.h"
 #include "app_server.hpp"
@@ -3046,6 +3047,154 @@ int cmd_events(int argc, char** argv) {
   return 0;
 }
 
+// Measures what the Noise handshake actually costs on this chip. Design doc
+// §5.4 carried estimates; everything built on top of them should rest on
+// numbers instead, so this prints them.
+//
+// Runs in a task of its own with a generous stack: X25519 on a chip with no
+// curve accelerator computes on the caller's stack, and the console REPL's
+// stack is 8 KB (the Matter commissioner learned this the hard way).
+void noisebench_task(void* arg) {
+  using core::crypto::X25519Key;
+  using core::noise::Role;
+  using core::noise::Session;
+  using core::noise::Status;
+
+  auto now = []() { return esp_timer_get_time(); };
+  auto internal_free = []() {
+    return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  };
+
+  printf("noisebench: starting; internal heap %u B\n",
+         static_cast<unsigned>(internal_free()));
+
+  X25519Key apriv{}, apub{}, bpriv{}, bpub{}, shared{};
+  if (!core::crypto::x25519_keypair(apriv, apub) ||
+      !core::crypto::x25519_keypair(bpriv, bpub)) {
+    printf("noisebench: no randomness; giving up\n");
+    vTaskDelete(nullptr);
+    return;
+  }
+
+  // 1. The raw curve operation. A handshake is four of these on the responder.
+  int64_t total = 0, worst = 0;
+  for (int i = 0; i < 100; ++i) {
+    const int64_t t0 = now();
+    core::crypto::x25519_dh(apriv, bpub, shared);
+    const int64_t dt = now() - t0;
+    total += dt;
+    if (dt > worst) worst = dt;
+  }
+  printf("noisebench: x25519_dh      avg %lld us, worst %lld us (100 runs)\n",
+         static_cast<long long>(total / 100), static_cast<long long>(worst));
+
+  // 2. A whole handshake, both sides, the way a phone and the hub do it.
+  static std::uint8_t msg[256], out[256];
+  std::size_t n = 0, m = 0;
+  total = 0;
+  worst = 0;
+  for (int i = 0; i < 20; ++i) {
+    Session init, resp;
+    const int64_t t0 = now();
+    init.begin(Role::Initiator, apriv, apub, bpub);
+    resp.begin(Role::Responder, bpriv, bpub, X25519Key{});
+    Status s1 = init.write_message(nullptr, 0, msg, sizeof(msg), n);
+    Status s2 = (s1 == Status::Ok) ? resp.read_message(msg, n, out, sizeof(out), m)
+                                   : Status::BadMessage;
+    Status s3 = (s2 == Status::Ok) ? resp.write_message(nullptr, 0, msg, sizeof(msg), n)
+                                   : Status::BadMessage;
+    Status s4 = (s3 == Status::Ok) ? init.read_message(msg, n, out, sizeof(out), m)
+                                   : Status::BadMessage;
+    if (s4 != Status::Ok) {
+      printf("noisebench: handshake failed on run %d: msg1 write=%d read=%d, "
+             "msg2 write=%d read=%d (0=Ok 1=NeedMore 2=Bad)\n",
+             i, static_cast<int>(s1), static_cast<int>(s2), static_cast<int>(s3),
+             static_cast<int>(s4));
+      // Narrow it further: are the primitives themselves well here?
+      std::uint8_t k[32] = {}, o1[32] = {}, o2[32] = {}, sealed[64] = {}, back[64] = {};
+      std::size_t sl = 0, bl = 0;
+      printf("noisebench:   hkdf ok=%d, seal ok=%d, open ok=%d\n",
+             core::crypto::hkdf_sha256(k, 32, k, 32, o1, o2) ? 1 : 0,
+             core::crypto::aead_seal(k, 0, nullptr, 0, k, 16, sealed, sizeof(sealed), sl) ? 1 : 0,
+             core::crypto::aead_open(k, 0, nullptr, 0, sealed, sl, back, sizeof(back), bl) ? 1 : 0);
+      vTaskDelete(nullptr);
+      return;
+    }
+    const int64_t dt = now() - t0;
+    total += dt;
+    if (dt > worst) worst = dt;
+  }
+  printf("noisebench: full handshake avg %lld us, worst %lld us (20 runs, both sides)\n",
+         static_cast<long long>(total / 20), static_cast<long long>(worst));
+
+  // 3. A 4 KB frame sealed and opened — the size of a snapshot part.
+  constexpr std::size_t kFrame = 4096;
+  auto* plain = static_cast<std::uint8_t*>(heap_caps_malloc(kFrame, MALLOC_CAP_SPIRAM));
+  auto* sealed = static_cast<std::uint8_t*>(
+      heap_caps_malloc(kFrame + core::noise::kOverhead, MALLOC_CAP_SPIRAM));
+  auto* back = static_cast<std::uint8_t*>(heap_caps_malloc(kFrame, MALLOC_CAP_SPIRAM));
+  if (plain != nullptr && sealed != nullptr && back != nullptr) {
+    std::memset(plain, 0x5a, kFrame);
+    Session init, resp;
+    init.begin(Role::Initiator, apriv, apub, bpub);
+    resp.begin(Role::Responder, bpriv, bpub, X25519Key{});
+    init.write_message(nullptr, 0, msg, sizeof(msg), n);
+    resp.read_message(msg, n, out, sizeof(out), m);
+    resp.write_message(nullptr, 0, msg, sizeof(msg), n);
+    init.read_message(msg, n, out, sizeof(out), m);
+
+    int64_t seal_total = 0, open_total = 0;
+    std::size_t sn = 0, bn = 0;
+    for (int i = 0; i < 1000; ++i) {
+      int64_t t0 = now();
+      init.seal(plain, kFrame, sealed, kFrame + core::noise::kOverhead, sn);
+      seal_total += now() - t0;
+      t0 = now();
+      resp.open(sealed, sn, back, kFrame, bn);
+      open_total += now() - t0;
+    }
+    printf("noisebench: 4 KB seal     avg %lld us, open avg %lld us (1000 runs)\n",
+           static_cast<long long>(seal_total / 1000),
+           static_cast<long long>(open_total / 1000));
+  } else {
+    printf("noisebench: no room for the 4 KB buffers; skipped\n");
+  }
+  heap_caps_free(plain);
+  heap_caps_free(sealed);
+  heap_caps_free(back);
+
+  // 4. What three live sessions cost. Three is the hub's client limit.
+  const std::size_t before = internal_free();
+  auto* live = new (std::nothrow) Session[3];
+  if (live != nullptr) {
+    for (int i = 0; i < 3; ++i) {
+      live[i].begin(Role::Responder, bpriv, bpub, X25519Key{});
+    }
+    const std::size_t after = internal_free();
+    printf("noisebench: 3 sessions    %u B of internal heap (%u -> %u), %u B each\n",
+           static_cast<unsigned>(before - after), static_cast<unsigned>(before),
+           static_cast<unsigned>(after), static_cast<unsigned>((before - after) / 3));
+    printf("noisebench: sizeof(Session) = %u B\n",
+           static_cast<unsigned>(sizeof(Session)));
+    delete[] live;
+  }
+
+  printf("noisebench: done; internal heap %u B, this task used %u B of stack\n",
+         static_cast<unsigned>(internal_free()),
+         static_cast<unsigned>(16384 - uxTaskGetStackHighWaterMark(nullptr)));
+  (void)arg;
+  vTaskDelete(nullptr);
+}
+
+int cmd_noisebench(int /*argc*/, char** /*argv*/) {
+  if (xTaskCreate(noisebench_task, "noisebench", 16384, nullptr, 4, nullptr) != pdPASS) {
+    printf("noisebench: could not start the task\n");
+    return 1;
+  }
+  printf("noisebench: running, results follow\n");
+  return 0;
+}
+
 int cmd_heap(int /*argc*/, char** /*argv*/) {
   printf("heap: free %u B, lowest since boot %u B, largest block %u B\n",
          static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
@@ -4042,6 +4191,7 @@ void start_console() {
   reg_cmd("inject", "dev: pretend a device of a type exists (Matter chip only); inject <kind>|set|clear", &cmd_inject);
   reg_cmd("events", "events [<n>] - the newest hub events (what the app's history shows), newest first", &cmd_events);
   reg_cmd("heap", "show free heap (now / lowest since boot / largest block)", &cmd_heap);
+  reg_cmd("noisebench", "measure the Noise handshake on this chip", &cmd_noisebench);
 #ifndef KEYSTONE_NO_PLUGINS
   reg_cmd("plugins", "show the plugin runtime's state and the engine's counters", &cmd_plugins);
   reg_cmd("plugin", "plugin [<name>] - list the bundled plugins, or install and start one", &cmd_plugin);

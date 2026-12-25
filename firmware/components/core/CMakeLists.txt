@@ -10,6 +10,7 @@ idf_component_register(
     "${CORE}/src/uart_transport.cpp"
     "${CORE}/src/sha256.cpp"
     "${CORE}/src/crypto_mbedtls.cpp"
+    "${CORE}/src/noise.cpp"
     "${CORE}/src/ota_receiver.cpp"
     "${CORE}/src/ota_sender.cpp"
     "${CORE}/src/device_ota_receiver.cpp"
