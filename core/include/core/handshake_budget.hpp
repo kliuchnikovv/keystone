@@ -58,10 +58,13 @@ class HandshakeBudget {
 
     Peer* slot = find(ip);
     if (slot == nullptr) {
-      slot = take_slot(now_ms, ip);
-      // No slot could be freed: every one of them is inside its own live
-      // window. Refusing is the point — reusing a live slot is what let an
-      // attacker with many addresses refill, so there is nothing to reuse.
+      slot = take_slot(now_ms, ip, known);
+      // No slot could be freed. For a stranger, refusing IS the point: reusing
+      // a live slot is what let an attacker with many addresses refill, so
+      // there is nothing to reuse. A known caller is never refused for this —
+      // see take_slot: the slots and the window expire on different clocks, so
+      // a flood across a window boundary can hold every slot at once, and the
+      // household would be shut out of its own hub by a table, not a budget.
       if (slot == nullptr) return false;
     }
     if (now_ms - slot->window_ms >= kHandshakeWindowMs) {
@@ -80,6 +83,7 @@ class HandshakeBudget {
     std::uint32_t window_ms = 0;
     int used = 0;
     bool taken = false;
+    bool known = false;  // this address has proved it holds an allowed key
   };
 
   Peer* find(std::uint32_t ip) noexcept {
@@ -89,17 +93,31 @@ class HandshakeBudget {
     return nullptr;
   }
 
-  // Only a slot whose own window has run out may be handed to a new address.
-  Peer* take_slot(std::uint32_t now_ms, std::uint32_t ip) noexcept {
+  // A free or expired slot goes to anybody. A known caller that finds none may
+  // additionally take the slot of a stranger — the global ceiling still bounds
+  // the total work, so this costs the hub nothing and keeps the table from
+  // becoming a second, unintended limit on the people who live here. A
+  // stranger never takes a live slot, known or not.
+  Peer* take_slot(std::uint32_t now_ms, std::uint32_t ip, bool known) noexcept {
     for (auto& p : peers_) {
       if (p.taken && now_ms - p.window_ms < kHandshakeWindowMs) continue;
-      p.ip = ip;
-      p.window_ms = now_ms;
-      p.used = 0;
-      p.taken = true;
-      return &p;
+      return claim(p, now_ms, ip, known);
+    }
+    if (!known) return nullptr;
+    for (auto& p : peers_) {
+      if (p.known) continue;  // another household address: leave it alone
+      return claim(p, now_ms, ip, known);
     }
     return nullptr;
+  }
+
+  Peer* claim(Peer& p, std::uint32_t now_ms, std::uint32_t ip, bool known) noexcept {
+    p.ip = ip;
+    p.window_ms = now_ms;
+    p.used = 0;
+    p.taken = true;
+    p.known = known;
+    return &p;
   }
 
   Peer peers_[kHandshakePeerSlots];

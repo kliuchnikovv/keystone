@@ -33,6 +33,39 @@ extern const std::size_t kHubKeyPemLen;
 
 namespace appsrv {
 namespace {
+// A caller's address, kept whole.
+//
+// It used to be folded into 32 bits by XOR-ing an IPv6 address's four words
+// together. Two different addresses fold to the same number, and an attacker
+// who can choose an address inside a prefix it controls can pick one that
+// collides with a neighbour's — which, for a table that decides who gets the
+// household's share of the handshake budget and who is locked out after bad
+// tokens, means the identity key was forgeable. The full address costs 20
+// bytes a client.
+struct PeerAddr {
+  std::uint8_t a[16] = {};
+  bool v6 = false;
+  bool set = false;
+
+  bool valid() const { return set; }
+
+  /** Exactly the same address. Used for the lockout and the reserve, where a
+   *  collision would let one caller answer for another. */
+  bool same_addr(const PeerAddr& o) const {
+    return set && o.set && v6 == o.v6 && std::memcmp(a, o.a, v6 ? 16 : 4) == 0;
+  }
+
+  /** The same peer for rate-limiting: a native IPv6 host is bucketed by its
+   *  /64, because a single machine is routinely handed a whole /64 and would
+   *  otherwise have an unlimited supply of "addresses". */
+  bool same_peer(const PeerAddr& o) const {
+    if (!set || !o.set || v6 != o.v6) return false;
+    return std::memcmp(a, o.a, v6 ? 8 : 4) == 0;
+  }
+};
+
+std::uint32_t now_ms() { return static_cast<std::uint32_t>(esp_timer_get_time() / 1000); }
+
 
 const char* kTag = "appsrv";
 constexpr int kPortPlain = 8080;
@@ -67,12 +100,12 @@ struct Client {
   bool pending = false;
   std::uint32_t gen = 0;          // bumped on every accept: stale queued frames are dropped
   std::uint32_t deadline_ms = 0;  // handshake deadline
-  std::uint32_t ip = 0;
+  PeerAddr ip{};
   std::atomic<int> inflight{0};
 };
 
 struct Lock {
-  std::uint32_t ip = 0;
+  PeerAddr ip{};
   int fails = 0;
   std::uint32_t until_ms = 0;
 };
@@ -102,28 +135,61 @@ bool g_legacy_ok = false;
 // whole security property, and it is what got this wrong twice (see that
 // header). Here we only remember which addresses have earned the reserve.
 core::HandshakeBudget g_hs_budget;
+
+// Which addresses have earned the household's share of the budget, and on
+// behalf of which device. The device key is kept so that revoking a phone takes
+// its address's privilege with it, and the time so that the privilege does not
+// outlive the phone: an address is a lease, not a property.
 constexpr std::size_t kKnownIpSlots = 4;
-std::uint32_t g_known_ips[kKnownIpSlots] = {};
+constexpr std::uint32_t kKnownIpLifeMs = 6UL * 60UL * 60UL * 1000UL;  // six hours
+struct KnownIp {
+  PeerAddr addr{};
+  std::uint8_t key[32] = {};
+  std::uint32_t at_ms = 0;
+  bool used = false;
+};
+KnownIp g_known_ips[kKnownIpSlots];
 std::size_t g_known_next = 0;
 
 // Call with the lock held.
-bool ip_is_known_locked(std::uint32_t ip) {
-  if (ip == 0) return false;  // an address the server cannot see earns nothing
-  for (const auto k : g_known_ips) {
-    if (k == ip) return true;
+bool ip_is_known_locked(const PeerAddr& addr, std::uint32_t now) {
+  if (!addr.valid()) return false;  // an address the server cannot see earns nothing
+  for (const auto& k : g_known_ips) {
+    if (!k.used || !k.addr.same_peer(addr)) continue;
+    return now - k.at_ms < kKnownIpLifeMs;
   }
   return false;
 }
 
-// Call with the lock held. Remembered only after a handshake finished with a
-// key this home allows, so the reserve cannot be claimed by asking for it.
-void note_known_ip_locked(std::uint32_t ip) {
-  if (ip == 0 || ip_is_known_locked(ip)) return;
-  g_known_ips[g_known_next] = ip;
+// Call with the lock held. Recorded only once a sealed frame from this address
+// has actually opened, which proves the caller holds the key: the handshake
+// alone does not, because an IK first message can be replayed.
+void note_known_ip_locked(const PeerAddr& addr, const std::uint8_t key[32]) {
+  if (!addr.valid()) return;
+  const std::uint32_t now = now_ms();
+  for (auto& k : g_known_ips) {
+    if (k.used && k.addr.same_peer(addr)) {
+      k.at_ms = now;
+      std::memcpy(k.key, key, 32);
+      return;
+    }
+  }
+  KnownIp& k = g_known_ips[g_known_next];
+  k.addr = addr;
+  std::memcpy(k.key, key, 32);
+  k.at_ms = now;
+  k.used = true;
   g_known_next = (g_known_next + 1) % kKnownIpSlots;
 }
 
-std::uint32_t now_ms() { return static_cast<std::uint32_t>(esp_timer_get_time() / 1000); }
+// Call with the lock held. A revoked phone's address loses the privilege with
+// it — otherwise the lost phone's network would keep the household's reserve.
+void forget_known_key_locked(const std::uint8_t key[32]) {
+  for (auto& k : g_known_ips) {
+    if (k.used && std::memcmp(k.key, key, 32) == 0) k = KnownIp{};
+  }
+}
+
 
 struct Guard {
   Guard() { xSemaphoreTake(g_mu, portMAX_DELAY); }
@@ -146,47 +212,87 @@ Client* find_locked(int fd) {
   return nullptr;
 }
 
-std::uint32_t peer_ip(int fd) {
+PeerAddr peer_addr(int fd) {
+  PeerAddr out{};
   sockaddr_storage ss{};
   socklen_t len = sizeof(ss);
-  if (getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) != 0) return 0;
-  if (ss.ss_family == AF_INET) return reinterpret_cast<sockaddr_in*>(&ss)->sin_addr.s_addr;
-  if (ss.ss_family == AF_INET6) {
-    const auto* a = reinterpret_cast<sockaddr_in6*>(&ss)->sin6_addr.un.u32_addr;
-    return a[0] ^ a[1] ^ a[2] ^ a[3];
+  if (getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) != 0) return out;
+  if (ss.ss_family == AF_INET) {
+    std::memcpy(out.a, &reinterpret_cast<sockaddr_in*>(&ss)->sin_addr.s_addr, 4);
+    out.set = true;
+    return out;
   }
-  return 0;
+  if (ss.ss_family == AF_INET6) {
+    const auto* b = reinterpret_cast<const std::uint8_t*>(
+        reinterpret_cast<sockaddr_in6*>(&ss)->sin6_addr.un.u8_addr);
+    // An IPv4-mapped address (::ffff:a.b.c.d) is an IPv4 peer: treating it as
+    // v6 would give the same machine two identities, one per socket family.
+    static const std::uint8_t kMapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (std::memcmp(b, kMapped, 12) == 0) {
+      std::memcpy(out.a, b + 12, 4);
+      out.set = true;
+      return out;
+    }
+    std::memcpy(out.a, b, 16);
+    out.v6 = true;
+    out.set = true;
+  }
+  return out;
+}
+
+
+// The budget's table keys on a number, so the whole address is reduced to one —
+// but with a per-boot secret, not by folding. A fold lets a caller pick an
+// address that lands in a neighbour's bucket; a keyed hash does not, because
+// the caller does not know the key. A native IPv6 peer is reduced by its /64,
+// since one machine is routinely given a whole /64.
+std::uint32_t g_addr_salt = 0;
+
+std::uint32_t addr_key(const PeerAddr& p) {
+  if (!p.valid()) return 0;  // every unseeable address shares one bucket
+  core::Sha256 sha;
+  const std::uint8_t salt[4] = {
+      static_cast<std::uint8_t>(g_addr_salt), static_cast<std::uint8_t>(g_addr_salt >> 8),
+      static_cast<std::uint8_t>(g_addr_salt >> 16), static_cast<std::uint8_t>(g_addr_salt >> 24)};
+  sha.update(salt, sizeof(salt));
+  sha.update(p.a, p.v6 ? 8u : 4u);
+  std::uint8_t d[32];
+  sha.finish(d);
+  const std::uint32_t k = static_cast<std::uint32_t>(d[0]) | (static_cast<std::uint32_t>(d[1]) << 8) |
+                          (static_cast<std::uint32_t>(d[2]) << 16) |
+                          (static_cast<std::uint32_t>(d[3]) << 24);
+  return k == 0 ? 1u : k;  // 0 is reserved for "no address"
 }
 
 // The mutex is NOT recursive, so there are two of these on purpose: a caller
 // that already holds it must use the _locked one, or the server task blocks on
 // itself and the hub's web server never answers again.
-bool locked_out_locked(std::uint32_t ip) {
+bool locked_out_locked(const PeerAddr& ip) {
   for (auto& l : g_locks) {
-    if (l.ip == ip && l.fails >= kAuthFailLimit && now_ms() < l.until_ms) return true;
+    if (l.ip.same_addr(ip) && l.fails >= kAuthFailLimit && now_ms() < l.until_ms) return true;
   }
   return false;
 }
 
-bool locked_out(std::uint32_t ip) {
+bool locked_out(const PeerAddr& ip) {
   Guard g;
   return locked_out_locked(ip);
 }
-void note_failure(std::uint32_t ip) {
+void note_failure(const PeerAddr& ip) {
   Guard g;
   Lock* slot = nullptr;
   for (auto& l : g_locks) {
-    if (l.ip == ip) { slot = &l; break; }
+    if (l.ip.same_addr(ip)) { slot = &l; break; }
     if (slot == nullptr && l.fails == 0) slot = &l;
   }
   if (slot == nullptr) slot = &g_locks[0];  // table full: evict the first
-  if (slot->ip != ip) *slot = Lock{ip, 0, 0};
+  if (!slot->ip.same_addr(ip)) *slot = Lock{ip, 0, 0};
   ++slot->fails;
   slot->until_ms = now_ms() + kLockoutMs;
 }
-void clear_failures(std::uint32_t ip) {
+void clear_failures(const PeerAddr& ip) {
   Guard g;
-  for (auto& l : g_locks) if (l.ip == ip) l = Lock{};
+  for (auto& l : g_locks) if (l.ip.same_addr(ip)) l = Lock{};
 }
 
 std::size_t authed_count_locked() {
@@ -267,7 +373,7 @@ esp_err_t on_open(httpd_handle_t, int fd) {
     c.fd = fd;
     c.gen = ++g_gen;
     c.deadline_ms = now_ms() + kHelloTimeoutMs;
-    c.ip = peer_ip(fd);
+    c.ip = peer_addr(fd);
     c.inflight = 0;
     return ESP_OK;
   }
@@ -413,7 +519,7 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
   bool authed = false;
   bool setup_only = false;
   bool pending = false;
-  std::uint32_t ip = 0;
+  PeerAddr ip{};
   {
     Guard g;
     if (Client* c = find_locked(fd)) {
@@ -463,6 +569,10 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
       Guard g;
       Client* c = find_locked(fd);
       good = c != nullptr && g_allowed != nullptr && g_allowed->find(c->peer_pub) != nullptr;
+      // Opening this frame proves the caller holds the key, which a replay of
+      // the handshake cannot. Only now does the address earn a share of the
+      // budget kept back for the household.
+      if (good) note_known_ip_locked(c->ip, c->peer_pub);
       // A device that is waiting to be let in is a legitimate client of a very
       // small protocol: it gets the welcome that says so, and nothing else.
       if (!good && c != nullptr && c->pending) good = via_pending = true;
@@ -652,14 +762,14 @@ esp_err_t handshake(httpd_req_t* req, int fd, const std::uint8_t* in, std::size_
     return ESP_FAIL;
   }
 
-  std::uint32_t ip = 0;
+  PeerAddr ip{};
   {
     Guard g;
     Client* c = find_locked(fd);
     if (c == nullptr) return ESP_FAIL;
     ip = c->ip;
     if (locked_out_locked(ip)) return ESP_FAIL;
-    if (!g_hs_budget.allow(now_ms(), ip, ip_is_known_locked(ip))) {
+    if (!g_hs_budget.allow(now_ms(), addr_key(ip), ip_is_known_locked(ip, now_ms()))) {
       ESP_LOGW(kTag, "fd=%d: too many handshakes just now, refusing before spending the processor", fd);
       return ESP_FAIL;
     }
@@ -681,11 +791,15 @@ esp_err_t handshake(httpd_req_t* req, int fd, const std::uint8_t* in, std::size_
   {
     Guard g;
     allowed = g_allowed != nullptr && g_allowed->find(peer) != nullptr;
-    // This address belongs to the home: from now on it may draw on the part of
-    // the handshake budget kept back for the household, so a flood of
-    // strangers cannot shut the people who live here out of their own hub.
-    if (allowed) note_known_ip_locked(ip);
   }
+  // The reserve is NOT granted here, and the reason is worth keeping: an IK
+  // first message carries no freshness from the responder, so anyone who has
+  // once overheard a legitimate phone's msg1 can replay it. The replay cannot
+  // open a session — it has no private key — but it reaches exactly this line
+  // with `allowed` true. Marking the address here would hand the household's
+  // reserved budget to whoever sniffed one packet. The address earns it in
+  // on_message(), once a sealed frame has actually opened, which no replay can
+  // do.
   // A hub that has never had a device cannot have anybody inside to say yes,
   // so the queue would be a dead end: the first phone is enrolled by the
   // console or by setup, and only then does knocking mean anything.
@@ -920,6 +1034,8 @@ bool revoke_device(const std::uint8_t pub[32]) {
     if (g_allowed == nullptr) return false;
     removed = g_allowed->remove(pub);
     if (removed) {
+      // The lost phone's network loses the household's reserved budget with it.
+      forget_known_key_locked(pub);
       for (auto& c : g_clients) {
         if (c.fd >= 0 && c.sealed && std::memcmp(c.peer_pub, pub, 32) == 0) drop.push_back(c.fd);
       }
@@ -969,6 +1085,7 @@ bool start(const char* token, HubInfoFn info, bool force_plain) {
   const std::size_t n = token != nullptr ? std::strlen(token) : 0;
   if (n != 0 && (n < 8 || n > core::app::kMaxToken)) return false;
   if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  if (g_addr_salt == 0) g_addr_salt = esp_random() | 1u;  // see addr_key
   // A phone that has just reconnected fires several requests in one React tick
   // (matter.status, history, device.ota list, …), and 8 slots filled up before the
   // main loop drained them — the second request then saw `internal: busy, retry`.

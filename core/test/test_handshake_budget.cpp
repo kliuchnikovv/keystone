@@ -72,3 +72,31 @@ TEST_CASE("the window reopens") {
   CHECK_FALSE(b.allow(1000, kIpA, false));
   CHECK(b.allow(1000 + core::kHandshakeWindowMs + 1, kIpA, false));
 }
+
+TEST_CASE("a flood cannot lock the household out by filling the slot table") {
+  // The reserve is pointless if strangers can take every slot and hold it: a
+  // known address then finds no slot and is refused, which is the very thing
+  // the reserve exists to prevent. Flooding right up to the window boundary and
+  // past it must not change that.
+  // The window and the slots expire on different clocks, and that is the seam:
+  // a slot taken at the very end of one window is still live most of the way
+  // through the next. Flooding on both sides of the boundary therefore takes
+  // twice as many slots as one window's stranger allowance would suggest.
+  core::HandshakeBudget b;
+  const std::uint32_t edge = 9999;
+  for (std::uint32_t i = 0; i < 50; ++i) b.allow(edge, 0x0d000000u + i, false);
+  for (std::uint32_t i = 0; i < 50; ++i) {
+    b.allow(edge + 1, 0x0e000000u + i, false);  // the window turns over here
+  }
+  // Every slot is now inside its own live window, and the household arrives.
+  CHECK(b.allow(edge + 2, kIpA, true));
+}
+
+TEST_CASE("a known caller still cannot spend more than its own share") {
+  core::HandshakeBudget b;
+  int allowed = 0;
+  for (int i = 0; i < 20; ++i) {
+    if (b.allow(1000, kIpA, true)) ++allowed;
+  }
+  CHECK(allowed == core::kHandshakesPerPeer);
+}
