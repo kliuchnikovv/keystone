@@ -261,11 +261,20 @@ std::uint32_t addr_key(const PeerAddr& p, bool whole) {
 // that already holds it must use the _locked one, or the server task blocks on
 // itself and the hub's web server never answers again.
 bool locked_out_locked(const PeerAddr& ip) {
-  return g_locks.locked(now_ms(), addr_key(ip, false), addr_key(ip, true));
+  // A sealed caller, or one whose address holds a live lease from a device
+  // this home allows, is exempt from the prefix and global counts: there is no
+  // secret for it to guess — Noise has already settled who it is — so those
+  // counts could only shut the household out of its own hub.
+  const bool known = ip_is_known_locked(ip, now_ms());
+  return g_locks.locked(now_ms(), addr_key(ip, false), addr_key(ip, true), known);
 }
 
-bool locked_out(const PeerAddr& ip) {
+bool locked_out(const PeerAddr& ip, bool sealed) {
   Guard g;
+  if (sealed) {
+    // Judge a sealed caller by its own address alone.
+    return g_locks.locked(now_ms(), addr_key(ip, false), addr_key(ip, true), true);
+  }
   return locked_out_locked(ip);
 }
 void note_failure(const PeerAddr& ip) {
@@ -529,15 +538,15 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
       reply(req, w);
       return ESP_FAIL;
     }
-    if (locked_out(ip)) {
-      encode_error(w, -1, Err::Unauthorized, "locked out");
-      reply(req, w);
-      return ESP_FAIL;
-    }
     bool sealed_now = false;
     {
       Guard g;
       if (Client* c = find_locked(fd)) sealed_now = c->sealed;
+    }
+    if (locked_out(ip, sealed_now)) {
+      encode_error(w, -1, Err::Unauthorized, "locked out");
+      reply(req, w);
+      return ESP_FAIL;
     }
 
     bool good = false;
