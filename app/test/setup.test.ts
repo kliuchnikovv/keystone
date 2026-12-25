@@ -10,6 +10,8 @@ import { SetupClient, SetupError } from '../src/protocol/setup';
 import { generateToken, normalizeSetupCode, setupCodeProblem, formatSetupCode } from '../src/model/setup';
 import { pinnedSocketFactory } from '../tools/pinned-socket';
 import { MockHub } from '../tools/mock-hub/hub';
+import { loadDeviceIdentity } from '../src/deviceidentity';
+import { toHex } from '../src/devicekeycore';
 
 const CODE = 'HGG5YKJN2MFU';
 const wsFactory: SocketFactory = (url) => new WebSocket(url) as unknown as SocketLike;
@@ -239,5 +241,31 @@ describe('learning the hub certificate (the first connection over TLS)', () => {
     const s = new SetupClient({ url: 'wss://192.168.4.1:8443/ws', code: CODE, socketFactory: mute, connectTimeoutMs: 500 });
     setups.push(s);
     expect(await kindOf(s.connect())).toBe('unreachable');
+  });
+});
+
+describe('setting a hub up enrols this phone', () => {
+  it('hands over this device key and keeps the hub key, so the phone can come back sealed', async () => {
+    // The whole point of setup, now: it is the only moment a hub can learn its
+    // first device, and the only moment a phone can learn the hub's key.
+    // Without both halves the app refuses every later connection ('not_set_up')
+    // and the hub never requires a sealed channel at all.
+    const h = await MockHub.start({ setupCode: 'ABCDEFGHJKMN', helloTimeoutMs: 2000 });
+    try {
+      const c = new SetupClient({ url: h.url, code: 'ABCDEFGHJKMN', socketFactory: wsFactory });
+      await c.connect();
+      // The hub tells a setup client its channel key: a phone that will accept
+      // any key it is handed cannot tell the hub from somebody in front of it.
+      expect(c.hub?.hub_key).toBe(toHex(h.channelPub));
+      const key = await loadDeviceIdentity();
+      await c.apply('home', 'goodpass1', 'token-token-1', key.pub);
+      expect(h.setupRequests[0]?.key).toBe(toHex(key.pub));
+      // And the hub now knows it, so it no longer takes anybody on the token.
+      expect(h.allowedDeviceKeys.has(toHex(key.pub))).toBe(true);
+      expect(h.everEnrolled).toBe(true);
+      c.close();
+    } finally {
+      await h.close();
+    }
   });
 });

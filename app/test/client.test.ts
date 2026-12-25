@@ -1166,3 +1166,4 @@ describe('a remote bound straight to a group', () => {
     await a.req('group.del', { id });
   });
 });
+

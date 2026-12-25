@@ -64,6 +64,14 @@ export interface HubInfo {
   wifi?: { ssid: string; rssi: number; ip: string } | null;
   /** Today's sunrise and sunset, local "HH:MM"; null when unknown (no location, clock not synced, polar day/night). */
   sun?: { rise: string; set: string } | null;
+  /**
+   * The hub's Noise channel key, 64 hex characters (§3.0). Absent on a hub
+   * that has none. A phone must learn this to connect at all, and it learns it
+   * here or at setup — never from whoever answers the socket, because a client
+   * that accepts any key it is handed cannot tell the hub from somebody
+   * standing in front of it.
+   */
+  hub_key?: string;
 }
 
 export type CmpOp = 'any' | '==' | '!=' | '<' | '<=' | '>' | '>=';

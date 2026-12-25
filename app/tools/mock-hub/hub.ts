@@ -6,7 +6,7 @@ import { createServer as createHttpsServer, type Server as HttpsServer } from 'n
 import { WebSocketServer, type WebSocket, type RawData } from 'ws';
 import { x25519 } from '@noble/curves/ed25519.js';
 import { NoiseSession } from '../../src/protocol/noise';
-import { fingerprint, fromHex } from '../../src/devicekeycore';
+import { fingerprint, fromHex, toHex } from '../../src/devicekeycore';
 import {
   MAX_FRAME_BYTES,
   PROTOCOL_VERSION,
@@ -473,10 +473,29 @@ export class MockHub {
           return this.fail(c, 'unauthorized');
         }
         // A handshake that completes proves the caller holds a key, never
-        // that this home accepts it. An empty list means this mock has not
-        // been told to be fussy, which is what most tests want.
+        // that this home accepts it.
+        //
+        // This mock stands in for the hub where there is no board to test
+        // against, so it must not be laxer than the firmware in the places the
+        // firmware is strict. It used to let ANY key in for as long as its list
+        // was empty — and that is what hid, until a reviewer read the firmware,
+        // that nothing in the app ever put a first device on the hub's list.
+        //
+        // A hub with no devices now learns the first one that handshakes, the
+        // way a real hub learns the phone that sets it up, and from then on it
+        // is as fussy as the firmware: the SECOND, different key waits to be
+        // let in. So a test needs no boilerplate to get its own phone in, and
+        // no test can quietly rely on a hub that admits strangers.
         const hex = Array.from(peerStatic, (b) => b.toString(16).padStart(2, '0')).join('');
-        if (this.allowedDeviceKeys.size > 0 && !this.allowedDeviceKeys.has(hex)) {
+        if (this.allowedDeviceKeys.size === 0 && !this.everEnrolled) {
+          this.allowedDeviceKeys.add(hex);
+          this.allowedDevices.push({
+            name: 'this phone', fingerprint: fingerprint(peerStatic), kind: 'phone',
+            last_seen: Math.floor(Date.now() / 1000), key: hex,
+          });
+          this.everEnrolled = true;
+        }
+        if (!this.allowedDeviceKeys.has(hex)) {
           // Not on the list. If this home has somebody inside to ask, the
           // handshake still completes and the phone waits; if it does not,
           // there is nobody to say yes and the request would hang forever.
@@ -570,7 +589,10 @@ export class MockHub {
     }
     // The handshake already said which device this is; a token on top adds
     // nothing to check.
-    const viaNoise = c.noise !== undefined;
+    // The list is read again here, as the firmware reads it: a key revoked
+    // between the handshake and the hello must not get in on the strength of
+    // having been allowed a moment ago.
+    const viaNoise = c.noise !== undefined && (c.pending || (c.deviceKey !== undefined && this.allowedDeviceKeys.has(c.deviceKey)));
     const viaToken = viaNoise || (typeof msg.token === 'string' && constantTimeEqual(msg.token, this.opts.token));
     const typed = typeof msg.token === 'string' ? msg.token.replace(/[-\s]/g, '').toUpperCase() : '';
     const viaSetup = !viaToken && this.opts.setupCode !== null && constantTimeEqual(typed, this.opts.setupCode);
@@ -1123,15 +1145,33 @@ export class MockHub {
       case 'setup.apply': {
         // Like the real hub: validate, answer, then (after a moment) drop everyone, switch to the new network and take
         // the new token. A network that does not exist, or a wrong password, leaves it on no network, still in setup.
-        const { ssid, password, token } = args;
+        const { ssid, password, token, key } = args;
         if (typeof ssid !== 'string' || ssid.length < 1 || new TextEncoder().encode(ssid).length > 32 || /[\u0000-\u001f]/.test(ssid)) return no('bad_args', 'ssid: 1..32 bytes');
         if (typeof password !== 'string') return no('bad_args', 'password');
         const hex64 = password.length === 64 && /^[0-9a-fA-F]+$/.test(password);
         if (password !== '' && !hex64 && (password.length < 8 || password.length > 63)) return no('bad_args', 'password: empty (open network), or 8..63 characters');
         if (typeof token !== 'string' || !/^[\x21-\x7e]{8,64}$/.test(token)) return no('bad_args', 'token: 8..64 printable characters');
+        // The phone's own key, optional on the wire for an older app, and the
+        // one moment this hub can learn its first device.
+        if (key !== undefined && (typeof key !== 'string' || !/^[0-9a-f]{64}$/i.test(key))) {
+          return no('bad_args', 'key: 64 hex characters');
+        }
         const net = this.networks.find((n) => n.ssid === ssid);
         const works = !!net && (!net.secure || password === 'goodpass1');
-        this.setupRequests.push({ ssid, password, token, kept: works });
+        this.setupRequests.push({ ssid, password, token, kept: works, ...(typeof key === 'string' ? { key: key.toLowerCase() } : {}) });
+        if (typeof key === 'string') {
+          this.allowedDeviceKeys.add(key.toLowerCase());
+          this.allowedDevices.push({
+            name: 'setup',
+            fingerprint: fingerprint(fromHex(key) ?? new Uint8Array(32)),
+            kind: 'phone',
+            last_seen: Math.floor(Date.now() / 1000),
+            key: key.toLowerCase(),
+          });
+          // From now on this hub has somebody to ask, so a newcomer can queue
+          // — and it no longer takes just anybody on the token.
+          this.everEnrolled = true;
+        }
         setTimeout(() => {
           this.opts.token = token;
           this.dropAll();
@@ -1582,11 +1622,12 @@ export class MockHub {
     { ssid: 'cafe', rssi: -64, secure: false },
   ];
   readonly wifiRequests: { ssid: string; password: string; kept: boolean }[] = [];
-  /** What `setup.apply` asked for (the token is the one the hub accepts from then on). */
-  readonly setupRequests: { ssid: string; password: string; token: string; kept: boolean }[] = [];
+  /** What `setup.apply` asked for (the token is the one the hub accepts from then on; `key` is the phone's). */
+  readonly setupRequests: { ssid: string; password: string; token: string; kept: boolean; key?: string }[] = [];
   private hubInfo(): HubInfo {
     return {
       name: this.opts.name, fw: 'mock', time: Math.floor(Date.now() / 1000), tz: 'UTC', synced: true,
+      hub_key: toHex(this.channelPub),
       location: this.location,
       wifi: this.wifi,
       sun: this.location ? { rise: '06:00', set: '18:00' } : null,

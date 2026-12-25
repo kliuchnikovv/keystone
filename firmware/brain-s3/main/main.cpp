@@ -4203,7 +4203,7 @@ void start_console() {
 #endif
   reg_cmd("webtoken", "webtoken [<token>|clear] - app protocol secret (shows status without args)", &cmd_webtoken);
   reg_cmd("devices",
-          "devices [revoke <fingerprint|name> | legacy on|off] - the phones allowed to control this home",
+          "devices [add <hex-key> [name] | revoke <fingerprint|name> | legacy on|off] - the phones allowed to control this home",
           &cmd_devices);
   reg_cmd("webplain", "webplain [on|off] - allow plain ws:// next to TLS (development only)", &cmd_webplain);
   reg_cmd("unschedule", "unschedule <n> - delete a schedule", &cmd_unschedule);
@@ -4480,7 +4480,7 @@ struct AppSource {
       case core::app::Section::Pending: {
         char fp[20];
         core::DeviceKind k = core::DeviceKind::Phone;
-        return appsrv::pending_device(fp, k, static_cast<std::uint32_t>(time(nullptr))) ? 1u : 0u;
+        return appsrv::pending_device(fp, k) ? 1u : 0u;
       }
     }
     return 0;
@@ -4531,7 +4531,7 @@ struct AppSource {
       case core::app::Section::Pending: {
         char fp[20];
         core::DeviceKind k = core::DeviceKind::Phone;
-        if (appsrv::pending_device(fp, k, static_cast<std::uint32_t>(time(nullptr)))) {
+        if (appsrv::pending_device(fp, k)) {
           core::app::write_pending(w, fp, k);
         }
         break;
@@ -4627,7 +4627,7 @@ struct AppSource {
     {
       char fp[20];
       core::DeviceKind pk = core::DeviceKind::Phone;
-      if (appsrv::pending_device(fp, pk, static_cast<std::uint32_t>(time(nullptr)))) {
+      if (appsrv::pending_device(fp, pk)) {
         mix(fp, std::strlen(fp));
         mix(&pk, 1);
       }
@@ -4902,8 +4902,10 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
           // The phone that sets the hub up is its first allowed device, saved
           // before the network changes: the reply goes out over the old link,
           // and the phone comes back on the new one expecting to be known.
+          // The wall clock, because the app shows this as a date; `now` here
+          // is the loop's uptime and would print as 1970 plus a few minutes.
           if (appsrv::allow_device(dev_key, "setup", core::DeviceKind::Phone,
-                                   static_cast<std::uint32_t>(now / 1000))) {
+                                   static_cast<std::uint32_t>(time(nullptr)))) {
             persist_device_keys();
             char fp[20];
             core::DeviceKeys::fingerprint(dev_key, fp);
@@ -6026,6 +6028,36 @@ int cmd_webplain(int argc, char** argv) {
 // devices: who may control this home over the sealed channel. The fingerprint
 // is what the app shows a person, so it is what the console takes.
 int cmd_devices(int argc, char** argv) {
+  if (argc >= 2 && std::strcmp(argv[1], "add") == 0) {
+    // How a hub gets its first device without the app: setup carries the
+    // phone's key, but a hub set up by an older app, or one being brought up on
+    // a bench, would otherwise have an empty list forever — and an empty list
+    // means the sealed channel is never required and a newcomer gets no answer
+    // at all (there is nobody to ask).
+    if (argc < 3) {
+      printf("usage: devices add <64-hex-public-key> [name]\n");
+      return 1;
+    }
+    std::uint8_t pub[32];
+    if (!core::app::parse_hex_key(argv[2], pub)) {
+      printf("that is not a 64-character hex key\n");
+      return 1;
+    }
+    const char* name = argc >= 4 ? argv[3] : "console";
+    if (!appsrv::allow_device(pub, name, core::DeviceKind::Phone,
+                              static_cast<std::uint32_t>(time(nullptr)))) {
+      printf("no room: this home already has %u devices\n",
+             static_cast<unsigned>(appsrv::device_count()));
+      return 1;
+    }
+    persist_device_keys();
+    char fp[20];
+    core::DeviceKeys::fingerprint(pub, fp);
+    printf("%s (%s) may now connect\n", name, fp);
+    ESP_LOGI(kTag, "device %s (%s) allowed from the console", name, fp);
+    return 0;
+  }
+
   if (argc >= 2 && std::strcmp(argv[1], "legacy") == 0) {
     if (argc < 3 || (std::strcmp(argv[2], "on") != 0 && std::strcmp(argv[2], "off") != 0)) {
       printf("usage: devices legacy on|off\n");
@@ -6070,7 +6102,7 @@ int cmd_devices(int argc, char** argv) {
   }
 
   if (argc >= 2) {
-    printf("usage: devices [revoke <fingerprint|name> | legacy on|off]\n");
+    printf("usage: devices [add <64-hex-key> [name] | revoke <fingerprint|name> | legacy on|off]\n");
     return 1;
   }
 
@@ -7489,6 +7521,8 @@ extern "C" void app_main(void) {
           } else if (in.kind == appsrv::Inbound::Kind::Connected && in.setup_only) {
             // A setup client gets the welcome and nothing about the home.
           } else if (in.kind == appsrv::Inbound::Kind::Connected) {
+            // The server recorded that this device was heard from; NVS is ours.
+            if (in.devices_touched) persist_device_keys();
             AppSource src(reg, rules, schedule_table, timer_table, scene_store, coord, t);
             app_last_fp = src.fingerprint();
             app_send_snapshot(in.fd, src);

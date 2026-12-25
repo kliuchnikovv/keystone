@@ -244,3 +244,26 @@ describe('Mid-session disconnect', () => {
     expect(screen.queryByText(/Humidity 0%/)).toBeNull();
   });
 });
+
+describe('the app on a cold launch', () => {
+  it('waits for its own key before connecting, instead of refusing itself', async () => {
+    // The device key comes from the keychain, which takes a moment. A client
+    // built before that read finishes has no key, so it refuses its own hub as
+    // 'not_set_up' — and the app tells the person their hub's certificate
+    // changed. The hook must wait for the key, not shrug at its absence.
+    setDeviceIdentity(null);
+    try {
+      render(
+        <Home
+          settings={{ url: hub.url, token: hub.token, hubKey: hubKeyHex() }}
+          onChangeHub={() => {}}
+          clientOptions={{ socketFactory: wsFactory, backoffMs: { min: 20, max: 60 } }}
+        />,
+      );
+      // It gets in, rather than failing before the socket is even opened.
+      await screen.findByText('plug1', undefined, { timeout: 5000 });
+    } finally {
+      setDeviceIdentity(testDevice);
+    }
+  });
+});

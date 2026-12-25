@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <vector>
 
 #include "esp_err.h"
@@ -41,7 +42,11 @@ constexpr std::uint32_t kHelloTimeoutMs = 5000;
 constexpr int kMaxOutstanding = 24;  // queued frames per client before we drop it
 constexpr int kAuthFailLimit = 5;
 constexpr std::uint32_t kLockoutMs = 60000;
-constexpr std::size_t kSlots = kMaxClients + 1;  // + one connection that is still handshaking
+// Three authenticated, plus one still handshaking, plus one waiting to be let
+// in. Without the last, three connected clients and one knock would fill the
+// table and the next connection would be refused at accept — silence, where the
+// readable answer is 'busy' after the hello.
+constexpr std::size_t kSlots = kMaxClients + 2;
 
 struct Client {
   int fd = -1;
@@ -96,19 +101,53 @@ bool g_legacy_ok = false;
 // exactly as much as a welcome one. The bad-token lockout cannot help here: it
 // runs after a handshake that would never happen. The budget therefore sits on
 // the handshake itself, and checking it is free.
+// One budget for the whole hub would let anyone who can reach the port spend
+// it and starve the household's own phones — a nuisance on a LAN, the whole
+// internet through the relay. So the budget is per caller, with a global
+// ceiling behind it for a flood from many addresses at once.
 constexpr std::uint32_t kHandshakeWindowMs = 10000;
-constexpr int kHandshakesPerWindow = 5;
+constexpr int kHandshakesPerPeer = 3;
+constexpr int kHandshakesTotal = 12;
+constexpr std::size_t kPeerSlots = 6;
+struct PeerBudget {
+  std::uint32_t ip = 0;
+  std::uint32_t window_ms = 0;
+  int used = 0;
+};
+PeerBudget g_hs_peers[kPeerSlots];
 std::uint32_t g_hs_window_ms = 0;
 int g_hs_in_window = 0;
 
 // Call with the lock held. True when this connection may spend the hub's
-// processor on a handshake.
-bool handshake_budget_locked(std::uint32_t now) {
+// processor on a handshake. An unknown address takes the least-recently-used
+// slot: a flood from many addresses then shares the slots and hits the ceiling,
+// instead of each address getting a fresh allowance of its own.
+bool handshake_budget_locked(std::uint32_t now, std::uint32_t ip) {
   if (now - g_hs_window_ms >= kHandshakeWindowMs) {
     g_hs_window_ms = now;
     g_hs_in_window = 0;
   }
-  if (g_hs_in_window >= kHandshakesPerWindow) return false;
+  if (g_hs_in_window >= kHandshakesTotal) return false;
+
+  PeerBudget* slot = nullptr;
+  for (auto& p : g_hs_peers) {
+    if (p.ip == ip && ip != 0) { slot = &p; break; }
+  }
+  if (slot == nullptr) {
+    slot = &g_hs_peers[0];
+    for (auto& p : g_hs_peers) {
+      if (p.window_ms < slot->window_ms) slot = &p;
+    }
+    slot->ip = ip;
+    slot->window_ms = now;
+    slot->used = 0;
+  }
+  if (now - slot->window_ms >= kHandshakeWindowMs) {
+    slot->window_ms = now;
+    slot->used = 0;
+  }
+  if (slot->used >= kHandshakesPerPeer) return false;
+  ++slot->used;
   ++g_hs_in_window;
   return true;
 }
@@ -475,6 +514,7 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
     // Decided under the lock, answered after it: reply() seals the frame for a
     // sealed client, and sealing takes the same mutex.
     bool busy = false;
+    bool seen_changed = false;
     {
       Guard g;
       // A phone that is only asking does not take one of the three, so it is
@@ -484,6 +524,14 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
         if (Client* c = find_locked(fd)) {
           c->authed = true;
           c->setup_only = via_setup;
+          // "last seen" is read by a person deciding which of four phones to
+          // revoke, so it has to mean what it says: the moment the hub last
+          // heard from this device, on the clock the app renders as a date.
+          // A connection is rare enough to write; a frame is not.
+          if (c->sealed && !via_pending && g_allowed != nullptr) {
+            g_allowed->touch(c->peer_pub, static_cast<std::uint32_t>(time(nullptr)));
+            seen_changed = true;
+          }
         }
       }
     }
@@ -501,6 +549,7 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
     reply(req, w);
     Inbound in{};
     in.kind = via_pending ? Inbound::Kind::Pending : Inbound::Kind::Connected;
+    in.devices_touched = seen_changed;
     in.fd = fd;
     in.setup_only = via_setup;
     // The client names itself in `hello`; a browser cannot hold a key the way a
@@ -639,7 +688,7 @@ esp_err_t handshake(httpd_req_t* req, int fd, const std::uint8_t* in, std::size_
     if (c == nullptr) return ESP_FAIL;
     ip = c->ip;
     if (locked_out_locked(ip)) return ESP_FAIL;
-    if (!handshake_budget_locked(now_ms())) {
+    if (!handshake_budget_locked(now_ms(), ip)) {
       ESP_LOGW(kTag, "fd=%d: too many handshakes just now, refusing before spending the processor", fd);
       return ESP_FAIL;
     }
@@ -858,9 +907,14 @@ bool approve_pending(const char* fingerprint, const char* name, std::uint32_t no
   core::DeviceKind kind = core::DeviceKind::Phone;
   {
     Guard g;
-    if (!g_pending.waiting_at(now_s) || !g_pending.matches(fingerprint)) return false;
+    if (!g_pending.waiting_at(now_ms() / 1000) || !g_pending.matches(fingerprint)) return false;
     std::memcpy(key, g_pending.key(), 32);
     kind = g_pending.kind();
+    // Three is the limit, and a yes must not break it: a waiting phone takes no
+    // slot while it waits, so letting it in while three are connected would
+    // make four. Say no now, with the key still in the queue, rather than
+    // quietly seating a fourth.
+    if (authed_count_locked() >= kMaxClients) return false;
     if (g_allowed == nullptr || !g_allowed->add(key, name, kind, now_s)) return false;
     g_pending.clear();
     // The waiting client becomes an ordinary one in the same breath. Making it
@@ -874,9 +928,9 @@ bool approve_pending(const char* fingerprint, const char* name, std::uint32_t no
   return true;
 }
 
-bool pending_device(char fingerprint[20], core::DeviceKind& kind, std::uint32_t now_s) {
+bool pending_device(char fingerprint[20], core::DeviceKind& kind) {
   Guard g;
-  if (!g_pending.waiting_at(now_s)) return false;
+  if (!g_pending.waiting_at(now_ms() / 1000)) return false;
   core::DeviceKeys::fingerprint(g_pending.key(), fingerprint);
   kind = g_pending.kind();
   return true;
@@ -1134,7 +1188,7 @@ void tick(std::uint32_t now) {
       // A waiting phone holds a real socket, and sockets are a fixed resource
       // even though waiting costs no client slot. It goes when its request
       // does: the window closed, or a newer phone replaced it in the queue.
-      if (c.pending && (!g_pending.waiting_at(now_s) || std::memcmp(g_pending.key(), c.peer_pub, 32) != 0)) {
+      if (c.pending && (!g_pending.waiting_at(now_ms() / 1000) || std::memcmp(g_pending.key(), c.peer_pub, 32) != 0)) {
         stale[n] = c.fd;
         gens[n++] = c.gen;
       }

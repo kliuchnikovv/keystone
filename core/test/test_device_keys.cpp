@@ -319,3 +319,47 @@ TEST_CASE("a pending request does not take one of the three slots") {
   pending.clear();
   CHECK_FALSE(pending.waiting());
 }
+
+TEST_CASE("a list written by the older firmware still loads") {
+  // The name field grew from 16 bytes to 31. If a v1 blob stopped loading, an
+  // update would make the hub forget every device allowed into the home: the
+  // household is locked out of its own house, with no way back but a cable.
+  std::uint8_t blob[6 + 2 * 57] = {};
+  blob[0] = 0x4b; blob[1] = 0x56; blob[2] = 0x44; blob[3] = 0x4b;  // "KVDK" little-endian
+  blob[4] = 1;  // version 1
+  blob[5] = 2;  // two devices
+  for (std::size_t i = 0; i < 2; ++i) {
+    std::uint8_t* e = blob + 6 + i * 57;
+    for (std::size_t b = 0; b < 32; ++b) e[b] = static_cast<std::uint8_t>(i * 32 + b);
+    const char* name = i == 0 ? "kitchen" : "anna";
+    std::memcpy(e + 32, name, std::strlen(name));
+    e[48] = static_cast<std::uint8_t>(i == 0 ? core::DeviceKind::Phone : core::DeviceKind::Browser);
+    e[49] = 10;  // added_at = 10
+    e[53] = 20;  // last_seen = 20
+  }
+
+  core::DeviceKeys keys;
+  REQUIRE(keys.load(blob, sizeof(blob)));
+  CHECK(keys.count() == 2);
+  const core::DeviceKey* d = keys.at(0);
+  REQUIRE(d != nullptr);
+  CHECK(std::string(d->name) == "kitchen");
+  CHECK(d->kind == core::DeviceKind::Phone);
+  CHECK(d->added_at == 10);
+  CHECK(d->last_seen == 20);
+  d = keys.at(1);
+  REQUIRE(d != nullptr);
+  CHECK(std::string(d->name) == "anna");
+  CHECK(d->kind == core::DeviceKind::Browser);
+
+  // And it is written back in the new shape, so the longer name is available
+  // from then on.
+  std::uint8_t out[core::DeviceKeys::kMaxBlob] = {};
+  const std::size_t n = keys.save(out, sizeof(out));
+  REQUIRE(n > 0);
+  CHECK(out[4] == core::DeviceKeys::kVersion);
+  core::DeviceKeys again;
+  REQUIRE(again.load(out, n));
+  REQUIRE(again.at(0) != nullptr);
+  CHECK(std::string(again.at(0)->name) == "kitchen");
+}

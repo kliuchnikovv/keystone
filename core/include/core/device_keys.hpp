@@ -29,8 +29,14 @@ namespace core {
 /** How many devices a home may have at once. */
 inline constexpr std::size_t kMaxDeviceKeys = 8;
 
-/** How long a device's name may be, in bytes (without the terminator). */
-inline constexpr std::size_t kMaxDeviceNameBytes = 15;
+/** How long a device's name may be, in bytes (without the terminator).
+ *
+ * Thirty bytes, not fifteen, and for the same reason every other name in this
+ * project carries thirty: fifteen is the limit in CHARACTERS, and a Cyrillic
+ * character takes two bytes. At fifteen bytes a hub refused "Телефон Анны" —
+ * a name the app offered, validated and accepted — with "bad_args: name", and
+ * nothing on screen said the limit was in bytes. */
+inline constexpr std::size_t kMaxDeviceNameBytes = 30;
 
 enum class DeviceKind : std::uint8_t { Phone = 0, Browser = 1 };
 
@@ -101,9 +107,12 @@ class DeviceKeys {
   // --- the NVS blob -------------------------------------------------------
 
   static constexpr std::uint32_t kMagic = 0x4b44564bu;  // "KVDK"
-  static constexpr std::uint8_t kVersion = 1;
+  static constexpr std::uint8_t kVersion = 2;     // v1 had a 16-byte name field
+  static constexpr std::uint8_t kVersion1 = 1;
   static constexpr std::size_t kHeaderSize = 6;   // magic(4) + version(1) + count(1)
-  static constexpr std::size_t kEntrySize = 57;   // pub(32) + name(16) + kind(1) + 4 + 4
+  static constexpr std::size_t kEntrySize = 72;   // pub(32) + name(31) + kind(1) + 4 + 4
+  static constexpr std::size_t kEntrySizeV1 = 57; // pub(32) + name(16) + kind(1) + 4 + 4
+  static constexpr std::size_t kNameFieldV1 = 16;
   static constexpr std::size_t kMaxBlob = kHeaderSize + kMaxDeviceKeys * kEntrySize;
 
   /** Bytes written, or 0 if they do not fit. */
@@ -118,9 +127,9 @@ class DeviceKeys {
       const DeviceKey& k = keys_[i];
       std::memcpy(out + at, k.pub, 32);
       std::memcpy(out + at + 32, k.name, sizeof(k.name));
-      out[at + 48] = static_cast<std::uint8_t>(k.kind);
-      detail::put_u32_le(out + at + 49, k.added_at);
-      detail::put_u32_le(out + at + 53, k.last_seen);
+      out[at + 63] = static_cast<std::uint8_t>(k.kind);
+      detail::put_u32_le(out + at + 64, k.added_at);
+      detail::put_u32_le(out + at + 68, k.last_seen);
       at += kEntrySize;
     }
     return at;
@@ -134,10 +143,16 @@ class DeviceKeys {
     clear();
     if (in == nullptr || len < kHeaderSize) return false;
     if (detail::get_u32_le(in) != kMagic) return false;
-    if (in[4] != kVersion) return false;
+    // A blob written by an older firmware still loads: the alternative is a
+    // hub that forgets every allowed device on an update, which locks the
+    // household out of its own home and leaves no way back but a serial cable.
+    const bool v1 = in[4] == kVersion1;
+    if (in[4] != kVersion && !v1) return false;
+    const std::size_t entry = v1 ? kEntrySizeV1 : kEntrySize;
+    const std::size_t name_field = v1 ? kNameFieldV1 : sizeof(keys_[0].name);
     const std::size_t n = in[5];
     if (n > kMaxDeviceKeys) return false;
-    if (len < kHeaderSize + n * kEntrySize) return false;
+    if (len < kHeaderSize + n * entry) return false;
 
     // Read into a local table first, so a failure partway cannot leave half
     // the list in place.
@@ -146,14 +161,14 @@ class DeviceKeys {
     for (std::size_t i = 0; i < n; ++i) {
       DeviceKey& k = staged.keys_[i];
       std::memcpy(k.pub, in + at, 32);
-      std::memcpy(k.name, in + at + 32, sizeof(k.name));
-      k.name[sizeof(k.name) - 1] = '\0';  // a blob must not hand us a runaway string
-      const std::uint8_t kind = in[at + 48];
+      std::memcpy(k.name, in + at + 32, name_field);
+      k.name[name_field - 1] = '\0';  // a blob must not hand us a runaway string
+      const std::uint8_t kind = in[at + 32 + name_field];
       if (kind > static_cast<std::uint8_t>(DeviceKind::Browser)) return false;
       k.kind = static_cast<DeviceKind>(kind);
-      k.added_at = detail::get_u32_le(in + at + 49);
-      k.last_seen = detail::get_u32_le(in + at + 53);
-      at += kEntrySize;
+      k.added_at = detail::get_u32_le(in + at + 33 + name_field);
+      k.last_seen = detail::get_u32_le(in + at + 37 + name_field);
+      at += entry;
     }
     staged.count_ = n;
     *this = staged;

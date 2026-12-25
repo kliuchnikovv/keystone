@@ -37,6 +37,8 @@ struct Inbound {
   // Pending only: a phone or a browser, as the device said in its hello. The
   // hub cannot tell from a key; it matters because the person deciding is
   // looking at a list and needs to recognise the thing in their hand.
+  /** The device list changed (a `last_seen` was recorded): the main loop owns NVS. */
+  bool devices_touched = false;
   core::DeviceKind kind_of_device;
   std::int32_t id;
   std::int64_t entity;
@@ -109,11 +111,18 @@ bool allow_device(const std::uint8_t pub[32], const char* name, core::DeviceKind
 // the request can only approve the phone the hub is already talking to.
 // Returns false when nothing is waiting, when the window has closed, or when the
 // fingerprint names something else — all of which are "not found" to the caller.
+/* The waiting phone's clock is this server's own uptime, not the wall clock:
+   the ten-minute window is a duration, and a hub whose clock jumps when SNTP
+   lands must not lose the request somebody is looking at. Callers pass no time
+   at all, so the two sides cannot disagree about which clock it is — they did,
+   and the queue was then unreachable on any hub with a set clock. `now_s` here
+   is the wall-clock second recorded as the device's `added_at`/`last_seen`,
+   which the app shows as a date. */
 bool approve_pending(const char* fingerprint, const char* name, std::uint32_t now_s,
                      std::uint8_t out_key[32]);
 
 // What is waiting, for the snapshot. False when nothing is.
-bool pending_device(char fingerprint[20], core::DeviceKind& kind, std::uint32_t now_s);
+bool pending_device(char fingerprint[20], core::DeviceKind& kind);
 
 // Revoking also closes the sockets of that device, right now. A revoked phone
 // that keeps its channel until it happens to send something is not revoked.

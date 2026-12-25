@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
-import { deviceIdentity } from '../deviceidentity';
+import { useDeviceIdentity } from './useDeviceIdentity';
 import { fromHex } from '../devicekeycore';
 import { keystoneNet } from '../native/module';
 import { chooseSocketFactory } from '../native/platform';
@@ -30,6 +30,7 @@ export interface HubConnection {
  * `autoConnect` is false when the caller already has a live connection (the Connect
  * screen hands its client over) — then this one must not open a second socket. */
 export function useHubClient(settings: Settings, options: Partial<HubClientOptions> = {}, autoConnect = true): HubConnection {
+  const own = useDeviceIdentity();
   const client = useMemo(
     () => {
       if (isCloudUrl(settings.url)) {
@@ -39,7 +40,8 @@ export function useHubClient(settings: Settings, options: Partial<HubClientOptio
       // fingerprint there would refuse the connection (docs/relay-security.md).
       const pin = pinnedFingerprintFor(settings.url, settings.fingerprint);
       const hubKey = settings.hubKey !== undefined ? fromHex(settings.hubKey) : null;
-      const own = deviceIdentity();
+      // `own` comes from the hook below: the key is read from the keychain, and
+      // a client built before that read finishes would refuse its own hub.
       return new HubClient({
         url: settings.url,
         token: settings.token,
@@ -51,7 +53,7 @@ export function useHubClient(settings: Settings, options: Partial<HubClientOptio
       });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [settings.url, settings.token, settings.fingerprint, settings.hubKey],
+    [settings.url, settings.token, settings.fingerprint, settings.hubKey, own],
   );
   // The last known state is kept by the screen that shows the home (see
   // useStateCache): the connection may outlive the component that made it.

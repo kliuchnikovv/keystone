@@ -1889,3 +1889,20 @@ TEST_CASE("setup.apply may bring the phone's key along with the network") {
   CHECK_FALSE(parse(R"({"ssid":"home","password":"secret12","token":"abcdefgh","key":"nope"})",
                     token, key, has_key).ok);
 }
+
+TEST_CASE("device.approve takes a name in the person's own language") {
+  // The app validates 15 code points, the way every other name in this project
+  // does — the rule was widened to 30 bytes for exactly this. A hub that
+  // measures 15 BYTES refuses "Телефон Анны" (12 characters, 22 bytes) with
+  // "bad_args: name", and nothing on screen says the limit is in bytes.
+  const std::string frame =
+      R"({"type":"req","id":1,"op":"device.approve","args":{"fingerprint":"269K-44P5-MDH6-HFZS","name":"Телефон Анны"}})";
+  Reader r;
+  const ClientMsg m = decode_client(r, frame.data(), frame.size());
+  REQUIRE(m.kind == ClientMsg::Kind::Req);
+  char fp[20] = {};
+  char name[core::kMaxDeviceNameBytes + 1] = {};
+  const auto o = core::app::device_approve_parse(r, m.args, fp, sizeof(fp), name, sizeof(name));
+  CHECK(o.ok);
+  CHECK(std::string(name) == "Телефон Анны");
+}
