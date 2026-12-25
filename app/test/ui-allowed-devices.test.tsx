@@ -113,6 +113,40 @@ describe('who is allowed into the home', () => {
     // on the screen of the phone that is asking.
     await screen.findByText(fingerprint(knockPub));
     fireEvent.click(screen.getByLabelText('Let this device in'));
+    // Asked again, with the fingerprint in front of them: the queue holds one
+    // request, so a newer phone can replace this one between reading the code
+    // and tapping, and the tap would otherwise land on a device nobody read.
+    expect((await screen.findAllByText(fingerprint(knockPub))).length).toBeGreaterThan(1);
+    fireEvent.click(screen.getByLabelText('Confirm letting this device in'));
     await waitFor(() => expect(hub.allowedDeviceKeys.has(toHex(knockPub))).toBe(true));
+  });
+
+  it('approving sends the fingerprint that was reviewed, not whoever is asking now', async () => {
+    // The hub keeps one request, and a newer knock replaces it. React re-renders
+    // the row in place, so without capturing the reviewed value the person
+    // reads one code and approves another.
+    const firstPub = publicFrom(Uint8Array.from({ length: 32 }, (_, i) => (i * 31 + 13) & 0xff));
+    const secondPub = publicFrom(Uint8Array.from({ length: 32 }, (_, i) => (i * 41 + 19) & 0xff));
+    hub.pending = { key: toHex(firstPub), kind: 'phone' };
+    await renderHub();
+    await openHubTab();
+    await screen.findByText(fingerprint(firstPub));
+    fireEvent.click(screen.getByLabelText('Let this device in'));
+    await screen.findByLabelText('Confirm letting this device in');
+
+    // A different phone knocks while the dialog is open.
+    hub.pending = { key: toHex(secondPub), kind: 'phone' };
+    hub.resendSnapshot();
+    await waitFor(() => expect(screen.getAllByText(fingerprint(secondPub)).length).toBeGreaterThan(0));
+
+    fireEvent.click(screen.getByLabelText('Confirm letting this device in'));
+
+    // The device nobody read is not let in. The one that was read is gone from
+    // the queue — the hub keeps a single request — so the hub refuses that too
+    // and says so, which is the right end to this: the person is told, rather
+    // than quietly made to approve a device they never saw.
+    await waitFor(() => expect(screen.getByText(/nothing is waiting/i)).toBeTruthy());
+    expect(hub.allowedDeviceKeys.has(toHex(secondPub))).toBe(false);
+    expect(hub.allowedDeviceKeys.has(toHex(firstPub))).toBe(false);
   });
 });

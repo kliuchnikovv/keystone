@@ -114,6 +114,12 @@ export interface ConfirmDialogProps {  visible: boolean;
   title: string;
   body: string;
   confirmLabel: string;
+  /**
+   * A code the person is meant to read character by character against another
+   * screen. Its own line, in a monospace face: buried in a sentence it is
+   * neither comparable nor noticed, and an unread code makes the check theatre.
+   */
+  code?: string;
   /** The confirm button turns red for destructive acts. */
   danger?: boolean;
   onConfirm(): void;
@@ -121,7 +127,7 @@ export interface ConfirmDialogProps {  visible: boolean;
 }
 
 /** A dialog that says what will happen, in words, before it happens. */
-export function ConfirmDialog({ visible, title, body, confirmLabel, danger, onConfirm, onCancel }: ConfirmDialogProps) {
+export function ConfirmDialog({ visible, title, body, confirmLabel, code, danger, onConfirm, onCancel }: ConfirmDialogProps) {
   const t = useTheme();
   if (!visible) return null;
   return (
@@ -131,6 +137,9 @@ export function ConfirmDialog({ visible, title, body, confirmLabel, danger, onCo
         <View style={[styles.dialog, { backgroundColor: t.surface, borderColor: t.border }]}>
           <Text style={[styles.dialogTitle, { color: t.text }]}>{title}</Text>
           <Text style={[styles.dialogBody, { color: t.muted }]}>{body}</Text>
+          {code !== undefined && (
+            <Text selectable style={[styles.dialogCode, { color: t.text }]}>{code}</Text>
+          )}
           <View style={styles.dialogActions}>
             <Pressable
               accessibilityRole="button"
@@ -178,6 +187,7 @@ const styles = StyleSheet.create({
   dialog: { width: '100%', maxWidth: 380, borderRadius: 20, borderWidth: 1, padding: 20 },
   dialogTitle: { fontSize: 17, fontWeight: '700' },
   dialogBody: { fontSize: 13.5, marginTop: 6, lineHeight: 1.45 },
+  dialogCode: { fontFamily: 'monospace', fontSize: 16, letterSpacing: 1, marginTop: 8, textAlign: 'center' },
   dialogActions: { marginTop: 18, gap: 8 },
   dialogButton: { alignItems: 'center', paddingVertical: 12, borderRadius: 14, borderWidth: 1 },
 });

@@ -3,6 +3,7 @@ import { agoText } from '../model/devices';
 import type { HomeState } from '../protocol/store';
 import { isRelayUrl } from '../settings';
 import { useTheme } from './theme';
+import { useDeviceFingerprint } from '../hooks/useDeviceFingerprint';
 
 /** What the banner offers: retry the connection, or go back to the Connect screen. */
 export interface BannerAction {
@@ -99,6 +100,12 @@ export function secureHint(url: string, s: HomeState): string | null {
 
 export function Banner({ state, url, action }: { state: HomeState; url?: string; action?: BannerAction | null }) {
   const t = useTheme();
+  // This device's own fingerprint, shown while it waits to be let in. The card
+  // on the other phone says "check this matches what that device shows", and
+  // that instruction can only be followed if this device shows it. Without it
+  // the out-of-band check is theatre: whoever is approving has nothing to
+  // compare against and taps yes regardless.
+  const myFingerprint = useDeviceFingerprint();
   const n = connectionNotice(state);
   if (!n) return null;
   const hint = url ? secureHint(url, state) : null;
@@ -126,6 +133,12 @@ export function Banner({ state, url, action }: { state: HomeState; url?: string;
           </Pressable>
         ) : null}
       </View>
+      {state.status === 'pending' && myFingerprint !== null ? (
+        <>
+          <Text style={styles.hint}>This device's code — check it matches the one shown there:</Text>
+          <Text selectable style={styles.code}>{myFingerprint}</Text>
+        </>
+      ) : null}
       {hint ? <Text style={styles.hint}>{hint}</Text> : null}
     </View>
   );
@@ -136,6 +149,9 @@ const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
   text: { color: '#fff', fontWeight: '600', fontSize: 13, flex: 1 },
   hint: { color: '#fff', fontSize: 12, marginTop: 4, opacity: 0.92 },
+  // Read character by character against another screen, so 0 and O must not
+  // look alike.
+  code: { color: '#fff', fontFamily: 'monospace', fontSize: 15, letterSpacing: 1, marginTop: 2 },
   action: { paddingHorizontal: 12, paddingVertical: 5, borderRadius: 999, borderWidth: 1, borderColor: 'rgba(255,255,255,0.75)' },
   actionText: { color: '#fff', fontWeight: '600', fontSize: 12 },
 });

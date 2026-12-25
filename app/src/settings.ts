@@ -35,13 +35,21 @@ export function relayTunnelUrlFromParts(host: string, id: string): string {
   return `wss://${host}/tunnel/${id}`;
 }
 
-export type SettingsProblem = 'url' | 'token' | 'fingerprint' | null;
+export type SettingsProblem = 'url' | 'token' | 'fingerprint' | 'hub_key' | null;
 
 /** What is wrong with a connection form, if anything. */
 export function validateSettings(s: Settings): SettingsProblem {
   const u = s.url.trim();
   if (isCloudUrl(u) ? !/^https?:\/\//i.test(u) : !/^wss?:\/\/[^\s/]+(:\d+)?(\/\S*)?$/i.test(u)) return 'url';
-  if (s.token.length < 8) return 'token';
+  // 64 hex characters, as the hub console prints it. Typed by hand, so a wrong
+  // one is likely and worth naming.
+  if (s.hubKey !== undefined && s.hubKey !== '' && !/^[0-9a-f]{64}$/i.test(s.hubKey.trim())) return 'hub_key';
+  // The token is what gets the FIRST device in, over clear text, so it is
+  // required while there is no hub key. With a key the channel is sealed and
+  // the token is never sent, so asking for one would be asking for a secret
+  // that does nothing.
+  const sealed = s.hubKey !== undefined && s.hubKey !== '';
+  if (!sealed && s.token.length < 8) return 'token';
   if (s.fingerprint !== undefined && s.fingerprint !== '' && normalizeFingerprint(s.fingerprint) === null) return 'fingerprint';
   return null;
 }

@@ -302,6 +302,11 @@ export class MockHub {
   get url(): string {
     return `${this.https ? 'wss' : 'ws'}://127.0.0.1:${this.port}/ws`;
   }
+  /** Push the whole picture again, as the hub does when its structure changes. */
+  resendSnapshot(): void {
+    for (const c of this.clients) if (c.authed && !c.setupOnly && !c.pending) this.sendSnapshot(c.ws);
+  }
+
   get clientCount(): number {
     // A phone that is only asking is not a client of the home, and must not
     // count against the limit — as the firmware counts it.

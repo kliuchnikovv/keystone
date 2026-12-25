@@ -318,6 +318,10 @@ export function AllowedDevicesCard({ home, client, myFingerprint }: {
   const t = useTheme();
   const [now, setNow] = useState(() => Date.now());
   const [asking, setAsking] = useState<AllowedRow | null>(null);
+  // The request the person is being asked about, captured when they tapped. The
+  // hub holds one request and a newer knock replaces it, so the row re-renders
+  // in place: without capturing, somebody reads one code and approves another.
+  const [letting, setLetting] = useState<{ fingerprint: string; name: string } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   // What each waiting device will be called, keyed by its fingerprint: two
   // requests in a row must not inherit each other's name.
@@ -345,6 +349,7 @@ export function AllowedDevicesCard({ home, client, myFingerprint }: {
   const approve = async (fp: string, name: string) => {
     setProblem(null);
     try {
+      setLetting(null);
       await client.req('device.approve', { fingerprint: fp, name });
       setNames(({ [fp]: _gone, ...rest }) => rest);
     } catch (e) {
@@ -387,7 +392,12 @@ export function AllowedDevicesCard({ home, client, myFingerprint }: {
                 size="compact"
                 a11y="Let this device in"
                 disabled={nameProblem(names[p.fingerprint] ?? p.kindText.toLowerCase()) !== null}
-                onPress={() => void approve(p.fingerprint, names[p.fingerprint] ?? p.kindText.toLowerCase())}
+                onPress={() =>
+                  setLetting({
+                    fingerprint: p.fingerprint,
+                    name: names[p.fingerprint] ?? p.kindText.toLowerCase(),
+                  })
+                }
               />
             </View>
           </View>
@@ -427,6 +437,16 @@ export function AllowedDevicesCard({ home, client, myFingerprint }: {
       )}
 
       {problem !== null && <ErrorText text={problem} />}
+
+      <ConfirmDialog
+        visible={letting !== null}
+        title="Let this device in?"
+        body="It will be able to control everything in this home. Check this code matches the one that device is showing."
+        {...(letting !== null ? { code: letting.fingerprint } : {})}
+        confirmLabel="Confirm letting this device in"
+        onConfirm={() => letting !== null && void approve(letting.fingerprint, letting.name)}
+        onCancel={() => setLetting(null)}
+      />
 
       <ConfirmDialog
         visible={asking !== null}

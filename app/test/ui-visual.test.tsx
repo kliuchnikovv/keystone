@@ -12,7 +12,7 @@ import { DeviceSheet } from '../src/ui/DeviceSheet';
 import { Home } from '../src/ui/Home';
 import { MockHub } from '../tools/mock-hub/hub';
 import { setDeviceIdentity } from '../src/deviceidentity';
-import { publicFrom, toHex } from '../src/devicekeycore';
+import { fingerprint, publicFrom, toHex } from '../src/devicekeycore';
 
 const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLike;
 let hub: MockHub;
@@ -173,5 +173,26 @@ describe('Banner', () => {
     await screen.findByText(/did not recognise this phone/);
     fireEvent.click(screen.getByLabelText('Go to Connect'));
     expect(onChangeHub).toHaveBeenCalled();
+  });
+});
+
+describe('a phone waiting to be let in', () => {
+  it('shows its own fingerprint, because the other phone is told to compare it', async () => {
+    // The card on the other phone says "check this matches what that device
+    // shows". If this device shows it nowhere, that instruction cannot be
+    // followed and the check is theatre: whoever is approving has nothing to
+    // compare against and will tap yes regardless.
+    const otherPriv = Uint8Array.from({ length: 32 }, (_, i) => (i * 29 + 3) & 0xff);
+    setDeviceIdentity({ priv: otherPriv, pub: publicFrom(otherPriv) });
+    hub.allowedDeviceKeys.add('00'.repeat(32));
+    hub.everEnrolled = true;
+    try {
+      renderHome();
+      await screen.findByText(fingerprint(publicFrom(otherPriv)));
+    } finally {
+      setDeviceIdentity(testDevice);
+      hub.allowedDeviceKeys.clear();
+      hub.everEnrolled = false;
+    }
   });
 });
