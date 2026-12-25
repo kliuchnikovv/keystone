@@ -39,6 +39,8 @@ endif()
 
 include(CTest)  # defines BUILD_TESTING (ON by default)
 
+include(cmake/mbedtls.cmake)
+
 add_subdirectory(libhubproto)
 add_subdirectory(core)
 

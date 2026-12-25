@@ -9,6 +9,7 @@ add_library(core STATIC
   src/placeholder.cpp
   src/uart_transport.cpp
   src/sha256.cpp
+  src/crypto_mbedtls.cpp
   src/ota_receiver.cpp
   src/ota_sender.cpp
   src/device_ota_receiver.cpp
@@ -17,4 +18,4 @@ add_library(core STATIC
 target_include_directories(core PUBLIC include)
 target_link_libraries(core
   PUBLIC hubproto
-  PRIVATE keystone_warnings)
+  PRIVATE keystone_warnings MbedTLS::mbedcrypto)
