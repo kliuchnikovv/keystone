@@ -16,6 +16,7 @@ import {
   type Chip,
   type Days,
   type DeviceOtaPhase,
+  type AllowedDevice,
   type Entity,
   type ErrorCode,
   type HistoryEvent,
@@ -102,6 +103,8 @@ interface ClientInfo {
   helloTimer: ReturnType<typeof setTimeout>;
   /** The sealed channel, once this client starts the handshake. */
   noise?: NoiseSession;
+  /** Whose device key opened it, in hex: what revoking matches against. */
+  deviceKey?: string;
   /**
    * Waiting to be let in: a sealed channel and the welcome that says so, and
    * nothing else. It does not count towards the client limit — a stranger
@@ -230,6 +233,12 @@ export class MockHub {
   everEnrolled = false;
   /** The one phone waiting to be let in: its key, and what it calls itself. */
   pending: { key: string; kind: 'phone' | 'browser' } | null = null;
+  /**
+   * Who is allowed in, as the snapshot shows it. The key is kept beside each row
+   * because revoking closes that device's sockets, which the real hub does from
+   * the key; it is never put on the wire.
+   */
+  readonly allowedDevices: (AllowedDevice & { key: string })[] = [];
   readonly opts: Required<MockHubOptions>;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   /** When set, every command is answered with this ACK status (and changes nothing unless 'ok'). */
@@ -471,6 +480,7 @@ export class MockHub {
           this.pending = { key: hex, kind: 'phone' };
         }
         c.noise = session;
+        c.deviceKey = hex;
         c.ws.send(session.writeMessage2());
         return;
       }
@@ -504,6 +514,20 @@ export class MockHub {
       return this.hello(c, msg);
     }
     const id = typeof msg.id === 'number' ? msg.id : undefined;
+    // A phone waiting to be let in is authenticated — the hub knows which
+    // device it is — and authorised for nothing. Above all it must not be able
+    // to approve itself, which would make the queue a formality.
+    if (c.pending && (msg.type === 'cmd' || msg.type === 'req')) {
+      const why = { code: 'unauthorized', message: 'waiting to be let in' } as const;
+      // A `res` must carry the id it answers; without one there is nothing to
+      // answer, so that is a bad request rather than an unauthorised one.
+      if (msg.type === 'req') {
+        return id === undefined
+          ? this.sendTo(c.ws, { type: 'error', code: 'bad_args', message: 'missing id' })
+          : this.sendTo(c.ws, { type: 'res', id, ok: false, ...why });
+      }
+      return this.sendTo(c.ws, { type: 'error', ...(id !== undefined ? { id } : {}), ...why });
+    }
     switch (msg.type) {
       case 'cmd':
         if (c.setupOnly) return this.sendTo(c.ws, { type: 'error', ...(id !== undefined ? { id } : {}), code: 'unsupported', message: 'setup only' });
@@ -576,7 +600,10 @@ export class MockHub {
     this.sendTo(c.ws, {
       type: 'welcome',
       v: PROTOCOL_VERSION,
-      hub: this.hubInfo(),
+      // A phone that has not been let in is told the hub's name and nothing
+      // else: where the home is, what network it is on and when its sun sets
+      // are all facts about the household.
+      hub: c.pending ? { name: this.hubInfo().name, fw: '', time: 0, tz: 'UTC', synced: false } : this.hubInfo(),
       ...(viaSetup ? { setup: true } : {}),
       ...(c.pending ? { pending: true } : {}),
     });
@@ -603,6 +630,7 @@ export class MockHub {
               scenes: this.scenes,
               buttons: this.buttons.map((b) => ({ ...b, bound_to: b.bound_to ?? 0 })),
               groups: this.groups,
+              devices: this.allowedDevices.map(({ key, ...d }) => d),
               // Whoever opens the app after the knock still has to be able to
               // say yes, so the request travels in the snapshot as well.
               pending:
@@ -618,7 +646,7 @@ export class MockHub {
 
   /** Re-send the snapshot to every client (what the real hub does after an event overflow). */
   resync(): void {
-    for (const c of this.clients) if (c.authed && !c.setupOnly) this.sendSnapshot(c.ws);
+    for (const c of this.clients) if (c.authed && !c.setupOnly && !c.pending) this.sendSnapshot(c.ws);
   }
 
   /** Add `count` plain switches (ids from 0x0200) to the home, before clients connect. */
@@ -1321,6 +1349,24 @@ export class MockHub {
         this.wifiForgetCalls += 1;
         return ok();
       }
+      case 'device.list':
+        // Nothing to do: the list is a snapshot section. Here so an app can ask
+        // without guessing, as the firmware does.
+        return ok();
+      case 'device.revoke': {
+        const { fingerprint: want } = args;
+        if (typeof want !== 'string' || want === '') return no('bad_args', 'fingerprint');
+        const i = this.allowedDevices.findIndex((d) => d.fingerprint === want);
+        if (i < 0) return no('not_found', 'no such device');
+        const [gone] = this.allowedDevices.splice(i, 1);
+        this.allowedDeviceKeys.delete(gone!.key);
+        // A device whose key is gone but whose socket stays open is not revoked.
+        for (const other of this.clients) {
+          if (other.deviceKey === gone!.key) other.ws.close();
+          else if (other.authed) this.sendSnapshot(other.ws);
+        }
+        return ok();
+      }
       case 'device.approve': {
         const { fingerprint: want, name } = args;
         if (typeof want !== 'string' || want === '') return no('bad_args', 'fingerprint');
@@ -1332,6 +1378,13 @@ export class MockHub {
         const key = fromHex(this.pending.key) ?? new Uint8Array(32);
         if (fingerprint(key) !== want) return no('not_found', 'nothing is waiting under that fingerprint');
         this.allowedDeviceKeys.add(this.pending.key);
+        this.allowedDevices.push({
+          name,
+          fingerprint: want,
+          kind: this.pending.kind,
+          last_seen: 0,
+          key: this.pending.key,
+        });
         this.pending = null;
         for (const other of this.clients) {
           if (other.pending && other.noise !== undefined) {
@@ -1572,7 +1625,7 @@ export class MockHub {
     ws.send(text);
   }
   private broadcast(m: ServerMessage): void {
-    for (const c of this.clients) if (c.authed && !c.setupOnly) this.sendTo(c.ws, m);
+    for (const c of this.clients) if (c.authed && !c.setupOnly && !c.pending) this.sendTo(c.ws, m);
   }
 }
 

@@ -402,12 +402,14 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
 
   bool authed = false;
   bool setup_only = false;
+  bool pending = false;
   std::uint32_t ip = 0;
   {
     Guard g;
     if (Client* c = find_locked(fd)) {
       authed = c->authed;
       setup_only = c->setup_only;
+      pending = c->pending;
       ip = c->ip;
     }
   }
@@ -491,7 +493,10 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
       return ESP_FAIL;
     }
     HubInfo info{"home", "?", 0, "UTC", false};
-    if (g_info != nullptr) g_info(info);
+    // Where the home is, what network it is on and when its sun sets are facts
+    // about the household. A phone that has not been let in learns the hub's
+    // name and that it is waiting; the full picture comes with the yes.
+    if (g_info != nullptr && !via_pending) g_info(info);
     encode_welcome(w, info, via_setup, via_pending);
     reply(req, w);
     Inbound in{};
@@ -515,6 +520,16 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
     ESP_LOGI(kTag, "client fd=%d authenticated%s (%u/%u), heap free %u", fd, via_setup ? " with the setup code" : "",
              static_cast<unsigned>(client_count()), static_cast<unsigned>(kMaxClients),
              static_cast<unsigned>(esp_get_free_heap_size()));
+    return ESP_OK;
+  }
+
+  // A phone waiting to be let in is authenticated in the sense that the hub
+  // knows which device it is, and authorised for nothing. The two must not be
+  // confused: above all it must not be able to send `device.approve` for
+  // itself, which would make the whole queue a formality.
+  if (pending && (m.kind == ClientMsg::Kind::Cmd || m.kind == ClientMsg::Kind::Req)) {
+    encode_error(w, m.has_id ? m.id : -1, Err::Unauthorized, "waiting to be let in");
+    post(fd, w);
     return ESP_OK;
   }
 
@@ -1084,7 +1099,7 @@ void broadcast(const char* data, std::size_t len) {
   {
     Guard g;
     // A setup client sees only the answers to its own requests, never the home's events.
-    for (auto& c : g_clients) if (c.fd >= 0 && c.authed && !c.setup_only) fds[n++] = c.fd;
+    for (auto& c : g_clients) if (c.fd >= 0 && c.authed && !c.setup_only && !c.pending) fds[n++] = c.fd;
   }
   for (std::size_t i = 0; i < n; ++i) send(fds[i], data, len);
 }
@@ -1108,15 +1123,26 @@ void tick(std::uint32_t now) {
   std::size_t n = 0;
   {
     Guard g;
+    const std::uint32_t now_s = now / 1000;
     for (auto& c : g_clients) {
-      if (c.fd >= 0 && !c.authed && static_cast<std::int32_t>(now - c.deadline_ms) > 0) {
+      if (c.fd < 0) continue;
+      if (!c.authed && static_cast<std::int32_t>(now - c.deadline_ms) > 0) {
+        stale[n] = c.fd;
+        gens[n++] = c.gen;
+        continue;
+      }
+      // A waiting phone holds a real socket, and sockets are a fixed resource
+      // even though waiting costs no client slot. It goes when its request
+      // does: the window closed, or a newer phone replaced it in the queue.
+      if (c.pending && (!g_pending.waiting_at(now_s) || std::memcmp(g_pending.key(), c.peer_pub, 32) != 0)) {
         stale[n] = c.fd;
         gens[n++] = c.gen;
       }
     }
   }
   for (std::size_t i = 0; i < n; ++i) {
-    ESP_LOGW(kTag, "fd=%d: no hello within %u ms, closing", stale[i], static_cast<unsigned>(kHelloTimeoutMs));
+    ESP_LOGW(kTag, "fd=%d: no hello within %u ms, or a request that is over; closing", stale[i],
+             static_cast<unsigned>(kHelloTimeoutMs));
     queue(stale[i], gens[i], true, nullptr, 0);
   }
 }

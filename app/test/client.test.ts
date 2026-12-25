@@ -5,8 +5,13 @@ import { HubClient, HubError, type HubClientOptions, type SocketLike } from '../
 import { attrValue, initialState, type HomeState } from '../src/protocol/store';
 import { MockHub, MAX_CLIENTS, defaultEntities } from '../tools/mock-hub/hub';
 import { fingerprint, publicFrom, toHex } from '../src/devicekeycore';
+import { NoiseSession } from '../src/protocol/noise';
 
 const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLike;
+
+/** A hub refuses a request either as `error` or as `res ok=false`; both are a no. */
+const refused = (m: Record<string, unknown>): boolean =>
+  m.type === 'error' || (m.type === 'res' && m.ok === false);
 
 let hub: MockHub;
 const clients: HubClient[] = [];
@@ -201,6 +206,63 @@ describe('handshake', () => {
 
     knocking.close();
     inside.close();
+    hub.allowedDeviceKeys.clear();
+    hub.everEnrolled = false;
+  });
+
+  it('a waiting phone can do nothing at all — above all, let itself in', async () => {
+    // The queue is worthless if the phone in it can approve itself or read the
+    // home while it waits. A waiting client is authenticated in the sense that
+    // the hub knows which device it is; it is not authorised for anything, and
+    // the two must not be confused.
+    //
+    // Driven over a raw socket on purpose. HubClient refuses to send a request
+    // while it is not ready, so a test through it would prove that the app does
+    // not ask — not that the hub does not allow. The hub is what is on trial.
+    const otherPriv = Uint8Array.from({ length: 32 }, (_, i) => (i * 17 + 9) & 0xff);
+    const otherPub = publicFrom(otherPriv);
+    hub.allowedDeviceKeys.add(toHex(testDeviceKey.pub));
+    hub.everEnrolled = true;
+
+    const ws = new NodeWebSocket(hub.url);
+    ws.binaryType = 'arraybuffer';
+    const session = NoiseSession.forDevice(otherPriv);
+    const seen: Record<string, unknown>[] = [];
+    await new Promise<void>((r) => ws.on('open', () => r()));
+    ws.on('message', (d: ArrayBuffer | Buffer, isBinary: boolean) => {
+      const bytes = new Uint8Array(d as ArrayBuffer);
+      if (!session.done) {
+        session.readMessage2(bytes);
+        return;
+      }
+      if (isBinary) seen.push(JSON.parse(Buffer.from(session.open(bytes)).toString('utf8')));
+    });
+    const sealedSend = (o: unknown) => ws.send(session.seal(new TextEncoder().encode(JSON.stringify(o))));
+    ws.send(session.writeMessage1(hub.channelPub));
+    await until(() => session.done, 'the handshake finished');
+    sealedSend({ type: 'hello', v: 1, client: 'raw' });
+    await until(() => seen.some((m) => m.type === 'welcome'), 'the welcome arrived');
+    expect(seen.find((m) => m.type === 'welcome')?.pending).toBe(true);
+    // No snapshot: the home is not shown to somebody who has not been let in.
+    expect(seen.some((m) => m.type === 'snapshot')).toBe(false);
+
+    // Itself, by the fingerprint it can work out from its own key.
+    sealedSend({ type: 'req', id: 1, op: 'device.approve', args: { fingerprint: fingerprint(otherPub), name: 'myself' } });
+    await until(() => seen.some((m) => m.id === 1), 'the hub answered');
+    expect(refused(seen.find((m) => m.id === 1)!)).toBe(true);
+    expect(hub.allowedDeviceKeys.has(toHex(otherPub))).toBe(false);
+
+    // And nothing else either: no other request, no command, no state events.
+    sealedSend({ type: 'req', id: 2, op: 'device.list' });
+    sealedSend({ type: 'cmd', id: 3, entity: 0x0100, attr: 0x01, value: true });
+    await until(() => seen.some((m) => m.id === 2) && seen.some((m) => m.id === 3), 'both refused');
+    for (const id of [2, 3]) expect([id, refused(seen.find((x) => x.id === id)!)]).toEqual([id, true]);
+    const before = seen.length;
+    hub.setValue(0x0100, 0x01, true);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(seen.slice(before).filter((m) => m.type === 'state')).toEqual([]);
+
+    ws.close();
     hub.allowedDeviceKeys.clear();
     hub.everEnrolled = false;
   });
