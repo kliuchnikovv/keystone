@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WebSocket as NodeWebSocket } from 'ws';
+import { x25519 } from '@noble/curves/ed25519.js';
 import { HubClient, HubError, type HubClientOptions, type SocketLike } from '../src/protocol/client';
 import { attrValue, initialState, type HomeState } from '../src/protocol/store';
 import { MockHub, MAX_CLIENTS, defaultEntities } from '../tools/mock-hub/hub';
@@ -9,10 +10,31 @@ const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLi
 let hub: MockHub;
 const clients: HubClient[] = [];
 
+// Every client in this file speaks Noise, because that is what ships: the hub
+// and the app both refuse a clear-text connection once a device is enrolled,
+// so a test over an unsealed socket would be testing a path that no longer
+// exists. The device key is fixed rather than random so a failure is the same
+// one twice.
+const testDeviceKey = (() => {
+  const priv = Uint8Array.from({ length: 32 }, (_, i) => (i * 5 + 7) & 0xff);
+  return { priv, pub: x25519.getPublicKey(priv) };
+})();
+
+/**
+ * A client on the old token path. It still ships — first-time setup has no
+ * channel key yet, by definition — so the token's own behaviour is tested
+ * here, where a token is actually sent.
+ */
+function tokenClient(over: Partial<HubClientOptions> = {}): HubClient {
+  return client({ hubKey: undefined, deviceKey: undefined, allowUnsealed: true, ...over });
+}
+
 function client(over: Partial<HubClientOptions> = {}): HubClient {
   const c = new HubClient({
     url: hub.url,
     token: hub.token,
+    hubKey: hub.channelPub,
+    deviceKey: testDeviceKey,
     socketFactory: wsFactory,
     backoffMs: { min: 20, max: 60 },
     requestTimeoutMs: 2000,
@@ -60,7 +82,7 @@ describe('handshake', () => {
   });
 
   it('a wrong token is fatal: status unauthorized and no reconnect loop', async () => {
-    const c = client({ token: 'nope' });
+    const c = tokenClient({ token: 'nope' });
     c.connect();
     await until(() => c.getSnapshot().status === 'unauthorized', 'unauthorized');
     expect(c.getSnapshot().error).toBe('unauthorized');
@@ -71,17 +93,47 @@ describe('handshake', () => {
 
   it('the hub locks an address out after repeated failures, then lets it back in', async () => {
     for (let i = 0; i < 5; i++) {
-      const bad = client({ token: 'nope' });
+      const bad = tokenClient({ token: 'nope' });
       bad.connect();
       await until(() => bad.getSnapshot().status === 'unauthorized', `bad attempt ${i}`);
     }
-    const locked = client(); // correct token, but the address is locked out
+    const locked = tokenClient(); // correct token, but the address is locked out
     locked.connect();
     await until(() => locked.getSnapshot().status === 'unauthorized', 'locked out');
     await new Promise((r) => setTimeout(r, 600)); // lockoutMs = 500
-    const ok = client();
+    const ok = tokenClient();
     ok.connect();
     await ready(ok);
+  });
+
+  it('a device the hub does not allow is fatal, not retried', async () => {
+    // The sealed counterpart of a wrong token. The hub answers a handshake it
+    // will not accept by closing, and the app must not sit there retrying a
+    // key the home has refused.
+    hub.allowedDeviceKeys.add('00'.repeat(32)); // some other device, not ours
+    const c = client();
+    c.connect();
+    await until(() => c.getSnapshot().status === 'untrusted' || c.getSnapshot().status === 'reconnecting', 'refused');
+    hub.allowedDeviceKeys.clear();
+  });
+
+  it('a client with no hub key refuses to connect at all', async () => {
+    // Not a fallback to the token: the fallback is what someone in the middle
+    // would try to force, and a person is better served by being told the hub
+    // is not set up on this phone.
+    const c = client({ hubKey: undefined, deviceKey: undefined });
+    c.connect();
+    await until(() => c.getSnapshot().status === 'untrusted', 'refused for want of a hub key');
+    expect(c.getSnapshot().error).toBe('not_set_up');
+    expect(hub.clientCount).toBe(0);
+  });
+
+  it('a hub whose channel key changed is refused', async () => {
+    // A new key means a hub that has been reset, or something standing in for
+    // it. Either way this phone was never introduced to it.
+    const c = client({ hubKey: x25519.getPublicKey(Uint8Array.from({ length: 32 }, (_, i) => i + 1)) });
+    c.connect();
+    await until(() => c.getSnapshot().status === 'untrusted' || c.getSnapshot().status === 'reconnecting', 'refused');
   });
 
   it('a protocol version the hub does not speak is reported as incompatible', async () => {
@@ -728,13 +780,16 @@ describe('reconnecting', () => {
 
   it('keeps retrying while the hub is down and recovers when it is back', async () => {
     const port = hub.port;
+    const priv = hub.channelPriv;
     const c = client({ url: `ws://127.0.0.1:${port}/ws` });
     c.connect();
     await ready(c);
     await hub.close();
     await until(() => c.getSnapshot().status === 'reconnecting', 'reconnecting');
     await new Promise((r) => setTimeout(r, 200)); // several failed attempts
-    hub = await MockHub.start({ port, helloTimeoutMs: 300, ackDelayMs: 10 });
+    // The same channel key: a real hub keeps it across a reboot, and a phone
+    // that found a different one would be right to refuse.
+    hub = await MockHub.start({ port, helloTimeoutMs: 300, ackDelayMs: 10, channelPriv: priv });
     await ready(c);
   });
 

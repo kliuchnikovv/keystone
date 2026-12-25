@@ -7,6 +7,14 @@ export interface Settings {
   token: string;
   /** SHA-256 of the hub's certificate to trust (wss:// to a self-signed hub), canonical "AA:BB:…". */
   fingerprint?: string;
+  /**
+   * The hub's Noise channel key, 64 hex characters. This is what makes the
+   * connection end-to-end: a relay carries bytes it cannot read. It comes
+   * from `setup.apply` or from the hub over Bluetooth, and without it the app
+   * does not connect at all — it says the hub is not set up on this phone
+   * rather than falling back to the token.
+   */
+  hubKey?: string;
 }
 
 export interface KeyValueStore {

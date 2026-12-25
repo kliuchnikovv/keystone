@@ -4,6 +4,8 @@
 // failed-auth lockout, validation, re-broadcast after mutations).
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import { WebSocketServer, type WebSocket, type RawData } from 'ws';
+import { x25519 } from '@noble/curves/ed25519.js';
+import { NoiseSession } from '../../src/protocol/noise';
 import {
   MAX_FRAME_BYTES,
   PROTOCOL_VERSION,
@@ -51,6 +53,13 @@ export interface MockHubOptions {
   port?: number;
   token?: string;
   helloTimeoutMs?: number;
+  /**
+   * The hub's Noise channel key. A real hub keeps this in NVS and so has the
+   * same one after a reboot; pass it to a restarted mock for the same effect.
+   * Without it a restart is, as far as a phone can tell, a different hub —
+   * which is the right answer, and why this has to be said explicitly.
+   */
+  channelPriv?: Uint8Array;
   /** Delay before the chip's ACK follows `accepted`. */
   ackDelayMs?: number;
   lockoutMs?: number;
@@ -89,6 +98,8 @@ interface ClientInfo {
   /** Signed in with the setup code. */
   setupOnly: boolean;
   helloTimer: ReturnType<typeof setTimeout>;
+  /** The sealed channel, once this client starts the handshake. */
+  noise?: NoiseSession;
 }
 
 const DEVICE_FIRST_ENTITY = 0x0100;
@@ -194,6 +205,15 @@ export class MockHub {
   private seq = 1;
   /** How many `hello` frames the hub has received (a pinned client must send none to a wrong server). */
   helloCount = 0;
+  /**
+   * The hub's Noise channel key. A real hub makes this once and keeps it in
+   * NVS; the mock makes a fresh one per run, which is right for a test — a
+   * client that assumes it knows the key without asking should fail.
+   */
+  readonly channelPriv: Uint8Array;
+  readonly channelPub: Uint8Array;
+  /** The devices allowed on the sealed channel, by public key (hex). */
+  readonly allowedDeviceKeys = new Set<string>();
   readonly opts: Required<MockHubOptions>;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   /** When set, every command is answered with this ACK status (and changes nothing unless 'ok'). */
@@ -211,6 +231,8 @@ export class MockHub {
     this.wss = wss;
     this.opts = opts;
     this.token = opts.token;
+    this.channelPriv = opts.channelPriv;
+    this.channelPub = x25519.getPublicKey(this.channelPriv);
     this.record({ kind: 'boot', what: 'power_on' });
     wss.on('connection', (ws, req) => this.onConnection(ws, req.socket.remoteAddress ?? '?'));
     if (opts.heartbeatMs > 0) {
@@ -223,6 +245,7 @@ export class MockHub {
     const opts: Required<MockHubOptions> = {
       port: 0,
       token: 'test-token',
+      channelPriv: freshSecret(),
       helloTimeoutMs: 5000,
       ackDelayMs: 20,
       lockoutMs: 60_000,
@@ -385,11 +408,6 @@ export class MockHub {
       ws.close();
       return;
     }
-    if (this.clientCount >= MAX_CLIENTS) {
-      this.sendTo(ws, { type: 'error', code: 'busy' });
-      ws.close();
-      return;
-    }
     const client: ClientInfo = {
       ws,
       ip,
@@ -410,8 +428,42 @@ export class MockHub {
   }
 
   private onFrame(c: ClientInfo, data: RawData, isBinary: boolean): void {
-    if (isBinary) return this.fail(c, 'bad_json');
-    const text = data.toString('utf8');
+    if (isBinary) {
+      const bytes = toBytes(data);
+      if (c.noise === undefined) {
+        // The first binary frame is message 1 of the handshake.
+        const session = NoiseSession.forResponder(this.channelPriv);
+        let peerStatic: Uint8Array;
+        try {
+          ({ peerStatic } = session.readMessage1(bytes));
+        } catch {
+          return this.fail(c, 'unauthorized');
+        }
+        // A handshake that completes proves the caller holds a key, never
+        // that this home accepts it. An empty list means this mock has not
+        // been told to be fussy, which is what most tests want.
+        const hex = Array.from(peerStatic, (b) => b.toString(16).padStart(2, '0')).join('');
+        if (this.allowedDeviceKeys.size > 0 && !this.allowedDeviceKeys.has(hex)) {
+          return this.fail(c, 'unauthorized');
+        }
+        c.noise = session;
+        c.ws.send(session.writeMessage2());
+        return;
+      }
+      let plain: Uint8Array;
+      try {
+        plain = c.noise.open(bytes);
+      } catch {
+        return this.fail(c, 'bad_json');
+      }
+      return this.onText(c, Buffer.from(plain).toString('utf8'));
+    }
+    // A sealed channel never goes back to clear text.
+    if (c.noise !== undefined) return this.fail(c, 'bad_json');
+    return this.onText(c, data.toString('utf8'));
+  }
+
+  private onText(c: ClientInfo, text: string): void {
     if (text.length > MAX_FRAME_BYTES) return this.fail(c, 'too_large');
     let msg: Record<string, unknown>;
     try {
@@ -449,12 +501,22 @@ export class MockHub {
   }
 
   private hello(c: ClientInfo, msg: Record<string, unknown>): void {
+    // Counted here rather than at accept, as the firmware does: the answer
+    // then travels on the sealed channel, where a client can read it.
+    if (this.clientCount >= MAX_CLIENTS) {
+      this.sendTo(c.ws, { type: 'error', code: 'busy' });
+      c.ws.close();
+      return;
+    }
     if (msg.v !== PROTOCOL_VERSION) {
       this.sendTo(c.ws, { type: 'error', code: 'version' });
       c.ws.close();
       return;
     }
-    const viaToken = typeof msg.token === 'string' && constantTimeEqual(msg.token, this.opts.token);
+    // The handshake already said which device this is; a token on top adds
+    // nothing to check.
+    const viaNoise = c.noise !== undefined;
+    const viaToken = viaNoise || (typeof msg.token === 'string' && constantTimeEqual(msg.token, this.opts.token));
     const typed = typeof msg.token === 'string' ? msg.token.replace(/[-\s]/g, '').toUpperCase() : '';
     const viaSetup = !viaToken && this.opts.setupCode !== null && constantTimeEqual(typed, this.opts.setupCode);
     if (!viaToken && !viaSetup) {
@@ -1417,11 +1479,30 @@ export class MockHub {
   }
 
   private sendTo(ws: WebSocket, m: ServerMessage): void {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(m));
+    if (ws.readyState !== ws.OPEN) return;
+    const text = JSON.stringify(m);
+    const c = [...this.clients].find((x) => x.ws === ws);
+    if (c?.noise !== undefined && c.noise.done) {
+      ws.send(c.noise.seal(new TextEncoder().encode(text)));
+      return;
+    }
+    ws.send(text);
   }
   private broadcast(m: ServerMessage): void {
     for (const c of this.clients) if (c.authed && !c.setupOnly) this.sendTo(c.ws, m);
   }
+}
+
+function freshSecret(): Uint8Array {
+  const u = x25519.utils as { randomSecretKey?: () => Uint8Array; randomPrivateKey?: () => Uint8Array };
+  return (u.randomSecretKey ?? u.randomPrivateKey)!();
+}
+
+/** `ws` hands a binary frame over as a Buffer, or as a list of them. */
+function toBytes(data: RawData): Uint8Array {
+  if (Array.isArray(data)) return new Uint8Array(Buffer.concat(data));
+  if (Buffer.isBuffer(data)) return new Uint8Array(data);
+  return new Uint8Array(data as ArrayBuffer);
 }
 
 function isTimePoint(v: unknown): boolean {

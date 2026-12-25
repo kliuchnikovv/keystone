@@ -7,9 +7,20 @@ import type { SocketLike } from '../src/protocol/client';
 import { Home } from '../src/ui/Home';
 import type { ThemeMode } from '../src/ui/theme';
 import { MockHub } from '../tools/mock-hub/hub';
+import { setDeviceIdentity } from '../src/deviceidentity';
+import { publicFrom, toHex } from '../src/devicekeycore';
 
 const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLike;
 let hub: MockHub;
+
+// The app refuses a hub it does not know, so these tests say which hub this is
+// — the same thing a phone learns at setup — and which device they are.
+const hubKeyHex = (): string => toHex(hub.channelPub);
+const testDevice = (() => {
+  const priv = Uint8Array.from({ length: 32 }, (_, i) => (i * 5 + 7) & 0xff);
+  return { priv, pub: publicFrom(priv) };
+})();
+setDeviceIdentity(testDevice);
 
 beforeEach(async () => {
   hub = await MockHub.start({ helloTimeoutMs: 500, ackDelayMs: 10 });
@@ -28,7 +39,7 @@ type Door = 'Hub & health' | 'Network' | 'Firmware updates' | 'Location' | 'Hist
 async function openHub(props: { onUseRelay?(url: string): void; mode?: ThemeMode; onMode?(m: ThemeMode): void } = {}, door: Door = 'Hub & health') {
   render(
     <Home
-      settings={{ url: hub.url, token: hub.token }}
+      settings={{ url: hub.url, token: hub.token, hubKey: hubKeyHex() }}
       onChangeHub={() => {}}
       {...props}
       clientOptions={{ socketFactory: wsFactory, backoffMs: { min: 20, max: 60 }, requestTimeoutMs: 2000 }}

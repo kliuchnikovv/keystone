@@ -26,17 +26,34 @@ export function connectionNotice(s: HomeState): { text: string; tone: 'warn' | '
     case 'incompatible':
       return { text: 'This app and the hub speak different protocol versions', tone: 'bad' };
     case 'untrusted':
-      return {
-        text:
-          s.error === 'pin_unsupported'
-            ? Platform.OS === 'web'
-              ? "This browser can't pin a certificate. Use the mobile app."
-              : "This build can't verify the hub's certificate fingerprint. Clear the fingerprint, or use a build with certificate pinning."
-            : "This hub's certificate changed. Someone may be intercepting the connection.",
-        tone: 'bad',
-      };
+      return { text: untrustedText(s.error), tone: 'bad' };
     case 'closed':
       return { text: `Not connected${staleNote(s)}`, tone: 'bad' };
+  }
+}
+
+/**
+ * Why a connection was refused outright. Each of these means something
+ * different to the person, and the wrong one sends them looking in the wrong
+ * place: "someone may be intercepting" about a hub that was simply never set
+ * up on this phone is both alarming and useless.
+ */
+function untrustedText(error: string | null): string {
+  switch (error) {
+    case 'pin_unsupported':
+      return Platform.OS === 'web'
+        ? "This browser can't pin a certificate. Use the mobile app."
+        : "This build can't verify the hub's certificate fingerprint. Clear the fingerprint, or use a build with certificate pinning.";
+    case 'not_set_up':
+      return 'This hub has not been set up on this phone. Set it up to connect.';
+    case 'handshake_failed':
+      // The hub did not answer the handshake the way this phone's key expects.
+      // Either it was reset and has a new identity, or it is not that hub.
+      return 'This hub did not recognise this phone. It may have been reset — set it up again.';
+    case 'unsealed_frame':
+      return 'The connection stopped being encrypted. It was dropped.';
+    default:
+      return "This hub's certificate changed. Someone may be intercepting the connection.";
   }
 }
 

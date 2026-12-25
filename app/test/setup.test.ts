@@ -143,11 +143,11 @@ describe('first-time setup against a hub in setup mode', () => {
     await until(() => hub!.clientCount === 0, 'the hub drops the setup connection');
     await until(() => hub!.wifi !== null, 'the hub joins the network');
     // The new token works; the old one does not.
-    const ok = new HubClient({ url: hub.url, token, socketFactory: wsFactory, reconnect: false });
+    const ok = new HubClient({ url: hub.url, token, allowUnsealed: true, socketFactory: wsFactory, reconnect: false });
     hubClients.push(ok);
     ok.connect();
     await until(() => ok.getSnapshot().status === 'ready', 'the new token is accepted');
-    const old = new HubClient({ url: hub.url, token: 'factory-token-0', socketFactory: wsFactory, reconnect: false });
+    const old = new HubClient({ url: hub.url, token: 'factory-token-0', allowUnsealed: true, socketFactory: wsFactory, reconnect: false });
     hubClients.push(old);
     old.connect();
     await until(() => old.getSnapshot().status === 'unauthorized', 'the old token is refused');
@@ -180,7 +180,7 @@ describe('first-time setup against a hub in setup mode', () => {
 
   it('a normal client cannot use setup.apply', async () => {
     hub = await MockHub.start({ setupCode: CODE });
-    const c = new HubClient({ url: hub.url, token: hub.token, socketFactory: wsFactory, reconnect: false });
+    const c = new HubClient({ url: hub.url, token: hub.token, allowUnsealed: true, socketFactory: wsFactory, reconnect: false });
     hubClients.push(c);
     c.connect();
     await until(() => c.getSnapshot().status === 'ready', 'ready');
@@ -215,7 +215,7 @@ describe('learning the hub certificate (the first connection over TLS)', () => {
     const s = setup({ socketFactory: pinnedSocketFactory });
     await s.connect();
     expect(sameFingerprint(s.fingerprint ?? '', identity.fingerprint)).toBe(true);
-    const c = new HubClient({ url: hub.url, token: hub.token, socketFactory: pinnedSocketFactory, pinnedFingerprint: s.fingerprint!, reconnect: false });
+    const c = new HubClient({ url: hub.url, token: hub.token, allowUnsealed: true, socketFactory: pinnedSocketFactory, pinnedFingerprint: s.fingerprint!, reconnect: false });
     hubClients.push(c);
     c.connect();
     await until(() => c.getSnapshot().status === 'ready', 'a client pinned to the learned fingerprint connects');

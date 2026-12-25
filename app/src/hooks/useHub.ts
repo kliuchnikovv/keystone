@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import { deviceIdentity } from '../deviceidentity';
+import { fromHex } from '../devicekeycore';
 import { keystoneNet } from '../native/module';
 import { chooseSocketFactory } from '../native/platform';
 import { HubClient, type HubClientOptions } from '../protocol/client';
@@ -36,17 +38,20 @@ export function useHubClient(settings: Settings, options: Partial<HubClientOptio
       // A relay presents its own certificate, not the hub's: pinning the hub's
       // fingerprint there would refuse the connection (docs/relay-security.md).
       const pin = pinnedFingerprintFor(settings.url, settings.fingerprint);
+      const hubKey = settings.hubKey !== undefined ? fromHex(settings.hubKey) : null;
+      const own = deviceIdentity();
       return new HubClient({
         url: settings.url,
         token: settings.token,
         clientName: 'keystone-app',
         socketFactory: chooseSocketFactory(keystoneNet()),
         ...(pin ? { pinnedFingerprint: pin } : {}),
+        ...(hubKey !== null && hubKey.length === 32 && own !== null ? { hubKey, deviceKey: own } : {}),
         ...options,
       });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [settings.url, settings.token, settings.fingerprint],
+    [settings.url, settings.token, settings.fingerprint, settings.hubKey],
   );
   // The last known state is kept by the screen that shows the home (see
   // useStateCache): the connection may outlive the component that made it.

@@ -129,7 +129,16 @@ export function BootConnect({
       onFailed('token');
     } else if (home.status === 'untrusted') {
       settled.current = true;
-      onFailed(home.error === 'pin_unsupported' ? 'pin' : 'certificate');
+      // Each of these sends the person somewhere different, so they must not
+      // be flattened into one: a hub that does not know this phone is a hub to
+      // set up again, which is nothing like a certificate someone replaced.
+      onFailed(
+        home.error === 'pin_unsupported'
+          ? 'pin'
+          : home.error === 'not_set_up' || home.error === 'handshake_failed'
+            ? 'unpaired'
+            : 'certificate',
+      );
     } else if (home.status === 'incompatible') {
       settled.current = true;
       onFailed('version');

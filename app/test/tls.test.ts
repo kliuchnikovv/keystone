@@ -55,7 +55,7 @@ async function until(fn: () => boolean, what: string, ms = 4000): Promise<void> 
 }
 
 function client(over: Partial<HubClientOptions>): HubClient {
-  const c = new HubClient({ url: hub!.url, token: hub!.token, socketFactory: pinnedSocketFactory, backoffMs: { min: 20, max: 60 }, ...over });
+  const c = new HubClient({ url: hub!.url, token: hub!.token, allowUnsealed: true, socketFactory: pinnedSocketFactory, backoffMs: { min: 20, max: 60 }, ...over });
   clients.push(c);
   return c;
 }
@@ -163,7 +163,7 @@ describe('a platform that cannot pin', () => {
   it('refuses to connect with a pin instead of pretending to check it', async () => {
     hub = await MockHub.start();
     // The default factory stands in for browsers and stock React Native.
-    const c = new HubClient({ url: hub.url, token: hub.token, pinnedFingerprint: 'D7:C0:8E:E0:28:AA:C6:DE:7C:D8:F2:90:62:5F:08:A7:84:34:42:AD:D9:20:8F:A9:27:6A:71:9D:AC:96:B7:71' });
+    const c = new HubClient({ url: hub.url, token: hub.token, allowUnsealed: true, pinnedFingerprint: 'D7:C0:8E:E0:28:AA:C6:DE:7C:D8:F2:90:62:5F:08:A7:84:34:42:AD:D9:20:8F:A9:27:6A:71:9D:AC:96:B7:71' });
     clients.push(c);
     c.connect();
     expect(c.getSnapshot().status).toBe('untrusted');
@@ -173,7 +173,7 @@ describe('a platform that cannot pin', () => {
   });
   it('still works without a pin', async () => {
     hub = await MockHub.start();
-    const c = new HubClient({ url: hub.url, token: hub.token });
+    const c = new HubClient({ url: hub.url, token: hub.token, allowUnsealed: true });
     clients.push(c);
     c.connect();
     await until(() => c.getSnapshot().status === 'ready', 'ready');

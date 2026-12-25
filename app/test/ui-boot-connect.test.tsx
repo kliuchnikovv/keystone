@@ -13,9 +13,20 @@ import { deviceStatus, isReachable } from '../src/model/devices';
 import { initialState, reduce, withStatus } from '../src/protocol/store';
 import { __resetFiles } from './stubs/expo-file-system';
 import { MockHub } from '../tools/mock-hub/hub';
+import { setDeviceIdentity } from '../src/deviceidentity';
+import { publicFrom, toHex } from '../src/devicekeycore';
 
 const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLike;
 let hub: MockHub;
+
+// The app refuses a hub it does not know, so these tests say which hub this is
+// — the same thing a phone learns at setup — and which device they are.
+const hubKeyHex = (): string => toHex(hub.channelPub);
+const testDevice = (() => {
+  const priv = Uint8Array.from({ length: 32 }, (_, i) => (i * 5 + 7) & 0xff);
+  return { priv, pub: publicFrom(priv) };
+})();
+setDeviceIdentity(testDevice);
 
 beforeEach(async () => {
   __resetFiles();
@@ -59,7 +70,7 @@ describe('BootConnect', () => {
 
     render(
       <BootConnect
-        settings={{ url: hub.url, token: hub.token }}
+        settings={{ url: hub.url, token: hub.token, hubKey: hubKeyHex() }}
         onReady={onReady}
         onFailed={onFailed}
         onChangeHub={onChangeHub}
@@ -78,13 +89,13 @@ describe('BootConnect', () => {
     client.close();
   });
 
-  it('fails fast on wrong token without waiting for the timeout', async () => {
+  it('fails fast when the hub does not know this phone, without waiting for the timeout', async () => {
     const onReady = vi.fn();
     const onFailed = vi.fn();
 
     render(
       <BootConnect
-        settings={{ url: hub.url, token: 'wrong-token' }}
+        settings={{ url: hub.url, token: hub.token, hubKey: '00'.repeat(32) }}
         onReady={onReady}
         onFailed={onFailed}
         onChangeHub={() => {}}
@@ -93,7 +104,7 @@ describe('BootConnect', () => {
       />,
     );
 
-    await waitFor(() => expect(onFailed).toHaveBeenCalledWith('token'));
+    await waitFor(() => expect(onFailed).toHaveBeenCalledWith('unpaired'));
     expect(onReady).not.toHaveBeenCalled();
   });
 
@@ -102,7 +113,7 @@ describe('BootConnect', () => {
 
     render(
       <BootConnect
-        settings={{ url: 'ws://127.0.0.1:1/ws', token: 'some-token' }}
+        settings={{ url: 'ws://127.0.0.1:1/ws', token: 'some-token', hubKey: hubKeyHex() }}
         onReady={() => {}}
         onFailed={onFailed}
         onChangeHub={() => {}}
@@ -144,7 +155,7 @@ describe('Mid-session disconnect', () => {
     const onChangeHub = vi.fn();
     render(
       <Home
-        settings={{ url: hub.url, token: hub.token }}
+        settings={{ url: hub.url, token: hub.token, hubKey: hubKeyHex() }}
         onChangeHub={onChangeHub}
         clientOptions={{ socketFactory: wsFactory, backoffMs: { min: 5_000, max: 5_000 } }}
       />,
@@ -167,7 +178,7 @@ describe('Mid-session disconnect', () => {
     hub.relayUrl = 'wss://relay.example.com/tunnel/home';
     render(
       <Home
-        settings={{ url: hub.url, token: hub.token }}
+        settings={{ url: hub.url, token: hub.token, hubKey: hubKeyHex() }}
         onChangeHub={() => {}}
         clientOptions={{ socketFactory: wsFactory }}
       />,

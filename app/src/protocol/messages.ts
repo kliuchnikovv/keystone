@@ -168,7 +168,12 @@ export interface Timer {
 export interface Hello {
   type: 'hello';
   v: number;
-  token: string;
+  /**
+   * Optional: a client on a sealed channel sends no token. The handshake has
+   * already proved which device it is, against a key the hub holds, and a
+   * token on top would be one more secret in flight for nothing.
+   */
+  token?: string;
   client?: string;
 }
 export interface Cmd {
