@@ -31,6 +31,7 @@ add_executable(core_tests
   test_crypto.cpp
   test_noise.cpp
   test_device_keys.cpp
+  test_failure_lockout.cpp
   test_handshake_budget.cpp
   test_wifi_policy.cpp
   test_setup_mode.cpp

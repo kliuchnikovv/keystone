@@ -17,6 +17,7 @@
 #include "freertos/semphr.h"
 #include "lwip/sockets.h"
 
+#include "core/failure_lockout.hpp"
 #include "core/handshake_budget.hpp"
 #include "core/json.hpp"
 #include "core/noise.hpp"
@@ -74,8 +75,6 @@ Mode g_mode = Mode::Stopped;
 char g_fingerprint[3 * 32] = {};  // "AA:BB:…:FF" + NUL
 constexpr std::uint32_t kHelloTimeoutMs = 5000;
 constexpr int kMaxOutstanding = 24;  // queued frames per client before we drop it
-constexpr int kAuthFailLimit = 5;
-constexpr std::uint32_t kLockoutMs = 60000;
 // Three authenticated, plus one still handshaking, plus one waiting to be let
 // in. Without the last, three connected clients and one knock would fill the
 // table and the next connection would be refused at accept — silence, where the
@@ -104,12 +103,6 @@ struct Client {
   std::atomic<int> inflight{0};
 };
 
-struct Lock {
-  PeerAddr ip{};
-  int fails = 0;
-  std::uint32_t until_ms = 0;
-};
-
 httpd_handle_t g_server = nullptr;
 SemaphoreHandle_t g_mu = nullptr;
 QueueHandle_t g_in_q = nullptr;
@@ -117,7 +110,7 @@ HubInfoFn g_info = nullptr;
 char g_token[core::app::kMaxToken + 1] = {};
 char g_setup_code[core::kSetupCodeLen + 1] = {};
 Client g_clients[kSlots];
-Lock g_locks[4];
+core::FailureLockout g_locks;
 std::uint32_t g_gen = 0;
 
 // The hub's channel identity and the list of devices allowed to use it.
@@ -155,7 +148,7 @@ std::size_t g_known_next = 0;
 bool ip_is_known_locked(const PeerAddr& addr, std::uint32_t now) {
   if (!addr.valid()) return false;  // an address the server cannot see earns nothing
   for (const auto& k : g_known_ips) {
-    if (!k.used || !k.addr.same_peer(addr)) continue;
+    if (!k.used || !k.addr.same_addr(addr)) continue;
     return now - k.at_ms < kKnownIpLifeMs;
   }
   return false;
@@ -168,7 +161,7 @@ void note_known_ip_locked(const PeerAddr& addr, const std::uint8_t key[32]) {
   if (!addr.valid()) return;
   const std::uint32_t now = now_ms();
   for (auto& k : g_known_ips) {
-    if (k.used && k.addr.same_peer(addr)) {
+    if (k.used && k.addr.same_addr(addr)) {
       k.at_ms = now;
       std::memcpy(k.key, key, 32);
       return;
@@ -248,14 +241,14 @@ PeerAddr peer_addr(int fd) {
 // since one machine is routinely given a whole /64.
 std::uint32_t g_addr_salt = 0;
 
-std::uint32_t addr_key(const PeerAddr& p) {
+std::uint32_t addr_key(const PeerAddr& p, bool whole) {
   if (!p.valid()) return 0;  // every unseeable address shares one bucket
   core::Sha256 sha;
   const std::uint8_t salt[4] = {
       static_cast<std::uint8_t>(g_addr_salt), static_cast<std::uint8_t>(g_addr_salt >> 8),
       static_cast<std::uint8_t>(g_addr_salt >> 16), static_cast<std::uint8_t>(g_addr_salt >> 24)};
   sha.update(salt, sizeof(salt));
-  sha.update(p.a, p.v6 ? 8u : 4u);
+  sha.update(p.a, (p.v6 && !whole) ? 8u : 16u);
   std::uint8_t d[32];
   sha.finish(d);
   const std::uint32_t k = static_cast<std::uint32_t>(d[0]) | (static_cast<std::uint32_t>(d[1]) << 8) |
@@ -268,10 +261,7 @@ std::uint32_t addr_key(const PeerAddr& p) {
 // that already holds it must use the _locked one, or the server task blocks on
 // itself and the hub's web server never answers again.
 bool locked_out_locked(const PeerAddr& ip) {
-  for (auto& l : g_locks) {
-    if (l.ip.same_addr(ip) && l.fails >= kAuthFailLimit && now_ms() < l.until_ms) return true;
-  }
-  return false;
+  return g_locks.locked(now_ms(), addr_key(ip, false), addr_key(ip, true));
 }
 
 bool locked_out(const PeerAddr& ip) {
@@ -280,19 +270,11 @@ bool locked_out(const PeerAddr& ip) {
 }
 void note_failure(const PeerAddr& ip) {
   Guard g;
-  Lock* slot = nullptr;
-  for (auto& l : g_locks) {
-    if (l.ip.same_addr(ip)) { slot = &l; break; }
-    if (slot == nullptr && l.fails == 0) slot = &l;
-  }
-  if (slot == nullptr) slot = &g_locks[0];  // table full: evict the first
-  if (!slot->ip.same_addr(ip)) *slot = Lock{ip, 0, 0};
-  ++slot->fails;
-  slot->until_ms = now_ms() + kLockoutMs;
+  g_locks.note(now_ms(), addr_key(ip, false), addr_key(ip, true));
 }
 void clear_failures(const PeerAddr& ip) {
   Guard g;
-  for (auto& l : g_locks) if (l.ip.same_addr(ip)) l = Lock{};
+  g_locks.clear(addr_key(ip, false), addr_key(ip, true));
 }
 
 std::size_t authed_count_locked() {
@@ -769,7 +751,8 @@ esp_err_t handshake(httpd_req_t* req, int fd, const std::uint8_t* in, std::size_
     if (c == nullptr) return ESP_FAIL;
     ip = c->ip;
     if (locked_out_locked(ip)) return ESP_FAIL;
-    if (!g_hs_budget.allow(now_ms(), addr_key(ip), ip_is_known_locked(ip, now_ms()))) {
+    const bool known_peer = ip_is_known_locked(ip, now_ms());
+    if (!g_hs_budget.allow(now_ms(), addr_key(ip, known_peer), known_peer)) {
       ESP_LOGW(kTag, "fd=%d: too many handshakes just now, refusing before spending the processor", fd);
       return ESP_FAIL;
     }
@@ -928,6 +911,14 @@ esp_err_t ws_handler(httpd_req_t* req) {
       Client* c = find_locked(fd);
       opened = c != nullptr && c->noise.open(raw, pkt.len, reinterpret_cast<std::uint8_t*>(plain),
                                              pkt.len, plain_len) == core::noise::Status::Ok;
+      // Every frame that opens renews the lease on the household's share of the
+      // handshake budget. Renewing only at `hello` meant a phone connected for
+      // longer than the lease quietly lost the reserve, and a flood could then
+      // shut it out when it next reconnected — the one moment it needs it.
+      if (opened && c->authed && !c->pending && g_allowed != nullptr &&
+          g_allowed->find(c->peer_pub) != nullptr) {
+        note_known_ip_locked(c->ip, c->peer_pub);
+      }
     }
     std::free(raw);
     if (!opened) {
@@ -1010,7 +1001,11 @@ bool approve_pending(const char* fingerprint, const char* name, std::uint32_t no
     // reconnect would work, but the person just said yes and the phone in their
     // hand should simply start working.
     for (auto& c : g_clients) {
-      if (c.fd >= 0 && c.pending && std::memcmp(c.peer_pub, key, 32) == 0) c.pending = false;
+      if (c.fd < 0 || !c.pending || std::memcmp(c.peer_pub, key, 32) != 0) continue;
+      c.pending = false;
+      // Its hello already opened under this key, so the address has proved
+      // itself: give it the lease now rather than on its next frame.
+      note_known_ip_locked(c.ip, key);
     }
   }
   std::memcpy(out_key, key, 32);
