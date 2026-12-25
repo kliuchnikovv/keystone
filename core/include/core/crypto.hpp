@@ -31,8 +31,8 @@ bool x25519_keypair(X25519Key& priv, X25519Key& pub);
 // The X25519 function: out = scalar(priv) * point(peer_pub).
 bool x25519_dh(const X25519Key& priv, const X25519Key& peer_pub, X25519Key& out);
 
-// AES-256-GCM. The nonce is Noise's: four zero bytes, then the counter
-// little-endian, twelve bytes in all. `out` receives ciphertext followed by the
+// AES-256-GCM. The nonce is Noise's (section 12.3): four zero bytes, then the
+// counter big-endian, twelve bytes in all. `out` receives ciphertext followed by the
 // 16-byte tag, so it needs plain_len + 16 bytes.
 bool aead_seal(const std::uint8_t key[32], std::uint64_t nonce,
                const std::uint8_t* ad, std::size_t ad_len,
@@ -48,7 +48,11 @@ bool aead_open(const std::uint8_t key[32], std::uint64_t nonce,
 
 // Noise's HKDF: extract with `salt` as the key, then expand with an empty info
 // into two 32-byte outputs. `salt` may be null when `salt_len` is 0.
-void hkdf_sha256(const std::uint8_t* salt, std::size_t salt_len,
+//
+// False means no key was derived. The outputs are zeroed in that case, which is
+// precisely why the result must be checked: a caller that ignores it would key
+// a session with zeros and never find out.
+[[nodiscard]] bool hkdf_sha256(const std::uint8_t* salt, std::size_t salt_len,
                  const std::uint8_t* ikm, std::size_t ikm_len,
                  std::uint8_t out1[32], std::uint8_t out2[32]);
 

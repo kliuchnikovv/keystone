@@ -17,6 +17,7 @@
 #include <mbedtls/gcm.h>
 #include <mbedtls/hkdf.h>
 #include <mbedtls/md.h>
+#include <mbedtls/platform_util.h>
 
 namespace core::crypto {
 namespace {
@@ -60,10 +61,13 @@ void clamp(std::uint8_t s[32]) {
   s[31] = static_cast<std::uint8_t>(s[31] | 64);
 }
 
+// Noise, section 12.3: for AESGCM the 96-bit nonce is 32 bits of zeros
+// followed by n BIG-endian. (ChaChaPoly is the little-endian one; mixing them
+// up is invisible at n = 0 and wrong from n = 1 on.)
 void noise_nonce(std::uint64_t counter, std::uint8_t iv[12]) {
   std::memset(iv, 0, 4);
   for (int i = 0; i < 8; ++i) {
-    iv[4 + i] = static_cast<std::uint8_t>((counter >> (8 * i)) & 0xff);
+    iv[4 + i] = static_cast<std::uint8_t>((counter >> (8 * (7 - i))) & 0xff);
   }
 }
 
@@ -176,27 +180,31 @@ bool aead_open(const std::uint8_t key[32], std::uint64_t nonce,
   return true;
 }
 
-void hkdf_sha256(const std::uint8_t* salt, std::size_t salt_len,
+bool hkdf_sha256(const std::uint8_t* salt, std::size_t salt_len,
                  const std::uint8_t* ikm, std::size_t ikm_len,
                  std::uint8_t out1[32], std::uint8_t out2[32]) {
   std::memset(out1, 0, 32);
   std::memset(out2, 0, 32);
 
   const mbedtls_md_info_t* md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-  if (md == nullptr) return;
+  if (md == nullptr) return false;
 
   std::uint8_t prk[32];
-  if (mbedtls_hkdf_extract(md, salt, salt_len, ikm, ikm_len, prk) != 0) return;
+  bool ok = mbedtls_hkdf_extract(md, salt, salt_len, ikm, ikm_len, prk) == 0;
 
   // Expanding 64 bytes with an empty info gives T(1) || T(2), which is exactly
   // Noise's pair of outputs.
   std::uint8_t okm[64];
-  if (mbedtls_hkdf_expand(md, prk, sizeof(prk), nullptr, 0, okm, sizeof(okm)) == 0) {
+  if (ok) {
+    ok = mbedtls_hkdf_expand(md, prk, sizeof(prk), nullptr, 0, okm, sizeof(okm)) == 0;
+  }
+  if (ok) {
     std::memcpy(out1, okm, 32);
     std::memcpy(out2, okm + 32, 32);
   }
-  std::memset(okm, 0, sizeof(okm));
-  std::memset(prk, 0, sizeof(prk));
+  mbedtls_platform_zeroize(okm, sizeof(okm));
+  mbedtls_platform_zeroize(prk, sizeof(prk));
+  return ok;
 }
 
 }  // namespace core::crypto

@@ -10,6 +10,7 @@ add_library(core STATIC
   src/uart_transport.cpp
   src/sha256.cpp
   src/crypto_mbedtls.cpp
+  src/noise.cpp
   src/ota_receiver.cpp
   src/ota_sender.cpp
   src/device_ota_receiver.cpp

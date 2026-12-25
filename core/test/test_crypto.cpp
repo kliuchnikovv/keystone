@@ -96,7 +96,7 @@ TEST_CASE("aes-256-gcm authenticates the additional data") {
 
   REQUIRE(aead_seal(key, 1, ad, 13, pt, 8, out, sizeof(out), out_len));
   CHECK(out_len == 24);
-  CHECK(to_hex(out, out_len) == "8ef20c430aae706d73cb09d8f06d812bec0d92f78bf80602");
+  CHECK(to_hex(out, out_len) == "7eb3c68f309b5e7b7df0db153494cf227ece7753fdddc00a");
 
   // It opens with that additional data, and not with any other.
   std::uint8_t back[64] = {};
@@ -117,7 +117,9 @@ TEST_CASE("hkdf-sha256 matches RFC 5869 test case 3") {
   std::memset(ikm, 0x0b, sizeof(ikm));
   std::uint8_t out1[32] = {}, out2[32] = {};
 
-  hkdf_sha256(nullptr, 0, ikm, sizeof(ikm), out1, out2);
+  // It reports success. A derivation that cannot report failure is a
+  // derivation whose caller keys a session with zeros and never learns.
+  REQUIRE(hkdf_sha256(nullptr, 0, ikm, sizeof(ikm), out1, out2));
 
   const std::string okm = to_hex(out1, 32) + to_hex(out2, 10);
   CHECK(okm ==
