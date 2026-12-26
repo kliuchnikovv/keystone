@@ -188,6 +188,11 @@ describe('presence', () => {
     // The phone becomes a device, so a rule can watch it like any other.
     expect(await screen.findByText(/My phone/)).toBeTruthy();
 
+    // Both chips say "Reporting…" and are disabled while a report is in
+    // flight, so that nobody can press twice. The hub records the report
+    // before its answer gets back here, so waiting on the hub is not waiting
+    // for the chip: wait for what the person would wait for.
+    await waitFor(() => expect(screen.queryByText('Reporting…')).toBeNull());
     click('I am away');
     await waitFor(() => expect(hub.phones[0]!.home).toBe(false));
   });
