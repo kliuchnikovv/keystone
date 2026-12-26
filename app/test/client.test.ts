@@ -1167,3 +1167,29 @@ describe('a remote bound straight to a group', () => {
   });
 });
 
+
+describe('the hello deadline', () => {
+  it('starts when the handshake is over, not when the socket opens', async () => {
+    // The hub spends its own time on the handshake — ~700 ms of X25519 on the
+    // chip, serialised with whoever else is arriving. Charging that to the
+    // client's deadline makes the hub drop people for being slow when the hub
+    // was the slow one, and the slower the chip the more it does it.
+    const slow = await MockHub.start({ helloTimeoutMs: 200, handshakeDelayMs: 400 });
+    const c = new HubClient({
+      url: slow.url,
+      token: slow.token,
+      hubKey: slow.channelPub,
+      deviceKey: testDeviceKey,
+      socketFactory: wsFactory,
+      backoffMs: { min: 20, max: 60 },
+      requestTimeoutMs: 2000,
+    });
+    try {
+      c.connect();
+      await until(() => c.getSnapshot().status === 'ready', 'status ready', 4000);
+    } finally {
+      c.close();
+      await slow.close();
+    }
+  });
+});

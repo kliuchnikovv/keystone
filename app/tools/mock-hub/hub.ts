@@ -63,6 +63,12 @@ export interface MockHubOptions {
    * which is the right answer, and why this has to be said explicitly.
    */
   channelPriv?: Uint8Array;
+  /**
+   * Delay before the hub answers the Noise handshake. A real hub spends real
+   * time here (~700 ms of X25519 on the chip, serialised with other clients),
+   * and this lets a test say so.
+   */
+  handshakeDelayMs?: number;
   /** Delay before the chip's ACK follows `accepted`. */
   ackDelayMs?: number;
   lockoutMs?: number;
@@ -272,6 +278,7 @@ export class MockHub {
       token: 'test-token',
       channelPriv: freshSecret(),
       helloTimeoutMs: 5000,
+      handshakeDelayMs: 0,
       ackDelayMs: 20,
       lockoutMs: 60_000,
       pushHistory: true,
@@ -464,6 +471,9 @@ export class MockHub {
     if (isBinary) {
       const bytes = toBytes(data);
       if (c.noise === undefined) {
+        // The hub is about to spend its own time on X25519. Nothing the client
+        // does can hurry that, so its deadline does not run while it waits.
+        clearTimeout(c.helloTimer);
         // The first binary frame is message 1 of the handshake.
         const session = NoiseSession.forResponder(this.channelPriv);
         let peerStatic: Uint8Array;
@@ -505,7 +515,14 @@ export class MockHub {
         }
         c.noise = session;
         c.deviceKey = hex;
-        c.ws.send(session.writeMessage2());
+        const answer = (): void => {
+          // The clock on `hello` restarts here: the time since msg1 arrived was
+          // the hub's own crypto, and a client must not be dropped for it.
+          this.armHello(c);
+          c.ws.send(session.writeMessage2());
+        };
+        if (this.opts.handshakeDelayMs > 0) setTimeout(answer, this.opts.handshakeDelayMs);
+        else answer();
         return;
       }
       let plain: Uint8Array;
@@ -1658,6 +1675,14 @@ export class MockHub {
   }
   private hasAttr(entity: unknown, attrId: unknown): boolean {
     return typeof entity === 'number' && typeof attrId === 'number' && this.attrOf(entity, attrId) !== undefined;
+  }
+
+  private armHello(c: ClientInfo): void {
+    clearTimeout(c.helloTimer);
+    c.helloTimer = setTimeout(() => {
+      this.sendTo(c.ws, { type: 'error', code: 'unauthorized', message: 'hello timeout' });
+      c.ws.close();
+    }, this.opts.helloTimeoutMs);
   }
 
   private sendTo(ws: WebSocket, m: ServerMessage): void {

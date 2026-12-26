@@ -98,7 +98,7 @@ struct Client {
   // knocking must not lock out the person holding an allowed phone.
   bool pending = false;
   std::uint32_t gen = 0;          // bumped on every accept: stale queued frames are dropped
-  std::uint32_t deadline_ms = 0;  // handshake deadline
+  std::uint32_t deadline_ms = 0;  // by when this client must say hello
   PeerAddr ip{};
   std::atomic<int> inflight{0};
 };
@@ -821,6 +821,14 @@ esp_err_t handshake(httpd_req_t* req, int fd, const std::uint8_t* in, std::size_
     c->sealed = true;
     c->pending = queueable;
     std::memcpy(c->peer_pub, peer, 32);
+    // The clock on `hello` restarts here. It was set when the socket opened,
+    // and everything since was the hub's own work: waiting for the server task
+    // behind whoever else arrived, then ~700 ms of X25519 that no client can
+    // hurry. Charging that to the client's deadline makes the hub drop people
+    // for being slow when the hub was the slow one — three phones reconnecting
+    // together after a Wi-Fi blip were enough to do it, and the slower the
+    // chip the more it does it.
+    c->deadline_ms = now_ms() + kHelloTimeoutMs;
     if (queueable) {
       // One entry. A second knock replaces the first and the first's socket
       // goes: its request no longer exists, and leaving it open would let it
