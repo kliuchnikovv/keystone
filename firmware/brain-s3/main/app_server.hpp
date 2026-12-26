@@ -134,6 +134,10 @@ std::size_t device_count();
 bool device_at(std::size_t i, core::DeviceKey& out);
 
 // The key of the device on this socket, or false when it is not sealed.
+/** Whether this session is a device the hub allows right now (see the .cpp). */
+bool is_allowed_device(int fd);
+/** Whether this hub has ever had a device enrolled, damaged list or not. */
+bool enrolled();
 bool device_of(int fd, std::uint8_t out[32]);
 
 // Main loop side.

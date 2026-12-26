@@ -1124,6 +1124,25 @@ bool device_at(std::size_t i, core::DeviceKey& out) {
   return true;
 }
 
+// Whether this session is a device the hub allows *now*. Stricter than
+// device_of() on purpose, and the difference is the point: a sealed channel
+// only proves which key is on the other end. A phone waiting to be let in has
+// one too, and so does one whose key was taken off the list a moment ago. The
+// list is therefore read live, every time.
+bool is_allowed_device(int fd) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  const Client* c = find_locked(fd);
+  if (c == nullptr || !c->sealed || !c->authed || c->pending) return false;
+  return g_allowed != nullptr && g_allowed->find(c->peer_pub) != nullptr;
+}
+
+bool enrolled() {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  return g_enrolled;
+}
+
 bool device_of(int fd, std::uint8_t out[32]) {
   if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
   Guard g;

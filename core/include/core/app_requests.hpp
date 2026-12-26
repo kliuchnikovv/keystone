@@ -395,7 +395,20 @@ Outcome button_err(typename Map::Err e) {
 // Unknown names are not privileged: a typo must not become a door of its own.
 inline bool op_needs_device(const char* op) noexcept {
   if (op == nullptr) return false;
-  return std::strcmp(op, "device.approve") == 0 || std::strcmp(op, "device.revoke") == 0;
+  static constexpr const char* kNeedsDevice[] = {
+      // Who may control this home.
+      "device.approve", "device.revoke",
+      // Taking the home another way: erasing it, locking its people out of it,
+      // pointing it at somebody else's relay, or moving it off their network.
+      // These were reachable by token before any of this existed, which makes
+      // them older than the hole rather than smaller than it.
+      "hub.factory_reset", "access.token.set", "access.relay.set", "access.relay.clear",
+      "wifi.set", "wifi.forget",
+  };
+  for (const char* k : kNeedsDevice) {
+    if (std::strcmp(op, k) == 0) return true;
+  }
+  return false;
 }
 
 // ---- buttons -------------------------------------------------------------------------

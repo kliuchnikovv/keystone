@@ -4725,11 +4725,18 @@ void hub_action_request(HubAction kind, std::uint32_t now, std::uint32_t delay_m
   }
 }
 
-// Whether the caller is a device on the hub's list. A relay client has no
-// device key (its fd is the tunnel's, not a socket of ours), so it is not one.
-bool caller_is_known_device(int fd) {
-  std::uint8_t pub[32];
-  return appsrv::device_of(fd, pub);
+// Whether a request that changes who controls this home may go ahead.
+//
+// A relay client has no device key — its fd is the tunnel's, not a socket of
+// ours — so it is never one of these. Neither is a phone still waiting to be
+// let in, nor one revoked a moment ago: appsrv::is_allowed_device reads the
+// list live rather than trusting that the handshake was fine at the time.
+//
+// A hub that has never had a device has nothing to protect and no sealed
+// caller to ask, and these are some of the requests the first phone uses to
+// set it up, so the gate only closes once a device exists.
+bool may_change_control(int fd) {
+  return !appsrv::enrolled() || appsrv::is_allowed_device(fd);
 }
 
 void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp, Registry& reg, Rules& rules,
@@ -4746,7 +4753,7 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
     o = Outcome::fail(Err::BadArgs, "not a request");
   } else if (in.setup_only && !core::setup_op_allowed(op)) {
     o = Outcome::fail(Err::Unsupported, "setup only");  // the server already refuses these; this is the second lock
-  } else if (core::app::op_needs_device(op) && !caller_is_known_device(in.fd)) {
+  } else if (core::app::op_needs_device(op) && !may_change_control(in.fd)) {
     // See core::app::op_needs_device. The relay tunnel still authenticates with
     // the shared token, so without this a token learned from anywhere could
     // write a phone onto the list or take the household's phones off it, and

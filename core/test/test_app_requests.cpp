@@ -1914,6 +1914,25 @@ TEST_CASE("device.approve takes a name in the person's own language") {
 TEST_CASE("changing who controls the home takes a device the hub already knows") {
   CHECK(core::app::op_needs_device("device.approve"));
   CHECK(core::app::op_needs_device("device.revoke"));
+  SUBCASE("so does erasing the home, or handing it to another relay") {
+    // Rewriting the list is not the only way to take a home. These were
+    // reachable by token before any of this existed, which makes them older
+    // than the hole, not smaller than it: a token must not be able to erase
+    // somebody's hub, lock them out of it, or point it at a relay of its own.
+    CHECK(core::app::op_needs_device("hub.factory_reset"));
+    CHECK(core::app::op_needs_device("access.token.set"));
+    CHECK(core::app::op_needs_device("access.relay.set"));
+    CHECK(core::app::op_needs_device("access.relay.clear"));
+    CHECK(core::app::op_needs_device("wifi.set"));
+    CHECK(core::app::op_needs_device("wifi.forget"));
+  }
+  SUBCASE("setting a hub up is not one of them") {
+    // A hub being set up has no device yet, by definition, and these are how
+    // the first one arrives. core::setup_op_allowed already limits that
+    // session to these two; they must not also need a device.
+    CHECK_FALSE(core::app::op_needs_device("setup.apply"));
+    CHECK_FALSE(core::app::op_needs_device("wifi.scan"));
+  }
   SUBCASE("ordinary requests do not") {
     CHECK_FALSE(core::app::op_needs_device("cmd"));
     CHECK_FALSE(core::app::op_needs_device("name.set"));
