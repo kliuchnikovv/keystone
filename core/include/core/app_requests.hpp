@@ -404,6 +404,15 @@ inline bool op_needs_device(const char* op) noexcept {
       // them older than the hole rather than smaller than it.
       "hub.factory_reset", "access.token.set", "access.relay.set", "access.relay.clear",
       "wifi.set", "wifi.forget",
+      // Choosing the code that runs. The caller names the image and the hash
+      // it is checked against, so it chooses both — the most complete takeover
+      // on this list. (Checking a vendor signature instead of a hash the
+      // caller supplied is a separate piece of work; this only decides who may
+      // ask.)
+      "ota.start", "device.ota",
+      // Letting another administrator in. A commissioning code adds somebody
+      // to this home without touching the device list at all.
+      "matter.share",
   };
   for (const char* k : kNeedsDevice) {
     if (std::strcmp(op, k) == 0) return true;

@@ -4735,8 +4735,24 @@ void hub_action_request(HubAction kind, std::uint32_t now, std::uint32_t delay_m
 // A hub that has never had a device has nothing to protect and no sealed
 // caller to ask, and these are some of the requests the first phone uses to
 // set it up, so the gate only closes once a device exists.
-bool may_change_control(int fd) {
-  return !appsrv::enrolled() || appsrv::is_allowed_device(fd);
+bool may_change_control(const char* op, int fd) {
+  if (appsrv::is_allowed_device(fd)) return true;
+  // Approving or revoking a device is never something a token alone may do.
+  // On a hub with no devices there is nothing to approve and nobody to
+  // remove, so the exception below would buy a caller nothing anyway — but
+  // "nothing to gain today" is a poor reason to leave a door ajar.
+  if (std::strcmp(op, "device.approve") == 0 || std::strcmp(op, "device.revoke") == 0) return false;
+  // A hub that has never had a device has nothing to protect and nobody
+  // sealed to ask, and some of these requests are how the first phone sets it
+  // up. That exception is about the local socket, where setting up happens.
+  //
+  // NOTE: it still lets a relay client through on such a hub — which is the
+  // old token path, reached from the internet. Closing that would take remote
+  // administration away from every hub that upgrades to this firmware until
+  // its owner enrols a phone, and there is no in-app way to enrol the first
+  // one on a hub that is already set up (only `devices add` on the console).
+  // That trade belongs to whoever runs these hubs, not here.
+  return !appsrv::enrolled();
 }
 
 void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp, Registry& reg, Rules& rules,
@@ -4753,7 +4769,7 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
     o = Outcome::fail(Err::BadArgs, "not a request");
   } else if (in.setup_only && !core::setup_op_allowed(op)) {
     o = Outcome::fail(Err::Unsupported, "setup only");  // the server already refuses these; this is the second lock
-  } else if (core::app::op_needs_device(op) && !may_change_control(in.fd)) {
+  } else if (core::app::op_needs_device(op) && !may_change_control(op, in.fd)) {
     // See core::app::op_needs_device. The relay tunnel still authenticates with
     // the shared token, so without this a token learned from anywhere could
     // write a phone onto the list or take the household's phones off it, and

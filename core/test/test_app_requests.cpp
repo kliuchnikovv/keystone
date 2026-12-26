@@ -1926,6 +1926,23 @@ TEST_CASE("changing who controls the home takes a device the hub already knows")
     CHECK(core::app::op_needs_device("wifi.set"));
     CHECK(core::app::op_needs_device("wifi.forget"));
   }
+  SUBCASE("so does choosing the code that runs, or letting another admin in") {
+    // Firmware is the most complete takeover there is: the caller names the
+    // image and the hash it will be checked against, so it chooses what runs
+    // on the chip. And a commissioning code adds somebody to the home as a
+    // second administrator, which is taking it without touching the list.
+    CHECK(core::app::op_needs_device("ota.start"));
+    CHECK(core::app::op_needs_device("device.ota"));
+    CHECK(core::app::op_needs_device("matter.share"));
+  }
+  SUBCASE("asking what is going on does not") {
+    // Reading is not control. A token-only client over the relay still sees
+    // the home; what it may no longer do is change who owns it.
+    CHECK_FALSE(core::app::op_needs_device("ota.status"));
+    CHECK_FALSE(core::app::op_needs_device("matter.status"));
+    CHECK_FALSE(core::app::op_needs_device("access.get"));
+    CHECK_FALSE(core::app::op_needs_device("wifi.scan"));
+  }
   SUBCASE("setting a hub up is not one of them") {
     // A hub being set up has no device yet, by definition, and these are how
     // the first one arrives. core::setup_op_allowed already limits that
