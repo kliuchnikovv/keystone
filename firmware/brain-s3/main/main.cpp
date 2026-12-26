@@ -4742,17 +4742,20 @@ bool may_change_control(const char* op, int fd) {
   // remove, so the exception below would buy a caller nothing anyway — but
   // "nothing to gain today" is a poor reason to leave a door ajar.
   if (std::strcmp(op, "device.approve") == 0 || std::strcmp(op, "device.revoke") == 0) return false;
-  // A hub that has never had a device has nothing to protect and nobody
-  // sealed to ask, and some of these requests are how the first phone sets it
-  // up. That exception is about the local socket, where setting up happens.
+  // A hub that has never had a device has nothing to protect and nobody sealed
+  // to ask, and some of these requests are how the first phone sets it up. But
+  // that is a statement about the local socket, where setting up happens — not
+  // about the tunnel.
   //
-  // NOTE: it still lets a relay client through on such a hub — which is the
-  // old token path, reached from the internet. Closing that would take remote
-  // administration away from every hub that upgrades to this firmware until
-  // its owner enrols a phone, and there is no in-app way to enrol the first
-  // one on a hub that is already set up (only `devices add` on the console).
-  // That trade belongs to whoever runs these hubs, not here.
-  return !appsrv::enrolled();
+  // A relay client never holds a device key: it has no session of ours, no
+  // sealed channel and no key, so is_allowed_device is false for it on every
+  // hub. These requests are therefore already closed to the tunnel everywhere
+  // a phone has been enrolled. Leaving the exception open to it would mean the
+  // hub is least protected exactly while nobody has claimed it, which is
+  // backwards. What it costs is remote firmware updates, token changes, relay
+  // changes, factory reset and commissioning codes on a hub with no device of
+  // its own — all of which it loses anyway the moment one is enrolled.
+  return !relay::is_relay_fd(fd) && !appsrv::enrolled();
 }
 
 void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp, Registry& reg, Rules& rules,
