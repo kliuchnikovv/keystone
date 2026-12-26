@@ -13,6 +13,8 @@ What the patches do:
      stubs for fstatat/mkdirat/… see `struct stat` and `mode_t`.
   3. Rename invokeNative_xtensa.s -> .S so PlatformIO/SCons routes the file
      through gcc (as alone does not accept `-mlongcalls` on toolchain 15.2).
+     Decided from a directory listing, because on a case-insensitive
+     filesystem (macOS) both spellings answer Path.exists().
   4. Enable INSTRUCTION METERING (Plan 1b task 2 — the callback watchdog).
      Without it the fast interpreter has NO way to interrupt a plugin that
      loops forever: the interpreter checks a suspend flag only in 15 places,
@@ -132,20 +134,37 @@ replace_once(
 )
 
 # --- 3. Rename invokeNative_xtensa.s -> .S ------------------------------------
-asm_src = ROOT / "core/iwasm/common/arch/invokeNative_xtensa.s"
-asm_dst = ROOT / "core/iwasm/common/arch/invokeNative_xtensa.S"
+#
+# Which of the two names is on disk is decided by READING THE DIRECTORY, not by
+# Path.exists(). macOS is case-insensitive, so on an already-patched tree the
+# lower-case name "exists" as well, and the old check then copied the file onto
+# itself (same inode) and unlinked it: the only assembly source for the Xtensa
+# target vanished, and the next build died with
+#     Cannot find source file: .../invokeNative_xtensa.S
+#     No SOURCES given to target: __idf_wamr
+# A directory listing reports each name as it is actually stored, so it can tell
+# the two apart on a case-insensitive filesystem as well as on a Linux one.
+arch = ROOT / "core/iwasm/common/arch"
+asm_src = arch / "invokeNative_xtensa.s"
+asm_dst = arch / "invokeNative_xtensa.S"
 cmake = ROOT / "core/iwasm/common/iwasm_common.cmake"
+stored = {entry.name for entry in arch.iterdir()}
 print(f"{asm_src.name} -> {asm_dst.name}")
-if asm_src.exists():
-    asm_dst.write_text(asm_src.read_text())
-    asm_src.unlink()
-    text = cmake.read_text()
-    cmake.write_text(text.replace("invokeNative_xtensa.s", "invokeNative_xtensa.S"))
-    print(f"  renamed and updated {cmake.name}")
-elif asm_dst.exists():
+if asm_dst.name in stored:
     print("  already renamed")
+elif asm_src.name in stored:
+    asm_src.rename(asm_dst)
+    print("  renamed")
 else:
     raise SystemExit(f"neither {asm_src} nor {asm_dst} found")
+
+# The CMake reference is normalised either way, not only on the run that does
+# the rename: a tree whose assembly file was put back by hand (as .S) while the
+# cmake still named .s would not build.
+text = cmake.read_text()
+if "invokeNative_xtensa.s" in text:
+    cmake.write_text(text.replace("invokeNative_xtensa.s", "invokeNative_xtensa.S"))
+    print(f"  updated {cmake.name}")
 
 # --- 4. Instruction metering (the callback watchdog's interruption) -----------
 #
