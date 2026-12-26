@@ -976,10 +976,42 @@ void set_allowed(core::DeviceKeys* keys) {
   g_allowed = keys;
 }
 
+// Close every session that is still on the clear-text path. Called when that
+// path shuts: enrolling the first device, or `devices legacy off`. Without it
+// a session opened a moment earlier keeps the old door propped open for as
+// long as it stays connected, which is the same hole as a revoked phone that
+// keeps its channel — and it would be the setup session, the one most likely
+// to be somebody else's.
+void drop_unsealed_sessions(const char* why, bool spare_setup) {
+  std::vector<int> drop;
+  {
+    Guard g;
+    if (g_legacy_ok) return;  // the door is open on purpose; leave them
+    for (auto& c : g_clients) {
+      if (c.fd < 0 || !c.authed || c.sealed) continue;
+      // A setup session is how the first key arrives, over the clear-text path
+      // by definition. Closing it here would throw away the answer it is
+      // waiting for — the reply is queued, not yet written — and the phone
+      // would be left not knowing whether the hub took its key. The setup flow
+      // restarts the server a moment later, which closes it properly.
+      if (spare_setup && c.setup_only) continue;
+      drop.push_back(c.fd);
+    }
+  }
+  // Outside the lock: the close handler takes this mutex.
+  for (const int fd : drop) {
+    ESP_LOGW(kTag, "fd=%d: %s, and this session is not sealed — closing", fd, why);
+    if (g_server != nullptr) httpd_sess_trigger_close(g_server, fd);
+  }
+}
+
 void set_legacy_token_allowed(bool on) {
   if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
-  Guard g;
-  g_legacy_ok = on;
+  {
+    Guard g;
+    g_legacy_ok = on;
+  }
+  if (!on) drop_unsealed_sessions("the clear-text path was closed", false);
 }
 
 void set_enrolled(bool ever) {
@@ -991,10 +1023,18 @@ void set_enrolled(bool ever) {
 bool allow_device(const std::uint8_t pub[32], const char* name, core::DeviceKind kind,
                   std::uint32_t now_s) {
   if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
-  Guard g;
-  if (g_allowed == nullptr) return false;
-  if (!g_allowed->add(pub, name, kind, now_s)) return false;
-  g_enrolled = true;
+  bool first = false;
+  {
+    Guard g;
+    if (g_allowed == nullptr) return false;
+    if (!g_allowed->add(pub, name, kind, now_s)) return false;
+    first = !g_enrolled;
+    g_enrolled = true;
+  }
+  // The first device closes the clear-text path; a session already on it does
+  // not get to outlive that. The setup session is spared, for the reason given
+  // in drop_unsealed_sessions.
+  if (first) drop_unsealed_sessions("this hub now has a device of its own", true);
   return true;
 }
 

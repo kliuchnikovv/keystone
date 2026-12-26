@@ -4725,6 +4725,13 @@ void hub_action_request(HubAction kind, std::uint32_t now, std::uint32_t delay_m
   }
 }
 
+// Whether the caller is a device on the hub's list. A relay client has no
+// device key (its fd is the tunnel's, not a socket of ours), so it is not one.
+bool caller_is_known_device(int fd) {
+  std::uint8_t pub[32];
+  return appsrv::device_of(fd, pub);
+}
+
 void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp, Registry& reg, Rules& rules,
                     Schedules& sched, core::TimerTable<8>& timers, Scenes& scenes, std::uint32_t now) {
   using namespace core::app;
@@ -4739,6 +4746,12 @@ void app_handle_req(const appsrv::Inbound& in, ChipRouter& bus, Dispatcher& disp
     o = Outcome::fail(Err::BadArgs, "not a request");
   } else if (in.setup_only && !core::setup_op_allowed(op)) {
     o = Outcome::fail(Err::Unsupported, "setup only");  // the server already refuses these; this is the second lock
+  } else if (core::app::op_needs_device(op) && !caller_is_known_device(in.fd)) {
+    // See core::app::op_needs_device. The relay tunnel still authenticates with
+    // the shared token, so without this a token learned from anywhere could
+    // write a phone onto the list or take the household's phones off it, and
+    // the device list would protect nothing.
+    o = Outcome::fail(Err::Unauthorized, "this needs a device the hub already knows");
   } else if (!std::strcmp(op, "setup.apply")) {
     if (!in.setup_only) {
       o = Outcome::fail(Err::Unsupported, "setup only");
@@ -5633,13 +5646,29 @@ void persist_device_keys() {
 // Returns whether this hub has ever had a device enrolled — which is not the
 // same as whether any is allowed now.
 bool restore_device_keys() {
+  // Only "there is nothing here" means this hub never had a device. Any other
+  // error means we do not know — and not knowing has to read as "it did", or a
+  // bad read re-opens the clear-text path to anyone holding the token, which
+  // is exactly what the list exists to close. The same reasoning as
+  // legacy_text_allowed(), one layer down, where it was missing.
   nvs_handle_t h;
-  if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return false;
+  const esp_err_t opened = nvs_open(kNvsNamespace, NVS_READONLY, &h);
+  if (opened != ESP_OK) {
+    if (opened == ESP_ERR_NVS_NOT_FOUND) return false;
+    ESP_LOGE(kTag, "could not read the device list (%s) — assuming this hub has had devices, so "
+                   "the clear-text path stays shut", esp_err_to_name(opened));
+    return true;
+  }
   std::uint8_t blob[core::DeviceKeys::kMaxBlob];
   std::size_t sz = sizeof(blob);
-  const bool have = nvs_get_blob(h, kDevKeysKey, blob, &sz) == ESP_OK;
+  const esp_err_t got = nvs_get_blob(h, kDevKeysKey, blob, &sz);
   nvs_close(h);
-  if (!have) return false;
+  if (got != ESP_OK) {
+    if (got == ESP_ERR_NVS_NOT_FOUND) return false;
+    ESP_LOGE(kTag, "could not read the device list (%s) — assuming this hub has had devices, so "
+                   "the clear-text path stays shut", esp_err_to_name(got));
+    return true;
+  }
   if (!g_devices.load(blob, sz)) {
     // The table is empty after a failed load, by design. Say so loudly: the
     // hub has just locked every phone out, and the person needs to know why

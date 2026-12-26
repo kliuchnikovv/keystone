@@ -382,6 +382,22 @@ Outcome button_err(typename Map::Err e) {
 
 }  // namespace detail
 
+// Which requests may change who controls this home.
+//
+// The hub has two doors: the local socket, where a device proves itself with
+// its key, and the relay tunnel, which still authenticates with the shared
+// token (Noise inside the tunnel is a later part of the design). Letting the
+// token mint or drop device keys would hand the weaker door the power to undo
+// the stronger one: whoever learned the token could write their own phone onto
+// the list, or take the household's phones off it. So these requests are for a
+// device the hub already knows, whichever door it came through.
+//
+// Unknown names are not privileged: a typo must not become a door of its own.
+inline bool op_needs_device(const char* op) noexcept {
+  if (op == nullptr) return false;
+  return std::strcmp(op, "device.approve") == 0 || std::strcmp(op, "device.revoke") == 0;
+}
+
 // ---- buttons -------------------------------------------------------------------------
 //
 // What each press of a remote does (SPEC §6.1). `button.set` writes one gesture,

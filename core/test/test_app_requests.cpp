@@ -1906,3 +1906,21 @@ TEST_CASE("device.approve takes a name in the person's own language") {
   CHECK(o.ok);
   CHECK(std::string(name) == "Телефон Анны");
 }
+
+// Two doors lead to the same requests: the local socket and the relay tunnel.
+// They authenticate differently — the local one by device key, the tunnel still
+// by token — so the rule for which requests may change who controls this home
+// has to live in one place, or the weaker door silently grants more.
+TEST_CASE("changing who controls the home takes a device the hub already knows") {
+  CHECK(core::app::op_needs_device("device.approve"));
+  CHECK(core::app::op_needs_device("device.revoke"));
+  SUBCASE("ordinary requests do not") {
+    CHECK_FALSE(core::app::op_needs_device("cmd"));
+    CHECK_FALSE(core::app::op_needs_device("name.set"));
+    CHECK_FALSE(core::app::op_needs_device("scene.apply"));
+  }
+  SUBCASE("an unknown op is not privileged by accident") {
+    CHECK_FALSE(core::app::op_needs_device("nonsense"));
+    CHECK_FALSE(core::app::op_needs_device(""));
+  }
+}
