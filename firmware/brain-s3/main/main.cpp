@@ -6112,17 +6112,21 @@ int cmd_devices(int argc, char** argv) {
     printf("no device is allowed\n");
     return 0;
   }
-  const std::uint32_t now = static_cast<std::uint32_t>(esp_timer_get_time() / 1000000);
+  // Wall clock, because that is what `touch` writes: see core::seen_age.
+  const std::uint32_t now = static_cast<std::uint32_t>(time(nullptr));
   core::DeviceKey d{};
   for (std::size_t i = 0; appsrv::device_at(i, d); ++i) {
     char fp[20];
     core::DeviceKeys::fingerprint(d.pub, fp);
     const char* kind = d.kind == core::DeviceKind::Browser ? "browser" : "phone";
-    if (d.last_seen == 0) {
+    const core::Seen seen = core::seen_age(d.last_seen, now);
+    if (seen.kind == core::SeenAge::Never) {
       printf("  %-15s %s  %-7s  never seen\n", d.name, fp, kind);
+    } else if (seen.kind == core::SeenAge::ClockUnset) {
+      printf("  %-15s %s  %-7s  seen, but the hub's clock cannot say when\n", d.name, fp, kind);
     } else {
       printf("  %-15s %s  %-7s  seen %us ago\n", d.name, fp, kind,
-             static_cast<unsigned>(now > d.last_seen ? now - d.last_seen : 0));
+             static_cast<unsigned>(seen.seconds));
     }
   }
   return 0;

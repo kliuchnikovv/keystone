@@ -48,6 +48,28 @@ struct DeviceKey {
   std::uint32_t last_seen;
 };
 
+// How long ago a device was last seen. `last_seen` is written with the hub's
+// wall clock, so it can only be read against the wall clock: compared with
+// uptime it always looks like a moment ago, and a column that always says
+// "just now" cannot tell a phone in daily use from one left in a drawer.
+enum class SeenAge { Never, ClockUnset, Seconds };
+
+struct Seen {
+  SeenAge kind;
+  std::uint32_t seconds;
+};
+
+// Below this the hub has no real time yet (SNTP has not answered), so a stored
+// stamp cannot be subtracted from it. A stamp in the future means the clock
+// moved; that is not knowledge either.
+inline constexpr std::uint32_t kClockSetFloor = 1600000000u;
+
+inline Seen seen_age(std::uint32_t last_seen, std::uint32_t now_wall) noexcept {
+  if (last_seen == 0) return Seen{SeenAge::Never, 0};
+  if (now_wall < kClockSetFloor || now_wall < last_seen) return Seen{SeenAge::ClockUnset, 0};
+  return Seen{SeenAge::Seconds, now_wall - last_seen};
+}
+
 class DeviceKeys {
  public:
   // Adds a device, or renames one that is already allowed. A key that is

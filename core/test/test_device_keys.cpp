@@ -363,3 +363,28 @@ TEST_CASE("a list written by the older firmware still loads") {
   REQUIRE(again.at(0) != nullptr);
   CHECK(std::string(again.at(0)->name) == "kitchen");
 }
+
+// `last_seen` is stored in wall clock. Reading it against any other clock makes
+// every phone look like it called a moment ago — which is the one thing this
+// column exists to tell apart when somebody has to decide which phone to drop.
+TEST_CASE("how long ago a device was seen is read from the clock it was written with") {
+  SUBCASE("a device that has never connected is not 'seen just now'") {
+    const auto s = core::seen_age(0, 1800000000u);
+    CHECK(s.kind == core::SeenAge::Never);
+  }
+  SUBCASE("a hub whose clock is not set yet cannot answer") {
+    // Before SNTP the hub's wall clock starts near the epoch, so the stored
+    // stamp is in the future and the honest answer is that we do not know.
+    const auto s = core::seen_age(1800000000u, 42u);
+    CHECK(s.kind == core::SeenAge::ClockUnset);
+  }
+  SUBCASE("an hour ago is an hour ago") {
+    const auto s = core::seen_age(1800000000u, 1800003600u);
+    CHECK(s.kind == core::SeenAge::Seconds);
+    CHECK(s.seconds == 3600u);
+  }
+  SUBCASE("a stamp from the future means the clock moved, not 'just now'") {
+    const auto s = core::seen_age(1800003600u, 1800000000u);
+    CHECK(s.kind == core::SeenAge::ClockUnset);
+  }
+}
