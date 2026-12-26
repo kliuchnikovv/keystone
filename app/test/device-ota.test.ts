@@ -5,6 +5,7 @@ import { HubClient, type SocketLike } from '../src/protocol/client';
 import type { ClientMessage, ServerMessage } from '../src/protocol/messages';
 import { cleared, deviceOtaState, initialState, reduce } from '../src/protocol/store';
 import { MockHub } from '../tools/mock-hub/hub';
+import { publicFrom } from '../src/devicekeycore';
 
 const SHA = 'a'.repeat(64);
 const URL = 'https://example.com/lamp.ota';
@@ -56,6 +57,7 @@ async function readyClient(sock: FakeSocket): Promise<HubClient> {
   const client = new HubClient({
     url: 'ws://hub.local/ws',
     token: 'token-token',
+    allowUnsealed: true,
     socketFactory: () => sock,
     reconnect: false,
     requestTimeoutMs: 2000,
@@ -124,15 +126,20 @@ describe('asking the hub for a firmware update', () => {
   });
 
   it('the request needs a connection', async () => {
-    const client = new HubClient({ url: 'ws://hub.local/ws', token: 'token-token', socketFactory: () => new FakeSocket(), reconnect: false });
+    const client = new HubClient({ url: 'ws://hub.local/ws', token: 'token-token', allowUnsealed: true, socketFactory: () => new FakeSocket(), reconnect: false });
     await expect(client.deviceOta(0x0100, URL, SHA)).rejects.toMatchObject({ code: 'disconnected' });
   });
 
   it('against a hub that speaks the op, the progress lands in the state', async () => {
     const hub = await MockHub.start({ helloTimeoutMs: 500, ackDelayMs: 10 });
+    const otaPriv = Uint8Array.from({ length: 32 }, (_, i) => (i * 5 + 7) & 0xff);
     const client = new HubClient({
       url: hub.url,
       token: hub.token,
+      // A real hub, so a real channel: this is the one test here that goes
+      // over the wire the app actually uses.
+      hubKey: hub.channelPub,
+      deviceKey: { priv: otaPriv, pub: publicFrom(otaPriv) },
       socketFactory: (u) => new NodeWebSocket(u) as unknown as SocketLike,
       reconnect: false,
       requestTimeoutMs: 2000,

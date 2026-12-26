@@ -4,6 +4,9 @@
 // failed-auth lockout, validation, re-broadcast after mutations).
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import { WebSocketServer, type WebSocket, type RawData } from 'ws';
+import { x25519 } from '@noble/curves/ed25519.js';
+import { NoiseSession } from '../../src/protocol/noise';
+import { fingerprint, fromHex, toHex } from '../../src/devicekeycore';
 import {
   MAX_FRAME_BYTES,
   PROTOCOL_VERSION,
@@ -13,6 +16,7 @@ import {
   type Chip,
   type Days,
   type DeviceOtaPhase,
+  type AllowedDevice,
   type Entity,
   type ErrorCode,
   type HistoryEvent,
@@ -34,6 +38,7 @@ import {
 } from '../../src/protocol/messages';
 
 import { gestureOfEvent } from '../../src/model/buttons';
+import { nameProblem } from '../../src/model/names';
 
 const GESTURE_NAMES: GestureName[] = ['on', 'off', 'press', 'up', 'down', 'hold', 'double', 'triple'];
 const BUTTON_OPS: ButtonOp[] = ['none', 'set', 'toggle', 'dim_up', 'dim_down', 'scene'];
@@ -51,6 +56,19 @@ export interface MockHubOptions {
   port?: number;
   token?: string;
   helloTimeoutMs?: number;
+  /**
+   * The hub's Noise channel key. A real hub keeps this in NVS and so has the
+   * same one after a reboot; pass it to a restarted mock for the same effect.
+   * Without it a restart is, as far as a phone can tell, a different hub —
+   * which is the right answer, and why this has to be said explicitly.
+   */
+  channelPriv?: Uint8Array;
+  /**
+   * Delay before the hub answers the Noise handshake. A real hub spends real
+   * time here (~700 ms of X25519 on the chip, serialised with other clients),
+   * and this lets a test say so.
+   */
+  handshakeDelayMs?: number;
   /** Delay before the chip's ACK follows `accepted`. */
   ackDelayMs?: number;
   lockoutMs?: number;
@@ -89,6 +107,16 @@ interface ClientInfo {
   /** Signed in with the setup code. */
   setupOnly: boolean;
   helloTimer: ReturnType<typeof setTimeout>;
+  /** The sealed channel, once this client starts the handshake. */
+  noise?: NoiseSession;
+  /** Whose device key opened it, in hex: what revoking matches against. */
+  deviceKey?: string;
+  /**
+   * Waiting to be let in: a sealed channel and the welcome that says so, and
+   * nothing else. It does not count towards the client limit — a stranger
+   * knocking must not lock out the person holding an allowed phone.
+   */
+  pending: boolean;
 }
 
 const DEVICE_FIRST_ENTITY = 0x0100;
@@ -194,6 +222,29 @@ export class MockHub {
   private seq = 1;
   /** How many `hello` frames the hub has received (a pinned client must send none to a wrong server). */
   helloCount = 0;
+  /**
+   * The hub's Noise channel key. A real hub makes this once and keeps it in
+   * NVS; the mock makes a fresh one per run, which is right for a test — a
+   * client that assumes it knows the key without asking should fail.
+   */
+  readonly channelPriv: Uint8Array;
+  readonly channelPub: Uint8Array;
+  /** The devices allowed on the sealed channel, by public key (hex). */
+  readonly allowedDeviceKeys = new Set<string>();
+  /**
+   * Whether this hub has ever had a device. A hub that never has cannot have
+   * anybody inside to approve a newcomer, so a knock there would be a dead
+   * end; the first phone is enrolled by the console or by setup.
+   */
+  everEnrolled = false;
+  /** The one phone waiting to be let in: its key, and what it calls itself. */
+  pending: { key: string; kind: 'phone' | 'browser' } | null = null;
+  /**
+   * Who is allowed in, as the snapshot shows it. The key is kept beside each row
+   * because revoking closes that device's sockets, which the real hub does from
+   * the key; it is never put on the wire.
+   */
+  readonly allowedDevices: (AllowedDevice & { key: string })[] = [];
   readonly opts: Required<MockHubOptions>;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   /** When set, every command is answered with this ACK status (and changes nothing unless 'ok'). */
@@ -211,6 +262,8 @@ export class MockHub {
     this.wss = wss;
     this.opts = opts;
     this.token = opts.token;
+    this.channelPriv = opts.channelPriv;
+    this.channelPub = x25519.getPublicKey(this.channelPriv);
     this.record({ kind: 'boot', what: 'power_on' });
     wss.on('connection', (ws, req) => this.onConnection(ws, req.socket.remoteAddress ?? '?'));
     if (opts.heartbeatMs > 0) {
@@ -223,7 +276,9 @@ export class MockHub {
     const opts: Required<MockHubOptions> = {
       port: 0,
       token: 'test-token',
+      channelPriv: freshSecret(),
       helloTimeoutMs: 5000,
+      handshakeDelayMs: 0,
       ackDelayMs: 20,
       lockoutMs: 60_000,
       pushHistory: true,
@@ -254,8 +309,15 @@ export class MockHub {
   get url(): string {
     return `${this.https ? 'wss' : 'ws'}://127.0.0.1:${this.port}/ws`;
   }
+  /** Push the whole picture again, as the hub does when its structure changes. */
+  resendSnapshot(): void {
+    for (const c of this.clients) if (c.authed && !c.setupOnly && !c.pending) this.sendSnapshot(c.ws);
+  }
+
   get clientCount(): number {
-    return [...this.clients].filter((c) => c.authed).length;
+    // A phone that is only asking is not a client of the home, and must not
+    // count against the limit — as the firmware counts it.
+    return [...this.clients].filter((c) => c.authed && !c.pending).length;
   }
 
   async close(): Promise<void> {
@@ -385,15 +447,11 @@ export class MockHub {
       ws.close();
       return;
     }
-    if (this.clientCount >= MAX_CLIENTS) {
-      this.sendTo(ws, { type: 'error', code: 'busy' });
-      ws.close();
-      return;
-    }
     const client: ClientInfo = {
       ws,
       ip,
       authed: false,
+      pending: false,
       setupOnly: false,
       helloTimer: setTimeout(() => {
         this.sendTo(ws, { type: 'error', code: 'unauthorized', message: 'hello timeout' });
@@ -410,8 +468,77 @@ export class MockHub {
   }
 
   private onFrame(c: ClientInfo, data: RawData, isBinary: boolean): void {
-    if (isBinary) return this.fail(c, 'bad_json');
-    const text = data.toString('utf8');
+    if (isBinary) {
+      const bytes = toBytes(data);
+      if (c.noise === undefined) {
+        // The hub is about to spend its own time on X25519. Nothing the client
+        // does can hurry that, so its deadline does not run while it waits.
+        clearTimeout(c.helloTimer);
+        // The first binary frame is message 1 of the handshake.
+        const session = NoiseSession.forResponder(this.channelPriv);
+        let peerStatic: Uint8Array;
+        try {
+          ({ peerStatic } = session.readMessage1(bytes));
+        } catch {
+          return this.fail(c, 'unauthorized');
+        }
+        // A handshake that completes proves the caller holds a key, never
+        // that this home accepts it.
+        //
+        // This mock stands in for the hub where there is no board to test
+        // against, so it must not be laxer than the firmware in the places the
+        // firmware is strict. It used to let ANY key in for as long as its list
+        // was empty — and that is what hid, until a reviewer read the firmware,
+        // that nothing in the app ever put a first device on the hub's list.
+        //
+        // A hub with no devices now learns the first one that handshakes, the
+        // way a real hub learns the phone that sets it up, and from then on it
+        // is as fussy as the firmware: the SECOND, different key waits to be
+        // let in. So a test needs no boilerplate to get its own phone in, and
+        // no test can quietly rely on a hub that admits strangers.
+        const hex = Array.from(peerStatic, (b) => b.toString(16).padStart(2, '0')).join('');
+        if (this.allowedDeviceKeys.size === 0 && !this.everEnrolled) {
+          this.allowedDeviceKeys.add(hex);
+          this.allowedDevices.push({
+            name: 'this phone', fingerprint: fingerprint(peerStatic), kind: 'phone',
+            last_seen: Math.floor(Date.now() / 1000), key: hex,
+          });
+          this.everEnrolled = true;
+        }
+        if (!this.allowedDeviceKeys.has(hex)) {
+          // Not on the list. If this home has somebody inside to ask, the
+          // handshake still completes and the phone waits; if it does not,
+          // there is nobody to say yes and the request would hang forever.
+          if (!this.everEnrolled) return this.fail(c, 'unauthorized');
+          c.pending = true;
+          this.pending = { key: hex, kind: 'phone' };
+        }
+        c.noise = session;
+        c.deviceKey = hex;
+        const answer = (): void => {
+          // The clock on `hello` restarts here: the time since msg1 arrived was
+          // the hub's own crypto, and a client must not be dropped for it.
+          this.armHello(c);
+          c.ws.send(session.writeMessage2());
+        };
+        if (this.opts.handshakeDelayMs > 0) setTimeout(answer, this.opts.handshakeDelayMs);
+        else answer();
+        return;
+      }
+      let plain: Uint8Array;
+      try {
+        plain = c.noise.open(bytes);
+      } catch {
+        return this.fail(c, 'bad_json');
+      }
+      return this.onText(c, Buffer.from(plain).toString('utf8'));
+    }
+    // A sealed channel never goes back to clear text.
+    if (c.noise !== undefined) return this.fail(c, 'bad_json');
+    return this.onText(c, data.toString('utf8'));
+  }
+
+  private onText(c: ClientInfo, text: string): void {
     if (text.length > MAX_FRAME_BYTES) return this.fail(c, 'too_large');
     let msg: Record<string, unknown>;
     try {
@@ -428,6 +555,20 @@ export class MockHub {
       return this.hello(c, msg);
     }
     const id = typeof msg.id === 'number' ? msg.id : undefined;
+    // A phone waiting to be let in is authenticated — the hub knows which
+    // device it is — and authorised for nothing. Above all it must not be able
+    // to approve itself, which would make the queue a formality.
+    if (c.pending && (msg.type === 'cmd' || msg.type === 'req')) {
+      const why = { code: 'unauthorized', message: 'waiting to be let in' } as const;
+      // A `res` must carry the id it answers; without one there is nothing to
+      // answer, so that is a bad request rather than an unauthorised one.
+      if (msg.type === 'req') {
+        return id === undefined
+          ? this.sendTo(c.ws, { type: 'error', code: 'bad_args', message: 'missing id' })
+          : this.sendTo(c.ws, { type: 'res', id, ok: false, ...why });
+      }
+      return this.sendTo(c.ws, { type: 'error', ...(id !== undefined ? { id } : {}), ...why });
+    }
     switch (msg.type) {
       case 'cmd':
         if (c.setupOnly) return this.sendTo(c.ws, { type: 'error', ...(id !== undefined ? { id } : {}), code: 'unsupported', message: 'setup only' });
@@ -449,12 +590,27 @@ export class MockHub {
   }
 
   private hello(c: ClientInfo, msg: Record<string, unknown>): void {
+    // Counted here rather than at accept, as the firmware does: the answer
+    // then travels on the sealed channel, where a client can read it.
+    // A phone that is only asking does not take one of the slots, so it is
+    // never turned away as busy.
+    if (!c.pending && this.clientCount >= MAX_CLIENTS) {
+      this.sendTo(c.ws, { type: 'error', code: 'busy' });
+      c.ws.close();
+      return;
+    }
     if (msg.v !== PROTOCOL_VERSION) {
       this.sendTo(c.ws, { type: 'error', code: 'version' });
       c.ws.close();
       return;
     }
-    const viaToken = typeof msg.token === 'string' && constantTimeEqual(msg.token, this.opts.token);
+    // The handshake already said which device this is; a token on top adds
+    // nothing to check.
+    // The list is read again here, as the firmware reads it: a key revoked
+    // between the handshake and the hello must not get in on the strength of
+    // having been allowed a moment ago.
+    const viaNoise = c.noise !== undefined && (c.pending || (c.deviceKey !== undefined && this.allowedDeviceKeys.has(c.deviceKey)));
+    const viaToken = viaNoise || (typeof msg.token === 'string' && constantTimeEqual(msg.token, this.opts.token));
     const typed = typeof msg.token === 'string' ? msg.token.replace(/[-\s]/g, '').toUpperCase() : '';
     const viaSetup = !viaToken && this.opts.setupCode !== null && constantTimeEqual(typed, this.opts.setupCode);
     if (!viaToken && !viaSetup) {
@@ -470,13 +626,32 @@ export class MockHub {
     clearTimeout(c.helloTimer);
     c.authed = true;
     c.setupOnly = viaSetup;
+    if (c.pending && this.pending !== null) {
+      // The client names itself; the hub cannot tell a browser from a phone by
+      // its key, and the person deciding needs to recognise the thing in hand.
+      const browser = typeof msg.client === 'string' && msg.client.includes('web');
+      this.pending = { ...this.pending, kind: browser ? 'browser' : 'phone' };
+      for (const other of this.clients) {
+        if (other !== c && other.authed && !other.pending) {
+          this.sendTo(other.ws, {
+            type: 'device_pending',
+            fingerprint: fingerprint(fromHex(this.pending.key) ?? new Uint8Array(32)),
+            kind: this.pending.kind,
+          });
+        }
+      }
+    }
     this.sendTo(c.ws, {
       type: 'welcome',
       v: PROTOCOL_VERSION,
-      hub: this.hubInfo(),
+      // A phone that has not been let in is told the hub's name and nothing
+      // else: where the home is, what network it is on and when its sun sets
+      // are all facts about the household.
+      hub: c.pending ? { name: this.hubInfo().name, fw: '', time: 0, tz: 'UTC', synced: false } : this.hubInfo(),
       ...(viaSetup ? { setup: true } : {}),
+      ...(c.pending ? { pending: true } : {}),
     });
-    if (!viaSetup) this.sendSnapshot(c.ws);
+    if (!viaSetup && !c.pending) this.sendSnapshot(c.ws);
   }
 
   /** Send the whole picture, in parts of `snapshotChunk` entities if configured. */
@@ -491,7 +666,22 @@ export class MockHub {
         last: lastEntities,
         entities: this.entities.slice(i, i + n),
         ...(lastEntities
-          ? { chips: this.chips, rules: this.rules, schedules: this.schedules, timers: this.timerList(), scenes: this.scenes, buttons: this.buttons.map((b) => ({ ...b, bound_to: b.bound_to ?? 0 })), groups: this.groups }
+          ? {
+              chips: this.chips,
+              rules: this.rules,
+              schedules: this.schedules,
+              timers: this.timerList(),
+              scenes: this.scenes,
+              buttons: this.buttons.map((b) => ({ ...b, bound_to: b.bound_to ?? 0 })),
+              groups: this.groups,
+              devices: this.allowedDevices.map(({ key, ...d }) => d),
+              // Whoever opens the app after the knock still has to be able to
+              // say yes, so the request travels in the snapshot as well.
+              pending:
+                this.pending === null
+                  ? []
+                  : [{ fingerprint: fingerprint(fromHex(this.pending.key) ?? new Uint8Array(32)), kind: this.pending.kind }],
+            }
           : {}),
       });
       if (lastEntities) break;
@@ -500,7 +690,7 @@ export class MockHub {
 
   /** Re-send the snapshot to every client (what the real hub does after an event overflow). */
   resync(): void {
-    for (const c of this.clients) if (c.authed && !c.setupOnly) this.sendSnapshot(c.ws);
+    for (const c of this.clients) if (c.authed && !c.setupOnly && !c.pending) this.sendSnapshot(c.ws);
   }
 
   /** Add `count` plain switches (ids from 0x0200) to the home, before clients connect. */
@@ -972,15 +1162,33 @@ export class MockHub {
       case 'setup.apply': {
         // Like the real hub: validate, answer, then (after a moment) drop everyone, switch to the new network and take
         // the new token. A network that does not exist, or a wrong password, leaves it on no network, still in setup.
-        const { ssid, password, token } = args;
+        const { ssid, password, token, key } = args;
         if (typeof ssid !== 'string' || ssid.length < 1 || new TextEncoder().encode(ssid).length > 32 || /[\u0000-\u001f]/.test(ssid)) return no('bad_args', 'ssid: 1..32 bytes');
         if (typeof password !== 'string') return no('bad_args', 'password');
         const hex64 = password.length === 64 && /^[0-9a-fA-F]+$/.test(password);
         if (password !== '' && !hex64 && (password.length < 8 || password.length > 63)) return no('bad_args', 'password: empty (open network), or 8..63 characters');
         if (typeof token !== 'string' || !/^[\x21-\x7e]{8,64}$/.test(token)) return no('bad_args', 'token: 8..64 printable characters');
+        // The phone's own key, optional on the wire for an older app, and the
+        // one moment this hub can learn its first device.
+        if (key !== undefined && (typeof key !== 'string' || !/^[0-9a-f]{64}$/i.test(key))) {
+          return no('bad_args', 'key: 64 hex characters');
+        }
         const net = this.networks.find((n) => n.ssid === ssid);
         const works = !!net && (!net.secure || password === 'goodpass1');
-        this.setupRequests.push({ ssid, password, token, kept: works });
+        this.setupRequests.push({ ssid, password, token, kept: works, ...(typeof key === 'string' ? { key: key.toLowerCase() } : {}) });
+        if (typeof key === 'string') {
+          this.allowedDeviceKeys.add(key.toLowerCase());
+          this.allowedDevices.push({
+            name: 'setup',
+            fingerprint: fingerprint(fromHex(key) ?? new Uint8Array(32)),
+            kind: 'phone',
+            last_seen: Math.floor(Date.now() / 1000),
+            key: key.toLowerCase(),
+          });
+          // From now on this hub has somebody to ask, so a newcomer can queue
+          // — and it no longer takes just anybody on the token.
+          this.everEnrolled = true;
+        }
         setTimeout(() => {
           this.opts.token = token;
           this.dropAll();
@@ -1203,6 +1411,58 @@ export class MockHub {
         this.wifiForgetCalls += 1;
         return ok();
       }
+      case 'device.list':
+        // Nothing to do: the list is a snapshot section. Here so an app can ask
+        // without guessing, as the firmware does.
+        return ok();
+      case 'device.revoke': {
+        const { fingerprint: want } = args;
+        if (typeof want !== 'string' || want === '') return no('bad_args', 'fingerprint');
+        const i = this.allowedDevices.findIndex((d) => d.fingerprint === want);
+        if (i < 0) return no('not_found', 'no such device');
+        const [gone] = this.allowedDevices.splice(i, 1);
+        this.allowedDeviceKeys.delete(gone!.key);
+        // A device whose key is gone but whose socket stays open is not revoked.
+        for (const other of this.clients) {
+          if (other.deviceKey === gone!.key) other.ws.close();
+          else if (other.authed) this.sendSnapshot(other.ws);
+        }
+        return ok();
+      }
+      case 'device.approve': {
+        const { fingerprint: want, name } = args;
+        if (typeof want !== 'string' || want === '') return no('bad_args', 'fingerprint');
+        if (typeof name !== 'string' || nameProblem(name) !== null) return no('bad_args', 'name');
+        // By fingerprint, never by key: the key comes out of the waiting
+        // request, so approving can only ever let in the phone the hub is
+        // already talking to.
+        if (this.pending === null) return no('not_found', 'nothing is waiting');
+        const key = fromHex(this.pending.key) ?? new Uint8Array(32);
+        if (fingerprint(key) !== want) return no('not_found', 'nothing is waiting under that fingerprint');
+        this.allowedDeviceKeys.add(this.pending.key);
+        this.allowedDevices.push({
+          name,
+          fingerprint: want,
+          kind: this.pending.kind,
+          last_seen: 0,
+          key: this.pending.key,
+        });
+        this.pending = null;
+        for (const other of this.clients) {
+          if (other.pending && other.noise !== undefined) {
+            // The person just said yes; the phone in their hand should start
+            // working, not have to be reconnected.
+            other.pending = false;
+            this.sendSnapshot(other.ws);
+          } else if (other.authed) {
+            // And everybody else sees the request go, the way the firmware does
+            // it: the list of who is allowed and who is asking are both part of
+            // the structure, so a change to either re-sends the snapshot.
+            this.sendSnapshot(other.ws);
+          }
+        }
+        return ok();
+      }
       case 'device.ota': {
         const { entity, url, sha256 } = args;
         if (typeof entity !== 'number' || !Number.isInteger(entity)) return no('bad_args', 'entity');
@@ -1379,11 +1639,12 @@ export class MockHub {
     { ssid: 'cafe', rssi: -64, secure: false },
   ];
   readonly wifiRequests: { ssid: string; password: string; kept: boolean }[] = [];
-  /** What `setup.apply` asked for (the token is the one the hub accepts from then on). */
-  readonly setupRequests: { ssid: string; password: string; token: string; kept: boolean }[] = [];
+  /** What `setup.apply` asked for (the token is the one the hub accepts from then on; `key` is the phone's). */
+  readonly setupRequests: { ssid: string; password: string; token: string; kept: boolean; key?: string }[] = [];
   private hubInfo(): HubInfo {
     return {
       name: this.opts.name, fw: 'mock', time: Math.floor(Date.now() / 1000), tz: 'UTC', synced: true,
+      hub_key: toHex(this.channelPub),
       location: this.location,
       wifi: this.wifi,
       sun: this.location ? { rise: '06:00', set: '18:00' } : null,
@@ -1416,12 +1677,39 @@ export class MockHub {
     return typeof entity === 'number' && typeof attrId === 'number' && this.attrOf(entity, attrId) !== undefined;
   }
 
+  private armHello(c: ClientInfo): void {
+    clearTimeout(c.helloTimer);
+    c.helloTimer = setTimeout(() => {
+      this.sendTo(c.ws, { type: 'error', code: 'unauthorized', message: 'hello timeout' });
+      c.ws.close();
+    }, this.opts.helloTimeoutMs);
+  }
+
   private sendTo(ws: WebSocket, m: ServerMessage): void {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(m));
+    if (ws.readyState !== ws.OPEN) return;
+    const text = JSON.stringify(m);
+    const c = [...this.clients].find((x) => x.ws === ws);
+    if (c?.noise !== undefined && c.noise.done) {
+      ws.send(c.noise.seal(new TextEncoder().encode(text)));
+      return;
+    }
+    ws.send(text);
   }
   private broadcast(m: ServerMessage): void {
-    for (const c of this.clients) if (c.authed && !c.setupOnly) this.sendTo(c.ws, m);
+    for (const c of this.clients) if (c.authed && !c.setupOnly && !c.pending) this.sendTo(c.ws, m);
   }
+}
+
+function freshSecret(): Uint8Array {
+  const u = x25519.utils as { randomSecretKey?: () => Uint8Array; randomPrivateKey?: () => Uint8Array };
+  return (u.randomSecretKey ?? u.randomPrivateKey)!();
+}
+
+/** `ws` hands a binary frame over as a Buffer, or as a list of them. */
+function toBytes(data: RawData): Uint8Array {
+  if (Array.isArray(data)) return new Uint8Array(Buffer.concat(data));
+  if (Buffer.isBuffer(data)) return new Uint8Array(data);
+  return new Uint8Array(data as ArrayBuffer);
 }
 
 function isTimePoint(v: unknown): boolean {

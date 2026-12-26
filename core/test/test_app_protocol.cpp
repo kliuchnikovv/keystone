@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/app_protocol.hpp"
+#include "core/device_keys.hpp"
 #include "core/group_table.hpp"
 #include "core/entity_registry.hpp"
 
@@ -373,7 +374,7 @@ namespace {
 
 struct FakeSource {
   std::size_t entities = 0, chips = 0, rules = 0, schedules = 0, timers = 0, scenes = 0, buttons = 0,
-              groups = 0;
+              groups = 0, devices = 0;
   std::size_t count(Section s) const {
     switch (s) {
       case Section::Entities: return entities;
@@ -384,6 +385,7 @@ struct FakeSource {
       case Section::Scenes: return scenes;
       case Section::Buttons: return buttons;
       case Section::Groups: return groups;
+      case Section::Devices: return devices;
     }
     return 0;
   }
@@ -727,7 +729,6 @@ TEST_CASE("the snapshot has a buttons section") {
   CHECK(std::string(section_key(Section::Buttons)) == "buttons");
   CHECK(std::string(section_key(Section::Groups)) == "groups");
   // Every section has to be written: a count that drifts from the enum silently drops one.
-  CHECK(kSections == static_cast<int>(Section::Groups) + 1);
 }
 
 TEST_CASE("the snapshot splits parts with buttons in them") {
@@ -816,4 +817,95 @@ TEST_CASE("the snapshot splits a long list of groups") {
   CHECK(out.max_frame <= kMaxFrame);
   CHECK(out.parts_in_order);
   CHECK(out.last_only_at_end);
+}
+
+TEST_CASE("welcome carries the hub's channel key") {
+  char buf[1024];
+  JsonWriter w(buf, sizeof(buf));
+  HubInfo h{"home", "1.0", 0, "UTC", false};
+  // In IK the phone must know the responder's static key BEFORE it can start,
+  // so the hub states it everywhere a phone first meets it.
+  std::strcpy(h.hub_key, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+  encode_welcome(w, h);
+  const std::string s(buf);
+  CHECK(s.find("\"hub_key\":\"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"") !=
+        std::string::npos);
+
+  // A hub that has not made its key yet says so by leaving the field out,
+  // rather than by publishing an empty one a phone might try to use.
+  char buf2[1024];
+  JsonWriter w2(buf2, sizeof(buf2));
+  HubInfo blank{"home", "1.0", 0, "UTC", false};
+  encode_welcome(w2, blank);
+  CHECK(std::string(buf2).find("hub_key") == std::string::npos);
+}
+
+TEST_CASE("a snapshot carries the allowed devices, without their keys") {
+  // Who may control this home is part of what the app shows, so it travels in
+  // the snapshot with everything else. Which one is "this phone" is not on the
+  // wire: one snapshot goes to every client, so no answer would be right for
+  // all of them. The app matches its own key's fingerprint instead.
+  char buf[256];
+  JsonWriter w(buf, sizeof(buf));
+  core::DeviceKey d{};
+  std::memset(d.pub, 0x11, sizeof(d.pub));
+  std::strcpy(d.name, "Anna's phone");
+  d.kind = core::DeviceKind::Phone;
+  d.last_seen = 1234;
+  write_device(w, d);
+  const std::string s(buf);
+  char fp[20];
+  core::DeviceKeys::fingerprint(d.pub, fp);
+  CHECK(s.find(std::string("\"fingerprint\":\"") + fp + "\"") != std::string::npos);
+  CHECK(s.find("\"name\":\"Anna's phone\"") != std::string::npos);
+  CHECK(s.find("\"kind\":\"phone\"") != std::string::npos);
+  CHECK(s.find("\"last_seen\":1234") != std::string::npos);
+  // The public key itself is NOT in the snapshot: every client would get every
+  // other device's key, and the fingerprint is all a person needs to see.
+  CHECK(s.find("1111111111") == std::string::npos);
+
+  char buf2[256];
+  JsonWriter w2(buf2, sizeof(buf2));
+  core::DeviceKey other{};
+  std::memset(other.pub, 0x22, sizeof(other.pub));
+  std::strcpy(other.name, "spare");
+  other.kind = core::DeviceKind::Browser;
+  write_device(w2, other);
+  const std::string s2(buf2);
+  CHECK(s2.find("current") == std::string::npos);
+  CHECK(s2.find("\"kind\":\"browser\"") != std::string::npos);
+}
+
+TEST_CASE("a phone waiting to be let in is told so, and the household is told it knocked") {
+  char buf[256];
+  JsonWriter w(buf, sizeof(buf));
+  const HubInfo h{"home", "1.0", 1000, "UTC", true};
+  core::app::encode_welcome(w, h, false, true);
+  // The waiting phone must learn that it is waiting. Without this it sits on a
+  // sealed channel receiving nothing and cannot tell "wait for a yes" from
+  // "this hub is broken" — and a person stares at a spinner either way.
+  CHECK(std::string(buf).find("\"pending\":true") != std::string::npos);
+  CHECK(std::string(buf).find("\"setup\"") == std::string::npos);
+
+  JsonWriter w2(buf, sizeof(buf));
+  core::app::encode_device_pending(w2, "269K-44P5-MDH6-HFZS", core::DeviceKind::Phone);
+  const std::string ev(buf);
+  CHECK(ev.find("\"type\":\"device_pending\"") != std::string::npos);
+  CHECK(ev.find("\"fingerprint\":\"269K-44P5-MDH6-HFZS\"") != std::string::npos);
+  CHECK(ev.find("\"kind\":\"phone\"") != std::string::npos);
+}
+
+TEST_CASE("the snapshot carries the waiting phone, so a client that arrives later can still say yes") {
+  // Without this, a knock is visible only to whoever had the app open at that
+  // second: open it twenty seconds later and there is nothing to approve, while
+  // the phone in your hand is still waiting.
+  CHECK(std::string(core::app::section_key(core::app::Section::Pending)) == "pending");
+  CHECK(core::app::kSections == static_cast<int>(core::app::Section::Pending) + 1);
+
+  char buf[128];
+  JsonWriter w(buf, sizeof(buf));
+  core::app::write_pending(w, "269K-44P5-MDH6-HFZS", core::DeviceKind::Browser);
+  const std::string s(buf);
+  CHECK(s.find("\"fingerprint\":\"269K-44P5-MDH6-HFZS\"") != std::string::npos);
+  CHECK(s.find("\"kind\":\"browser\"") != std::string::npos);
 }

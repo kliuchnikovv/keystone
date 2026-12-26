@@ -7,6 +7,14 @@ export interface Settings {
   token: string;
   /** SHA-256 of the hub's certificate to trust (wss:// to a self-signed hub), canonical "AA:BB:…". */
   fingerprint?: string;
+  /**
+   * The hub's Noise channel key, 64 hex characters. This is what makes the
+   * connection end-to-end: a relay carries bytes it cannot read. It comes
+   * from `setup.apply` or from the hub over Bluetooth, and without it the app
+   * does not connect at all — it says the hub is not set up on this phone
+   * rather than falling back to the token.
+   */
+  hubKey?: string;
 }
 
 export interface KeyValueStore {
@@ -27,13 +35,21 @@ export function relayTunnelUrlFromParts(host: string, id: string): string {
   return `wss://${host}/tunnel/${id}`;
 }
 
-export type SettingsProblem = 'url' | 'token' | 'fingerprint' | null;
+export type SettingsProblem = 'url' | 'token' | 'fingerprint' | 'hub_key' | null;
 
 /** What is wrong with a connection form, if anything. */
 export function validateSettings(s: Settings): SettingsProblem {
   const u = s.url.trim();
   if (isCloudUrl(u) ? !/^https?:\/\//i.test(u) : !/^wss?:\/\/[^\s/]+(:\d+)?(\/\S*)?$/i.test(u)) return 'url';
-  if (s.token.length < 8) return 'token';
+  // 64 hex characters, as the hub console prints it. Typed by hand, so a wrong
+  // one is likely and worth naming.
+  if (s.hubKey !== undefined && s.hubKey !== '' && !/^[0-9a-f]{64}$/i.test(s.hubKey.trim())) return 'hub_key';
+  // The token is what gets the FIRST device in, over clear text, so it is
+  // required while there is no hub key. With a key the channel is sealed and
+  // the token is never sent, so asking for one would be asking for a secret
+  // that does nothing.
+  const sealed = s.hubKey !== undefined && s.hubKey !== '';
+  if (!sealed && s.token.length < 8) return 'token';
   if (s.fingerprint !== undefined && s.fingerprint !== '' && normalizeFingerprint(s.fingerprint) === null) return 'fingerprint';
   return null;
 }

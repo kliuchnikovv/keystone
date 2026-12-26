@@ -15,6 +15,8 @@ import type { BleSnapshot, BleSource } from '../src/native/ble';
 import type { NativeBleStatus } from '../src/native/types';
 import { Home } from '../src/ui/Home';
 import { MockHub } from '../tools/mock-hub/hub';
+import { setDeviceIdentity } from '../src/deviceidentity';
+import { publicFrom, toHex } from '../src/devicekeycore';
 import { queueQr } from './stubs/expo-camera';
 
 const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLike;
@@ -93,6 +95,15 @@ function matterDevice(id: string, rssi: number, discriminator: number, source: '
 
 let hub: MockHub;
 
+// The app refuses a hub it does not know, so these tests say which hub this is
+// — the same thing a phone learns at setup — and which device they are.
+const hubKeyHex = (): string => toHex(hub.channelPub);
+const testDevice = (() => {
+  const priv = Uint8Array.from({ length: 32 }, (_, i) => (i * 5 + 7) & 0xff);
+  return { priv, pub: publicFrom(priv) };
+})();
+setDeviceIdentity(testDevice);
+
 beforeEach(async () => {
   radio.devices = [];
   radio.status = { state: 'ready', authorization: 'allowed' };
@@ -106,7 +117,7 @@ afterEach(async () => {
 function renderHome() {
   return render(
     <Home
-      settings={{ url: hub.url, token: hub.token }}
+      settings={{ url: hub.url, token: hub.token, hubKey: hubKeyHex() }}
       onChangeHub={() => {}}
       clientOptions={{ socketFactory: wsFactory, backoffMs: { min: 20, max: 60 }, requestTimeoutMs: 2000 }}
     />,

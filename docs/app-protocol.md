@@ -52,6 +52,61 @@ given once in the snapshot, so the client knows how to render and edit it.
 
 ## 3. Handshake and auth
 
+### 3.0 The sealed channel (Noise IK)
+
+Under everything below there is now a second layer, and it carries every frame
+once it is up. The first frame a client sends is **binary**: message 1 of a
+Noise `IK` handshake (`Noise_IK_25519_AESGCM_SHA256`, X25519 + AES-256-GCM).
+The hub answers message 2, and from then on every frame in both directions is
+an AES-GCM box; the JSON inside is unchanged.
+
+Why it exists: the token alone proves a client knows a secret, and the relay
+(§13) is in the middle of it. A sealed channel proves *which device* is talking
+and leaves the relay carrying bytes it cannot read.
+
+- `IK` means the client must know the hub's channel key **before** it connects.
+  The hub makes that key once (NVS key `hubkey`) and prints it with `webtoken`;
+  a phone learns it at setup. This is deliberate: a client that will accept any
+  key it is handed cannot tell the hub from somebody standing in front of it.
+- The hub keeps a list of device keys that may control the home (NVS `devkeys`,
+  8 of them). A handshake proves which key is talking; the list decides whether
+  it may do anything.
+- **The app refuses to connect without the hub's key.** There is no fall back to
+  the token — the fall back is what somebody in the middle would try to force.
+  One exception, named in the code: first-time setup, which is how the first key
+  is enrolled.
+- A **phone the hub does not know** still completes the handshake and then
+  waits: `welcome` carries `"pending": true`, and it gets no snapshot, no
+  events and no commands until somebody already inside approves it. It does not
+  take one of the hub's three client slots, so a stranger knocking cannot lock
+  out the person holding an allowed phone. One request, ten minutes, memory
+  only. A hub that has never had a device refuses instead of queueing, because
+  there would be nobody to ask.
+- A waiting client is **authenticated** — the hub knows which device it is —
+  and **authorised for nothing**. Its `welcome` carries the hub's name and
+  nothing else about the household.
+- Cost, stated plainly: anyone in reach can finish a handshake and occupy that
+  one queue slot, so a real new phone may have to knock again. The alternative
+  — refusing unknown keys — means no phone is ever added without the console.
+  A rate limit (5 handshakes per 10 s in all, at most 2 from one address, and 2 of the 5 kept for addresses the home already knows) keeps the cost on the queue rather than
+  on the processor; one handshake is about 700 ms of X25519 on this chip.
+- **Fingerprints.** A key is shown to people as 16 characters in four groups,
+  base-31 over an alphabet without 0/O/1/I/L (`269K-44P5-MDH6-HFZS`). Every
+  `device.*` request names a device by its fingerprint, never by its key: the
+  key is deliberately absent from the snapshot, so a client can only name a
+  device by what it was shown.
+- **Legacy clear text.** A hub that has never enrolled a device still accepts
+  the token path, because that is the only way the first one gets in. Once one
+  has been enrolled, clear text is refused — `devices legacy on` on the console
+  re-opens it for development, `off` closes it again. The flag keys on "has
+  this hub ever had a device", not "is the list empty": a list that came back
+  damaged, or whose last phone was revoked, must not re-open the door.
+
+Not yet: the relay tunnel still carries the old unsealed frames, because the
+tunnel has nothing to seal them with until part 2 of the design
+(docs/superpowers/specs/2026-12-25-relay-model-b-design.md §9).
+
+
 1. Client opens the socket and must send `hello` within 5 s:
    ```json
    { "type": "hello", "v": 1, "token": "…", "client": "keystone-app/0.1" }
@@ -73,6 +128,18 @@ given once in the snapshot, so the client knows how to render and edit it.
    is the first-time setup (§11).
 
 No `hello` ⇒ no other message is processed.
+
+**How a hub gets its first device.** `setup.apply` carries the setting-up
+phone's public key (`"key"`, 64 hex), and the setup `welcome` carries the hub's
+(`hub_key` in the hub object). That exchange is the only moment a hub can learn
+a device without somebody already inside saying yes, and the only moment a phone
+can learn the hub's key from something other than whoever answers the socket. A
+hub brought up on a bench, or set up by an older app, can be given its first
+device from the console: `devices add <64-hex-key> [name]`. Until a hub has one
+device, it has nobody to ask, so a stranger is refused rather than queued — and
+the clear-text token path stays permitted, because otherwise the hub would be
+reachable by nobody at all.
+
 
 ## 4. Snapshot and events (hub → client)
 
@@ -106,8 +173,27 @@ a client must treat part 0 as "start over" at any time:
                                  { "gesture": "up",  "op": "dim_up", "target": 257 },
                                  { "gesture": "double", "op": "scene", "scene": "evening" } ] } ],
   "groups":    [ { "id": 3, "name": "Lamps", "room": "Office", "icon": "lamp",    // room, icon: null when unset, as for a device
-                   "visible": true, "members": [ 256, 257 ] } ] }
+                   "visible": true, "members": [ 256, 257 ] } ],
+  "devices":   [ { "name": "Anna's phone", "fingerprint": "269K-44P5-MDH6-HFZS",
+                   "kind": "phone", "last_seen": 1781000000 } ],      // who may control this home (§3.0)
+  "pending":   [ { "fingerprint": "24QX-3X45-9K3S-RQ8R", "kind": "phone" } ] }   // at most one, asking to be let in
 ```
+
+`devices` is who may control this home (§3.0, `device.*`). The **key is
+deliberately not on the wire** — a client can name a device only by the
+fingerprint it was shown, so a request can never choose what the hub trusts.
+There is no "this is you" flag either, because a snapshot is one frame sent to
+every client and the flag would be right for at most one of them: the app works
+out its own row from its own key. `last_seen` is 0 when the hub has never heard
+from that device.
+
+`pending` is the one phone waiting to be let in, or nothing. It is in the
+snapshot as well as in the `device_pending` event because the two reach
+different people: the event reaches whoever has the app open at that second,
+the snapshot reaches whoever opens it afterwards. With only the event, a knock
+twenty seconds before you look is invisible and the phone in your hand waits
+for a yes that cannot be given. Both the list and the request are part of the
+hub's structure, so a change to either re-sends the snapshot.
 
 `groups` is devices treated as one thing (§5, `group.*`). Every member has a
 writable on/off, which is what lets the whole group be turned on, turned off and
@@ -166,6 +252,7 @@ Incremental events (no `id`, pushed as they happen):
 | `hub` | `hub`: the whole hub object as in `welcome` — when the location changes or the clock becomes known (today's `sun`) |
 | `device_ota` | `entity`, `phase` (`idle`/`receiving`/`verifying`/`notifying`/`transferring`/`done`/`failed`), `status` (`ok`/`busy`/`too_large`/`bad_checksum`/`bad_format`/`unsupported`/`timeout`/`mismatch`/`aborted`), `percent` — the firmware session of a Zigbee device (see docs/ota.md) |
 | `matter` | `state`, `entity`, `code`, `message` — how the attempt to add a Matter device stands (§5.3) |
+| `device_pending` | `fingerprint`, `kind` (`phone`/`browser`) — somebody is asking to be let in (§3.0). Goes to every allowed client, so whoever has the app open can say yes; the same request is in the snapshot for whoever opens it later |
 
 **What the real hub does today.** Live attribute changes are pushed as `state`
 events and chip health as `chip` events (on change, and every 10 s for telemetry).
@@ -242,6 +329,9 @@ so they also update the desired state (reconciler).
 | `pair` | `seconds` (optional, 1..254, default 180) | opens the Zigbee network for joining. Fire-and-forget: `res ok` means the command was sent to the Zigbee chip; a device that joins simply appears (the hub re-sends the snapshot). The hub does not report the window, so a client keeps its own countdown |
 | `unpair` | `entity` | removes the device from the hub and from Apple Home. A **Zigbee** device gets Leave on the coordinator; the chip then re-HELLOs so the brain forgets the entity (the snapshot is re-sent). A **Matter** device is taken out of the fabric by the hub's own commissioner: the bridge undeclares the device's entities (the app's snapshot loses them at once) and the commissioner removes the node from the fabric — `unsupported` if the hub has no Matter commissioner, `busy` if it is in the middle of commissioning something. A chip entity or an unknown id is `not_found`, an entity of the Matter co-processor's own mirror `bad_args` |
 | `identify` | `entity` | makes the device blink for ~10 s. A **Zigbee** device gets a chip-meta COMMAND to the coordinator (fire-and-forget, as with `unpair`); a **Matter** device is invoked by the hub's own commissioner — `res ok` means the invoke went out, `unsupported` that the device has no Identify cluster or the hub has no Matter chip, `busy` that the commissioner is in the middle of something |
+| `device.list` | — | nothing to do: who is allowed in is a snapshot section (`devices`). Here so an app can ask without guessing |
+| `device.approve` | `fingerprint`, `name` | lets the waiting phone in (§3.0). **By fingerprint, never by key:** the key comes out of the waiting request, so approving can only ever admit the device the hub is already talking to — a request that could hand over a key would be choosing what the hub trusts. The name is required and follows the device-name rule, because a list of fingerprints is a list nobody can act on when one phone has to go. `not_found` when nothing is waiting under that fingerprint (the window closed, or a newer phone replaced it: the hub keeps one request) |
+| `device.revoke` | `fingerprint` | takes a device off the list and **closes its sockets at once** — a revoked phone that keeps its channel until it happens to send something is not revoked. A phone revoking itself is allowed and ordinary (the person is handing it on), and the socket the answer goes out on is one of the ones that closes. `not_found` for a fingerprint no device wears |
 | `device.ota` | `entity`, `url` (`http(s)`), `sha256` (64 hex digits) | pushes a vendor `.ota` file to a **Zigbee device** (lamp, dimmer): the hub downloads it and hands it to the coordinator, which serves it over the OTA Upgrade cluster (docs/ota.md). `res ok` means the update started; the progress arrives as `device_ota` events. Only Zigbee devices: a chip entity or an unknown id is `not_found`, a Matter-side entity `bad_args`, a second running update `busy` |
 | `matter.commission` | `kind` (0 = service data, 1 = advertisement, 2 = QR code), `payload` (hex bytes) | asks the hub to add a Matter device the phone found. Fire-and-forget like `pair`: `ok {state:"started"}` means the bytes were handed to the Matter chip; how it goes is reported by the `matter` event (§5.3). `bad_args` when the payload is not the shape the kind promises, `unsupported` when the hub has no Matter chip — or when its Matter chip is alive and has no commissioner (the hub asks once, learns this, and refuses straight away after that) |
 | `matter.status` | — | where the attempt stands: `result: {state, entity, code, message}` (§5.3) |

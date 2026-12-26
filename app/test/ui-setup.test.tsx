@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket as NodeWebSocket } from 'ws';
 import { PinUnsupportedError, type SocketFactory, type SocketLike } from '../src/protocol/client';
 import type { Settings } from '../src/settings';
+import { toHex } from '../src/devicekeycore';
 import { ConnectScreen } from '../src/ui/ConnectScreen';
 import { SetupScreen } from '../src/ui/SetupScreen';
 import { MockHub } from '../tools/mock-hub/hub';
@@ -56,6 +57,12 @@ describe('first-time setup screen', () => {
     const s = (onDone as ReturnType<typeof vi.fn>).mock.calls[0]![0] as Settings;
     expect(s.token).toBe(req.token); // what the hub now accepts is what the app will use
     expect(s.url).toBe('wss://keystone.local:8443/ws');
+    // Both halves of the enrolment, or the app can never connect again: the
+    // phone's key goes to the hub, and the hub's key is saved here. Without
+    // the second the app refuses every later connection as 'not_set_up' and
+    // tells the person their hub's certificate changed.
+    expect(req.key).toMatch(/^[0-9a-f]{64}$/);
+    expect(s.hubKey).toBe(toHex(hub.channelPub));
   });
 
   it('a code that cannot be one is explained without bothering the hub', async () => {

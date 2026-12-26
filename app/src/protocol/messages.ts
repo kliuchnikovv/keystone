@@ -64,6 +64,14 @@ export interface HubInfo {
   wifi?: { ssid: string; rssi: number; ip: string } | null;
   /** Today's sunrise and sunset, local "HH:MM"; null when unknown (no location, clock not synced, polar day/night). */
   sun?: { rise: string; set: string } | null;
+  /**
+   * The hub's Noise channel key, 64 hex characters (§3.0). Absent on a hub
+   * that has none. A phone must learn this to connect at all, and it learns it
+   * here or at setup — never from whoever answers the socket, because a client
+   * that accepts any key it is handed cannot tell the hub from somebody
+   * standing in front of it.
+   */
+  hub_key?: string;
 }
 
 export type CmpOp = 'any' | '==' | '!=' | '<' | '<=' | '>' | '>=';
@@ -168,7 +176,12 @@ export interface Timer {
 export interface Hello {
   type: 'hello';
   v: number;
-  token: string;
+  /**
+   * Optional: a client on a sealed channel sends no token. The handshake has
+   * already proved which device it is, against a key the hub holds, and a
+   * token on top would be one more secret in flight for nothing.
+   */
+  token?: string;
   client?: string;
 }
 export interface Cmd {
@@ -209,6 +222,19 @@ export interface Welcome {
   hub: HubInfo;
   /** The client got in with the hub's setup code: it gets no snapshot and may only scan and `setup.apply`. */
   setup?: boolean;
+  /**
+   * The hub knows which phone this is but has not been told to let it in. It
+   * gets this welcome and nothing else until somebody inside says yes. Without
+   * the flag the phone could not tell waiting from broken.
+   */
+  pending?: boolean;
+}
+
+/** Somebody is asking to be let in. Goes to every allowed client. */
+export interface DevicePendingEvent {
+  type: 'device_pending';
+  fingerprint: string;
+  kind: 'phone' | 'browser';
 }
 /**
  * The snapshot may be split into parts that each fit one frame. Part 0 resets the
@@ -228,7 +254,34 @@ export interface Snapshot {
   scenes?: Scene[];
   buttons?: Button[];
   groups?: Group[];
+  devices?: AllowedDevice[];
+  /**
+   * The phone waiting to be let in, at most one. In the snapshot as well as in
+   * the event, so a client that connects after the knock can still say yes.
+   */
+  pending?: PendingDevice[];
 }
+
+/** A phone that has asked to be let in and is waiting for a yes. */
+export interface PendingDevice {
+  fingerprint: string;
+  kind: 'phone' | 'browser';
+}
+
+/**
+ * A device allowed to control this home (docs/app-protocol.md). The public key
+ * itself never leaves the hub — the fingerprint is what a person reads, and it
+ * is also how the app recognises itself in this list: it holds its own key and
+ * derives the same fingerprint from it.
+ */
+export interface AllowedDevice {
+  name: string;
+  fingerprint: string;
+  kind: 'phone' | 'browser';
+  /** Hub uptime seconds when it last spoke; 0 = never since this boot. */
+  last_seen: number;
+}
+
 export interface StateEvent {
   type: 'state';
   entity: number;
@@ -412,6 +465,7 @@ export interface ErrorMsg {
 
 export type ServerMessage =
   | Welcome
+  | DevicePendingEvent
   | Snapshot
   | StateEvent
   | EntityEvent

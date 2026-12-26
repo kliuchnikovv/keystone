@@ -11,9 +11,19 @@ import { ConnectScreen } from '../src/ui/ConnectScreen';
 import { DeviceSheet } from '../src/ui/DeviceSheet';
 import { Home } from '../src/ui/Home';
 import { MockHub } from '../tools/mock-hub/hub';
+import { setDeviceIdentity } from '../src/deviceidentity';
+import { fingerprint, publicFrom, toHex } from '../src/devicekeycore';
 
 const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLike;
 let hub: MockHub;
+
+// The app refuses a hub it does not know; these tests say which hub this is.
+const hubKeyHex = (): string => toHex(hub.channelPub);
+const testDevice = (() => {
+  const priv = Uint8Array.from({ length: 32 }, (_, i) => (i * 5 + 7) & 0xff);
+  return { priv, pub: publicFrom(priv) };
+})();
+setDeviceIdentity(testDevice);
 
 beforeEach(async () => {
   hub = await MockHub.start({ helloTimeoutMs: 500, ackDelayMs: 10 });
@@ -23,10 +33,10 @@ afterEach(async () => {
   await hub.close();
 });
 
-function renderHome(over: { token?: string; onChangeHub?: () => void } = {}) {
+function renderHome(over: { token?: string; onChangeHub?: () => void; hubKey?: string } = {}) {
   return render(
     <Home
-      settings={{ url: hub.url, token: over.token ?? hub.token }}
+      settings={{ url: hub.url, token: over.token ?? hub.token, hubKey: over.hubKey ?? hubKeyHex() }}
       onChangeHub={over.onChangeHub ?? (() => {})}
       clientOptions={{ socketFactory: wsFactory, backoffMs: { min: 20, max: 60 }, requestTimeoutMs: 2000 }}
     />,
@@ -154,11 +164,35 @@ describe('Connect screen', () => {
 });
 
 describe('Banner', () => {
-  it('offers a way back to Connect when the token is wrong', async () => {
+  it('offers a way back to Connect when this phone is not the one the hub knows', async () => {
+    // The sealed channel's version of a wrong token: the key this phone holds
+    // is not the hub's, so the handshake cannot complete and the person needs
+    // the same way out — back to Connect, to set the hub up again.
     const onChangeHub = vi.fn();
-    renderHome({ token: 'wrong-token', onChangeHub });
-    await screen.findByText('Authentication failed');
+    renderHome({ hubKey: '00'.repeat(32), onChangeHub });
+    await screen.findByText(/did not recognise this phone/);
     fireEvent.click(screen.getByLabelText('Go to Connect'));
     expect(onChangeHub).toHaveBeenCalled();
+  });
+});
+
+describe('a phone waiting to be let in', () => {
+  it('shows its own fingerprint, because the other phone is told to compare it', async () => {
+    // The card on the other phone says "check this matches what that device
+    // shows". If this device shows it nowhere, that instruction cannot be
+    // followed and the check is theatre: whoever is approving has nothing to
+    // compare against and will tap yes regardless.
+    const otherPriv = Uint8Array.from({ length: 32 }, (_, i) => (i * 29 + 3) & 0xff);
+    setDeviceIdentity({ priv: otherPriv, pub: publicFrom(otherPriv) });
+    hub.allowedDeviceKeys.add('00'.repeat(32));
+    hub.everEnrolled = true;
+    try {
+      renderHome();
+      await screen.findByText(fingerprint(publicFrom(otherPriv)));
+    } finally {
+      setDeviceIdentity(testDevice);
+      hub.allowedDeviceKeys.clear();
+      hub.everEnrolled = false;
+    }
   });
 });

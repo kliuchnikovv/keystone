@@ -285,3 +285,61 @@ TEST_CASE("apply status Ok includes active token when provided") {
   CHECK(r.string_equals(r.find(r.root(), "ip"), "192.168.0.33"));
   CHECK(r.string_equals(r.find(r.root(), "token"), "existing-token-123"));
 }
+
+TEST_CASE("the info characteristic carries the hub's channel key") {
+  char buf[512];
+  HubInfo i;
+  i.fw = "1.0";
+  i.mac = "AA:BB:CC:DD:EE:FF";
+  i.name = "Keystone-EEFF";
+  // Over Bluetooth is one of the two places a phone first meets a hub, and in
+  // IK it cannot start a handshake without this key.
+  i.hub_key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+  const std::size_t n = write_info(i, buf, sizeof(buf));
+  REQUIRE(n > 0);
+  const std::string s(buf, n);
+  CHECK(s.find("\"hub_key\":\"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"") !=
+        std::string::npos);
+
+  HubInfo blank;
+  blank.fw = "1.0";
+  const std::size_t m = write_info(blank, buf, sizeof(buf));
+  REQUIRE(m > 0);
+  CHECK(std::string(buf, m).find("hub_key") == std::string::npos);
+}
+
+TEST_CASE("apply may carry the phone's own key, and still works without one") {
+  const char* k64 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+  {
+    const std::string frame = std::string(R"({"ssid":"home","password":"secret12","token":"abcdefgh","key":")") +
+                              k64 + R"("})";
+    Reader r;
+    REQUIRE(r.parse(frame.data(), frame.size()));
+    ApplyRequest out;
+    const Outcome o = parse_apply_request(r, out);
+    REQUIRE(o.ok);
+    CHECK(out.has_key);
+    CHECK(out.key[0] == 0x00);
+    CHECK(out.key[31] == 0x1f);
+  }
+  {
+    // An app that predates all this still sets a hub up: it just gets no
+    // sealed channel until it learns how.
+    const std::string frame = R"({"ssid":"home","password":"secret12","token":"abcdefgh"})";
+    Reader r;
+    REQUIRE(r.parse(frame.data(), frame.size()));
+    ApplyRequest out;
+    const Outcome o = parse_apply_request(r, out);
+    REQUIRE(o.ok);
+    CHECK_FALSE(out.has_key);
+  }
+  {
+    // A key that is there but wrong is an error, not something to ignore:
+    // ignoring it would set the hub up and silently leave the phone out.
+    const std::string frame = R"({"ssid":"home","password":"secret12","token":"abcdefgh","key":"nope"})";
+    Reader r;
+    REQUIRE(r.parse(frame.data(), frame.size()));
+    ApplyRequest out;
+    CHECK_FALSE(parse_apply_request(r, out).ok);
+  }
+}

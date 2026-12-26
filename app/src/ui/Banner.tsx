@@ -3,6 +3,7 @@ import { agoText } from '../model/devices';
 import type { HomeState } from '../protocol/store';
 import { isRelayUrl } from '../settings';
 import { useTheme } from './theme';
+import { useDeviceFingerprint } from '../hooks/useDeviceFingerprint';
 
 /** What the banner offers: retry the connection, or go back to the Connect screen. */
 export interface BannerAction {
@@ -26,17 +27,40 @@ export function connectionNotice(s: HomeState): { text: string; tone: 'warn' | '
     case 'incompatible':
       return { text: 'This app and the hub speak different protocol versions', tone: 'bad' };
     case 'untrusted':
-      return {
-        text:
-          s.error === 'pin_unsupported'
-            ? Platform.OS === 'web'
-              ? "This browser can't pin a certificate. Use the mobile app."
-              : "This build can't verify the hub's certificate fingerprint. Clear the fingerprint, or use a build with certificate pinning."
-            : "This hub's certificate changed. Someone may be intercepting the connection.",
-        tone: 'bad',
-      };
+      return { text: untrustedText(s.error), tone: 'bad' };
+    case 'pending':
+      // Not an error: the hub knows this phone and is waiting for somebody
+      // inside the home to say yes. Telling the person what to do next is the
+      // whole point — otherwise a sealed channel with nothing on it looks
+      // exactly like a hub that is broken.
+      return { text: 'Waiting to be let in — approve this phone on one already in the home', tone: 'warn' };
     case 'closed':
       return { text: `Not connected${staleNote(s)}`, tone: 'bad' };
+  }
+}
+
+/**
+ * Why a connection was refused outright. Each of these means something
+ * different to the person, and the wrong one sends them looking in the wrong
+ * place: "someone may be intercepting" about a hub that was simply never set
+ * up on this phone is both alarming and useless.
+ */
+function untrustedText(error: string | null): string {
+  switch (error) {
+    case 'pin_unsupported':
+      return Platform.OS === 'web'
+        ? "This browser can't pin a certificate. Use the mobile app."
+        : "This build can't verify the hub's certificate fingerprint. Clear the fingerprint, or use a build with certificate pinning.";
+    case 'not_set_up':
+      return 'This hub has not been set up on this phone. Set it up to connect.';
+    case 'handshake_failed':
+      // The hub did not answer the handshake the way this phone's key expects.
+      // Either it was reset and has a new identity, or it is not that hub.
+      return 'This hub did not recognise this phone. It may have been reset — set it up again.';
+    case 'unsealed_frame':
+      return 'The connection stopped being encrypted. It was dropped.';
+    default:
+      return "This hub's certificate changed. Someone may be intercepting the connection.";
   }
 }
 
@@ -76,6 +100,12 @@ export function secureHint(url: string, s: HomeState): string | null {
 
 export function Banner({ state, url, action }: { state: HomeState; url?: string; action?: BannerAction | null }) {
   const t = useTheme();
+  // This device's own fingerprint, shown while it waits to be let in. The card
+  // on the other phone says "check this matches what that device shows", and
+  // that instruction can only be followed if this device shows it. Without it
+  // the out-of-band check is theatre: whoever is approving has nothing to
+  // compare against and taps yes regardless.
+  const myFingerprint = useDeviceFingerprint();
   const n = connectionNotice(state);
   if (!n) return null;
   const hint = url ? secureHint(url, state) : null;
@@ -103,6 +133,12 @@ export function Banner({ state, url, action }: { state: HomeState; url?: string;
           </Pressable>
         ) : null}
       </View>
+      {state.status === 'pending' && myFingerprint !== null ? (
+        <>
+          <Text style={styles.hint}>This device's code — check it matches the one shown there:</Text>
+          <Text selectable style={styles.code}>{myFingerprint}</Text>
+        </>
+      ) : null}
       {hint ? <Text style={styles.hint}>{hint}</Text> : null}
     </View>
   );
@@ -113,6 +149,9 @@ const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
   text: { color: '#fff', fontWeight: '600', fontSize: 13, flex: 1 },
   hint: { color: '#fff', fontSize: 12, marginTop: 4, opacity: 0.92 },
+  // Read character by character against another screen, so 0 and O must not
+  // look alike.
+  code: { color: '#fff', fontFamily: 'monospace', fontSize: 15, letterSpacing: 1, marginTop: 2 },
   action: { paddingHorizontal: 12, paddingVertical: 5, borderRadius: 999, borderWidth: 1, borderColor: 'rgba(255,255,255,0.75)' },
   actionText: { color: '#fff', fontWeight: '600', fontSize: 12 },
 });

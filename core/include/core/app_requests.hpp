@@ -382,6 +382,44 @@ Outcome button_err(typename Map::Err e) {
 
 }  // namespace detail
 
+// Which requests may change who controls this home.
+//
+// The hub has two doors: the local socket, where a device proves itself with
+// its key, and the relay tunnel, which still authenticates with the shared
+// token (Noise inside the tunnel is a later part of the design). Letting the
+// token mint or drop device keys would hand the weaker door the power to undo
+// the stronger one: whoever learned the token could write their own phone onto
+// the list, or take the household's phones off it. So these requests are for a
+// device the hub already knows, whichever door it came through.
+//
+// Unknown names are not privileged: a typo must not become a door of its own.
+inline bool op_needs_device(const char* op) noexcept {
+  if (op == nullptr) return false;
+  static constexpr const char* kNeedsDevice[] = {
+      // Who may control this home.
+      "device.approve", "device.revoke",
+      // Taking the home another way: erasing it, locking its people out of it,
+      // pointing it at somebody else's relay, or moving it off their network.
+      // These were reachable by token before any of this existed, which makes
+      // them older than the hole rather than smaller than it.
+      "hub.factory_reset", "access.token.set", "access.relay.set", "access.relay.clear",
+      "wifi.set", "wifi.forget",
+      // Choosing the code that runs. The caller names the image and the hash
+      // it is checked against, so it chooses both — the most complete takeover
+      // on this list. (Checking a vendor signature instead of a hash the
+      // caller supplied is a separate piece of work; this only decides who may
+      // ask.)
+      "ota.start", "device.ota",
+      // Letting another administrator in. A commissioning code adds somebody
+      // to this home without touching the device list at all.
+      "matter.share",
+  };
+  for (const char* k : kNeedsDevice) {
+    if (std::strcmp(op, k) == 0) return true;
+  }
+  return false;
+}
+
 // ---- buttons -------------------------------------------------------------------------
 //
 // What each press of a remote does (SPEC §6.1). `button.set` writes one gesture,
@@ -1264,15 +1302,107 @@ inline bool token_valid(const char* t) noexcept {
   return true;
 }
 
+/** 64 hex characters -> 32 bytes. Rejects anything else, including an odd
+ *  length and a near-miss, because a key that is nearly right is not a key. */
+inline bool parse_hex_key(const char* hex, std::uint8_t out[32]) noexcept {
+  if (hex == nullptr) return false;
+  std::size_t n = 0;
+  while (hex[n] != '\0') ++n;
+  if (n != 64) return false;
+  for (std::size_t i = 0; i < 32; ++i) {
+    std::uint8_t byte = 0;
+    for (int half = 0; half < 2; ++half) {
+      const char c = hex[i * 2 + static_cast<std::size_t>(half)];
+      std::uint8_t v = 0;
+      if (c >= '0' && c <= '9') v = static_cast<std::uint8_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') v = static_cast<std::uint8_t>(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F') v = static_cast<std::uint8_t>(c - 'A' + 10);
+      else return false;
+      byte = static_cast<std::uint8_t>((byte << 4) | v);
+    }
+    out[i] = byte;
+  }
+  return true;
+}
+
+/** 32 bytes -> 64 lower-case hex characters plus a terminator (65 bytes). */
+inline void write_hex_key(const std::uint8_t key[32], char out[65]) noexcept {
+  static const char* kDigits = "0123456789abcdef";
+  for (std::size_t i = 0; i < 32; ++i) {
+    out[i * 2] = kDigits[key[i] >> 4];
+    out[i * 2 + 1] = kDigits[key[i] & 0x0f];
+  }
+  out[64] = '\0';
+}
+
 /** `setup.apply {ssid, password, token}`: the home network and the app's long-term token, in one request,
  *  from a client that authenticated with the setup code. The caller saves both and applies the network. */
+//  The phone may also bring its own channel key, and then it becomes the first
+//  device allowed through the sealed socket. Both are optional so that an app
+//  that predates the sealed channel can still set a hub up.
 template <typename Reader>
 Outcome setup_parse(const Reader& r, int args, char* ssid, std::size_t ssid_cap, char* password, std::size_t pass_cap,
-                    char* token, std::size_t token_cap) {
+                    char* token, std::size_t token_cap, std::uint8_t* key = nullptr,
+                    bool* has_key = nullptr) {
+  if (has_key != nullptr) *has_key = false;
   const Outcome wifi = wifi_parse(r, args, ssid, ssid_cap, password, pass_cap);
   if (!wifi.ok) return wifi;
   if (!r.get_string(r.find(args, "token"), token, token_cap) || !token_valid(token)) {
     return Outcome::fail(Err::BadArgs, "token: 8..64 printable characters");
+  }
+  const int at = r.find(args, "key");
+  if (at >= 0 && key != nullptr) {
+    // Present but wrong is an error. Passing over it would set the hub up and
+    // leave the phone locked out of the home it just configured.
+    char hex[80] = {};
+    if (!r.get_string(at, hex, sizeof(hex)) || !parse_hex_key(hex, key)) {
+      return Outcome::fail(Err::BadArgs, "key: 64 hex characters");
+    }
+    if (has_key != nullptr) *has_key = true;
+  }
+  return Outcome::done();
+}
+
+// ---- devices: who may control this home ----------------------------------------------------
+//
+// With end-to-end encryption the device's public key IS the device (design doc
+// §5.2), so these requests name a device by its key: 64 hex characters, the
+// same 32 bytes the handshake carries. The app shows the fingerprint, which is
+// for eyes, not for matching.
+
+/** `device.revoke {fingerprint}`: this phone may not open the door any more.
+ *
+ *  By fingerprint, not by key, because the key is deliberately not in the
+ *  snapshot — a client can only name a device by what it was shown, and the
+ *  hub resolves the fingerprint against its own table. `out` takes the
+ *  fingerprint as typed; the hub does the matching. */
+template <typename Reader>
+Outcome device_revoke_parse(const Reader& r, int args, char* fingerprint, std::size_t cap) {
+  if (!r.get_string(r.find(args, "fingerprint"), fingerprint, cap) || fingerprint[0] == '\0') {
+    return Outcome::fail(Err::BadArgs, "fingerprint");
+  }
+  return Outcome::done();
+}
+
+/** `device.approve {key, name}`: let this phone in, under this name. The name
+ *  is required — a list of fingerprints with no names is a list nobody can act
+ *  on at the moment one phone has to go. */
+template <typename Reader>
+Outcome device_approve_parse(const Reader& r, int args, char* fingerprint, std::size_t fp_cap,
+                             char* name, std::size_t name_cap) {
+  // By fingerprint, not by key: the fingerprint is all the app was ever shown
+  // (the device_pending event carries it), and the key the hub is about to
+  // trust must be the one that actually finished the handshake, not one a
+  // request could name. A client that could hand over a key would be choosing
+  // what the hub trusts; naming the waiting request can only approve the phone
+  // the hub is already talking to.
+  if (!r.get_string(r.find(args, "fingerprint"), fingerprint, fp_cap) || fingerprint[0] == '\0') {
+    return Outcome::fail(Err::BadArgs, "fingerprint");
+  }
+  // The same rule as name.set: the list is read by a person deciding which
+  // phone to throw out, so every row has to be nameable.
+  if (!r.get_string(r.find(args, "name"), name, name_cap) || !detail::valid_entity_name(name)) {
+    return Outcome::fail(Err::BadArgs, "name");
   }
   return Outcome::done();
 }

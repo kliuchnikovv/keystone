@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/app_requests.hpp"
+#include "core/device_keys.hpp"
 #include "core/button_map.hpp"
 #include "core/entity_registry.hpp"
 #include "core/group_table.hpp"
@@ -1797,4 +1798,165 @@ TEST_CASE("button.bind refuses a group the radio could never reach") {
   REQUIRE(h.button_set(R"({"entity":260,"gesture":"on","op":"toggle","target":257})").ok);
   CHECK(h.button_bind_group(R"({"entity":260,"group":)" + std::to_string(gid) + "}").err ==
         Err::BadArgs);
+}
+
+TEST_CASE("device.revoke names one device by the fingerprint the app was shown") {
+  auto parse = [](const std::string& args, char* fp, std::size_t cap) {
+    const std::string frame = R"({"type":"req","id":1,"op":"device.revoke","args":)" + args + "}";
+    Reader r;
+    const ClientMsg m = decode_client(r, frame.data(), frame.size());
+    REQUIRE(m.kind == ClientMsg::Kind::Req);
+    return core::app::device_revoke_parse(r, m.args, fp, cap);
+  };
+  char fp[24] = {};
+  REQUIRE(parse(R"({"fingerprint":"269K-44P5-MDH6-HFZS"})", fp, sizeof(fp)).ok);
+  CHECK(std::string(fp) == "269K-44P5-MDH6-HFZS");
+
+  // Not the key: the key is never in the snapshot, so a client naming one
+  // either guessed it or got it somewhere it should not have.
+  for (const char* bad : {R"({})", R"({"fingerprint":""})", R"({"fingerprint":123})",
+                          R"({"fingerprint":null})", R"({"key":"00"})"}) {
+    INFO(bad);
+    char out[24] = {};
+    const auto o = parse(bad, out, sizeof(out));
+    CHECK_FALSE(o.ok);
+    CHECK(o.err == Err::BadArgs);
+  }
+}
+
+TEST_CASE("device.approve names the waiting phone by its fingerprint, and what to call it") {
+  auto parse = [](const std::string& args, char* fp, std::size_t fp_cap, char* name, std::size_t cap) {
+    const std::string frame = R"({"type":"req","id":1,"op":"device.approve","args":)" + args + "}";
+    Reader r;
+    const ClientMsg m = decode_client(r, frame.data(), frame.size());
+    REQUIRE(m.kind == ClientMsg::Kind::Req);
+    return core::app::device_approve_parse(r, m.args, fp, fp_cap, name, cap);
+  };
+  char fp[24] = {};
+  char name[core::kMaxDeviceNameBytes + 1] = {};
+
+  REQUIRE(parse(R"({"fingerprint":"269K-44P5-MDH6-HFZS","name":"Anna's phone"})", fp, sizeof(fp), name,
+                sizeof(name)).ok);
+  CHECK(std::string(fp) == "269K-44P5-MDH6-HFZS");
+  CHECK(std::string(name) == "Anna's phone");
+
+  // A name is required: a list of fingerprints with no names is a list nobody
+  // can act on at the moment one phone has to go.
+  for (const char* bad : {
+           R"({"fingerprint":"269K-44P5-MDH6-HFZS"})",
+           R"({"fingerprint":"269K-44P5-MDH6-HFZS","name":""})",
+           R"({"name":"no fingerprint"})",
+           R"({})",
+           // The same rule as name.set: a name is for a person to read.
+           R"({"fingerprint":"269K-44P5-MDH6-HFZS","name":"0x10"})",
+           R"({"fingerprint":"269K-44P5-MDH6-HFZS","name":" leading space"})",
+       }) {
+    INFO(bad);
+    char f2[24] = {};
+    char n2[core::kMaxDeviceNameBytes + 1] = {};
+    const auto o = parse(bad, f2, sizeof(f2), n2, sizeof(n2));
+    CHECK_FALSE(o.ok);
+    CHECK(o.err == Err::BadArgs);
+  }
+}
+
+TEST_CASE("setup.apply may bring the phone's key along with the network") {
+  auto parse = [](const std::string& args, char* token, std::uint8_t* key, bool& has_key) {
+    const std::string frame = R"({"type":"req","id":1,"op":"setup.apply","args":)" + args + "}";
+    Reader r;
+    const ClientMsg m = decode_client(r, frame.data(), frame.size());
+    REQUIRE(m.kind == ClientMsg::Kind::Req);
+    char ssid[core::kMaxSsidLen + 2], pass[core::kMaxPasswordLen + 4];
+    return core::app::setup_parse(r, m.args, ssid, sizeof(ssid), pass, sizeof(pass), token, 66,
+                                  key, &has_key);
+  };
+  char token[66] = {};
+  std::uint8_t key[32] = {};
+  bool has_key = false;
+  const char* k64 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+  REQUIRE(parse(std::string(R"({"ssid":"home","password":"secret12","token":"abcdefgh","key":")") +
+                    k64 + R"("})", token, key, has_key).ok);
+  CHECK(has_key);
+  CHECK(key[31] == 0x1f);
+
+  // The first phone through setup becomes the first allowed device. One that
+  // brings no key sets the hub up the old way and is told nothing new.
+  has_key = true;
+  REQUIRE(parse(R"({"ssid":"home","password":"secret12","token":"abcdefgh"})", token, key, has_key).ok);
+  CHECK_FALSE(has_key);
+
+  CHECK_FALSE(parse(R"({"ssid":"home","password":"secret12","token":"abcdefgh","key":"nope"})",
+                    token, key, has_key).ok);
+}
+
+TEST_CASE("device.approve takes a name in the person's own language") {
+  // The app validates 15 code points, the way every other name in this project
+  // does — the rule was widened to 30 bytes for exactly this. A hub that
+  // measures 15 BYTES refuses "Телефон Анны" (12 characters, 22 bytes) with
+  // "bad_args: name", and nothing on screen says the limit is in bytes.
+  const std::string frame =
+      R"({"type":"req","id":1,"op":"device.approve","args":{"fingerprint":"269K-44P5-MDH6-HFZS","name":"Телефон Анны"}})";
+  Reader r;
+  const ClientMsg m = decode_client(r, frame.data(), frame.size());
+  REQUIRE(m.kind == ClientMsg::Kind::Req);
+  char fp[20] = {};
+  char name[core::kMaxDeviceNameBytes + 1] = {};
+  const auto o = core::app::device_approve_parse(r, m.args, fp, sizeof(fp), name, sizeof(name));
+  CHECK(o.ok);
+  CHECK(std::string(name) == "Телефон Анны");
+}
+
+// Two doors lead to the same requests: the local socket and the relay tunnel.
+// They authenticate differently — the local one by device key, the tunnel still
+// by token — so the rule for which requests may change who controls this home
+// has to live in one place, or the weaker door silently grants more.
+TEST_CASE("changing who controls the home takes a device the hub already knows") {
+  CHECK(core::app::op_needs_device("device.approve"));
+  CHECK(core::app::op_needs_device("device.revoke"));
+  SUBCASE("so does erasing the home, or handing it to another relay") {
+    // Rewriting the list is not the only way to take a home. These were
+    // reachable by token before any of this existed, which makes them older
+    // than the hole, not smaller than it: a token must not be able to erase
+    // somebody's hub, lock them out of it, or point it at a relay of its own.
+    CHECK(core::app::op_needs_device("hub.factory_reset"));
+    CHECK(core::app::op_needs_device("access.token.set"));
+    CHECK(core::app::op_needs_device("access.relay.set"));
+    CHECK(core::app::op_needs_device("access.relay.clear"));
+    CHECK(core::app::op_needs_device("wifi.set"));
+    CHECK(core::app::op_needs_device("wifi.forget"));
+  }
+  SUBCASE("so does choosing the code that runs, or letting another admin in") {
+    // Firmware is the most complete takeover there is: the caller names the
+    // image and the hash it will be checked against, so it chooses what runs
+    // on the chip. And a commissioning code adds somebody to the home as a
+    // second administrator, which is taking it without touching the list.
+    CHECK(core::app::op_needs_device("ota.start"));
+    CHECK(core::app::op_needs_device("device.ota"));
+    CHECK(core::app::op_needs_device("matter.share"));
+  }
+  SUBCASE("asking what is going on does not") {
+    // Reading is not control. A token-only client over the relay still sees
+    // the home; what it may no longer do is change who owns it.
+    CHECK_FALSE(core::app::op_needs_device("ota.status"));
+    CHECK_FALSE(core::app::op_needs_device("matter.status"));
+    CHECK_FALSE(core::app::op_needs_device("access.get"));
+    CHECK_FALSE(core::app::op_needs_device("wifi.scan"));
+  }
+  SUBCASE("setting a hub up is not one of them") {
+    // A hub being set up has no device yet, by definition, and these are how
+    // the first one arrives. core::setup_op_allowed already limits that
+    // session to these two; they must not also need a device.
+    CHECK_FALSE(core::app::op_needs_device("setup.apply"));
+    CHECK_FALSE(core::app::op_needs_device("wifi.scan"));
+  }
+  SUBCASE("ordinary requests do not") {
+    CHECK_FALSE(core::app::op_needs_device("cmd"));
+    CHECK_FALSE(core::app::op_needs_device("name.set"));
+    CHECK_FALSE(core::app::op_needs_device("scene.apply"));
+  }
+  SUBCASE("an unknown op is not privileged by accident") {
+    CHECK_FALSE(core::app::op_needs_device("nonsense"));
+    CHECK_FALSE(core::app::op_needs_device(""));
+  }
 }

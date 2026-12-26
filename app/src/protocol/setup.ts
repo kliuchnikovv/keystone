@@ -8,6 +8,7 @@
 // socket is asked to accept it and report its SHA-256. The access point is WPA2 with the setup code as password,
 // so only a device that knows the code can be on that link at all; a fingerprint learned over it is the hub's.
 // The app stores that fingerprint and pins it on the home network from then on.
+import { toHex } from '../devicekeycore';
 import { PROTOCOL_VERSION, parseServerMessage, type ErrorCode, type HubInfo, type WifiNetwork } from './messages';
 import { PinUnsupportedError, type SocketFactory, type SocketLike } from './client';
 import { normalizeFingerprint } from './fingerprint';
@@ -170,8 +171,20 @@ export class SetupClient {
    * Give the hub the home network and the token the app will use from now on. The hub answers first and joins the
    * network about a second later, so the answer arrives and the connection then drops: that is success.
    */
-  async apply(ssid: string, password: string, token: string): Promise<void> {
-    await this.request('setup.apply', { ssid, password, token });
+  /**
+   * Hand the hub its network, its token, and — the point of this branch — the
+   * key of the phone doing the setting up. This is the one moment a hub can
+   * learn its first device: everything afterwards needs somebody already
+   * inside to approve a newcomer, and with no first device the hub would go on
+   * taking anybody who knows the token, forever.
+   */
+  async apply(ssid: string, password: string, token: string, deviceKey?: Uint8Array): Promise<void> {
+    await this.request('setup.apply', {
+      ssid,
+      password,
+      token,
+      ...(deviceKey ? { key: toHex(deviceKey) } : {}),
+    });
   }
 
   close(): void {

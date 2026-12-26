@@ -128,3 +128,22 @@ describe('certificate fingerprint in settings', () => {
     expect(isSecure('ws://hub:8080/ws')).toBe(false);
   });
 });
+
+describe('the hub key on the connection settings', () => {
+  it('a hub key stands in for the token, because a sealed client never sends one', () => {
+    // Asking for a token as well would be asking for a secret that does
+    // nothing: once the channel is sealed the token is not sent. The token is
+    // still what gets the FIRST device in, so it is required without a key.
+    const key = 'ab'.repeat(32);
+    expect(validateSettings({ url: 'ws://hub.local:8080/ws', token: '', hubKey: key })).toBeNull();
+    expect(validateSettings({ url: 'ws://hub.local:8080/ws', token: '' })).toBe('token');
+  });
+
+  it('a hub key that is not a key is refused, by name', () => {
+    // Typed off the hub console by hand, so a wrong one is likely; saying which
+    // field is wrong matters more here than usual.
+    for (const bad of ['abc', 'zz'.repeat(32), 'ab'.repeat(31), 'ab'.repeat(33)]) {
+      expect(validateSettings({ url: 'ws://hub.local:8080/ws', token: 'token-token', hubKey: bad })).toBe('hub_key');
+    }
+  });
+});

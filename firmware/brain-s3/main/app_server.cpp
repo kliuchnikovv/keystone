@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <vector>
 
 #include "esp_err.h"
 #include "esp_http_server.h"
@@ -15,7 +17,10 @@
 #include "freertos/semphr.h"
 #include "lwip/sockets.h"
 
+#include "core/failure_lockout.hpp"
+#include "core/handshake_budget.hpp"
 #include "core/json.hpp"
+#include "core/noise.hpp"
 #include "core/setup_mode.hpp"
 #include "core/sha256.hpp"
 
@@ -29,6 +34,39 @@ extern const std::size_t kHubKeyPemLen;
 
 namespace appsrv {
 namespace {
+// A caller's address, kept whole.
+//
+// It used to be folded into 32 bits by XOR-ing an IPv6 address's four words
+// together. Two different addresses fold to the same number, and an attacker
+// who can choose an address inside a prefix it controls can pick one that
+// collides with a neighbour's — which, for a table that decides who gets the
+// household's share of the handshake budget and who is locked out after bad
+// tokens, means the identity key was forgeable. The full address costs 20
+// bytes a client.
+struct PeerAddr {
+  std::uint8_t a[16] = {};
+  bool v6 = false;
+  bool set = false;
+
+  bool valid() const { return set; }
+
+  /** Exactly the same address. Used for the lockout and the reserve, where a
+   *  collision would let one caller answer for another. */
+  bool same_addr(const PeerAddr& o) const {
+    return set && o.set && v6 == o.v6 && std::memcmp(a, o.a, v6 ? 16 : 4) == 0;
+  }
+
+  /** The same peer for rate-limiting: a native IPv6 host is bucketed by its
+   *  /64, because a single machine is routinely handed a whole /64 and would
+   *  otherwise have an unlimited supply of "addresses". */
+  bool same_peer(const PeerAddr& o) const {
+    if (!set || !o.set || v6 != o.v6) return false;
+    return std::memcmp(a, o.a, v6 ? 8 : 4) == 0;
+  }
+};
+
+std::uint32_t now_ms() { return static_cast<std::uint32_t>(esp_timer_get_time() / 1000); }
+
 
 const char* kTag = "appsrv";
 constexpr int kPortPlain = 8080;
@@ -37,24 +75,32 @@ Mode g_mode = Mode::Stopped;
 char g_fingerprint[3 * 32] = {};  // "AA:BB:…:FF" + NUL
 constexpr std::uint32_t kHelloTimeoutMs = 5000;
 constexpr int kMaxOutstanding = 24;  // queued frames per client before we drop it
-constexpr int kAuthFailLimit = 5;
-constexpr std::uint32_t kLockoutMs = 60000;
-constexpr std::size_t kSlots = kMaxClients + 1;  // + one connection that is still handshaking
+// Three authenticated, plus one still handshaking, plus one waiting to be let
+// in. Without the last, three connected clients and one knock would fill the
+// table and the next connection would be refused at accept — silence, where the
+// readable answer is 'busy' after the hello.
+constexpr std::size_t kSlots = kMaxClients + 2;
 
 struct Client {
   int fd = -1;
   bool authed = false;
+  // The Noise channel. `sealed` means the handshake finished and every frame
+  // in either direction is encrypted from here on. Only the server task ever
+  // touches a Session: request handlers and queued work both run there, so the
+  // two counters need no lock of their own.
+  core::noise::Session noise;
+  bool sealed = false;
+  std::uint8_t peer_pub[32] = {};
   bool setup_only = false;        // authenticated with the setup code
+  // Waiting to be let in: the handshake finished, so the channel is sealed and
+  // we know which device this is, but its key is not on the list. It gets the
+  // welcome and nothing else. It does NOT count towards kMaxClients: a stranger
+  // knocking must not lock out the person holding an allowed phone.
+  bool pending = false;
   std::uint32_t gen = 0;          // bumped on every accept: stale queued frames are dropped
-  std::uint32_t deadline_ms = 0;  // handshake deadline
-  std::uint32_t ip = 0;
+  std::uint32_t deadline_ms = 0;  // by when this client must say hello
+  PeerAddr ip{};
   std::atomic<int> inflight{0};
-};
-
-struct Lock {
-  std::uint32_t ip = 0;
-  int fails = 0;
-  std::uint32_t until_ms = 0;
 };
 
 httpd_handle_t g_server = nullptr;
@@ -64,10 +110,79 @@ HubInfoFn g_info = nullptr;
 char g_token[core::app::kMaxToken + 1] = {};
 char g_setup_code[core::kSetupCodeLen + 1] = {};
 Client g_clients[kSlots];
-Lock g_locks[4];
+core::FailureLockout g_locks;
 std::uint32_t g_gen = 0;
 
-std::uint32_t now_ms() { return static_cast<std::uint32_t>(esp_timer_get_time() / 1000); }
+// The hub's channel identity and the list of devices allowed to use it.
+core::crypto::X25519Key g_id_priv{}, g_id_pub{};
+bool g_have_identity = false;
+core::DeviceKeys* g_allowed = nullptr;
+bool g_enrolled = false;
+// The one phone waiting to be let in. Memory only, one entry, ten minutes — see
+// core::PendingDevice for why each of those is deliberate.
+core::PendingDevice g_pending;
+bool g_legacy_ok = false;
+
+// The arithmetic of who may spend the hub's processor before saying who they
+// are lives in core::HandshakeBudget, where a test can reach it: it is the
+// whole security property, and it is what got this wrong twice (see that
+// header). Here we only remember which addresses have earned the reserve.
+core::HandshakeBudget g_hs_budget;
+
+// Which addresses have earned the household's share of the budget, and on
+// behalf of which device. The device key is kept so that revoking a phone takes
+// its address's privilege with it, and the time so that the privilege does not
+// outlive the phone: an address is a lease, not a property.
+constexpr std::size_t kKnownIpSlots = 4;
+constexpr std::uint32_t kKnownIpLifeMs = 6UL * 60UL * 60UL * 1000UL;  // six hours
+struct KnownIp {
+  PeerAddr addr{};
+  std::uint8_t key[32] = {};
+  std::uint32_t at_ms = 0;
+  bool used = false;
+};
+KnownIp g_known_ips[kKnownIpSlots];
+std::size_t g_known_next = 0;
+
+// Call with the lock held.
+bool ip_is_known_locked(const PeerAddr& addr, std::uint32_t now) {
+  if (!addr.valid()) return false;  // an address the server cannot see earns nothing
+  for (const auto& k : g_known_ips) {
+    if (!k.used || !k.addr.same_addr(addr)) continue;
+    return now - k.at_ms < kKnownIpLifeMs;
+  }
+  return false;
+}
+
+// Call with the lock held. Recorded only once a sealed frame from this address
+// has actually opened, which proves the caller holds the key: the handshake
+// alone does not, because an IK first message can be replayed.
+void note_known_ip_locked(const PeerAddr& addr, const std::uint8_t key[32]) {
+  if (!addr.valid()) return;
+  const std::uint32_t now = now_ms();
+  for (auto& k : g_known_ips) {
+    if (k.used && k.addr.same_addr(addr)) {
+      k.at_ms = now;
+      std::memcpy(k.key, key, 32);
+      return;
+    }
+  }
+  KnownIp& k = g_known_ips[g_known_next];
+  k.addr = addr;
+  std::memcpy(k.key, key, 32);
+  k.at_ms = now;
+  k.used = true;
+  g_known_next = (g_known_next + 1) % kKnownIpSlots;
+}
+
+// Call with the lock held. A revoked phone's address loses the privilege with
+// it — otherwise the lost phone's network would keep the household's reserve.
+void forget_known_key_locked(const std::uint8_t key[32]) {
+  for (auto& k : g_known_ips) {
+    if (k.used && std::memcmp(k.key, key, 32) == 0) k = KnownIp{};
+  }
+}
+
 
 struct Guard {
   Guard() { xSemaphoreTake(g_mu, portMAX_DELAY); }
@@ -90,45 +205,90 @@ Client* find_locked(int fd) {
   return nullptr;
 }
 
-std::uint32_t peer_ip(int fd) {
+PeerAddr peer_addr(int fd) {
+  PeerAddr out{};
   sockaddr_storage ss{};
   socklen_t len = sizeof(ss);
-  if (getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) != 0) return 0;
-  if (ss.ss_family == AF_INET) return reinterpret_cast<sockaddr_in*>(&ss)->sin_addr.s_addr;
-  if (ss.ss_family == AF_INET6) {
-    const auto* a = reinterpret_cast<sockaddr_in6*>(&ss)->sin6_addr.un.u32_addr;
-    return a[0] ^ a[1] ^ a[2] ^ a[3];
+  if (getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) != 0) return out;
+  if (ss.ss_family == AF_INET) {
+    std::memcpy(out.a, &reinterpret_cast<sockaddr_in*>(&ss)->sin_addr.s_addr, 4);
+    out.set = true;
+    return out;
   }
-  return 0;
+  if (ss.ss_family == AF_INET6) {
+    const auto* b = reinterpret_cast<const std::uint8_t*>(
+        reinterpret_cast<sockaddr_in6*>(&ss)->sin6_addr.un.u8_addr);
+    // An IPv4-mapped address (::ffff:a.b.c.d) is an IPv4 peer: treating it as
+    // v6 would give the same machine two identities, one per socket family.
+    static const std::uint8_t kMapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (std::memcmp(b, kMapped, 12) == 0) {
+      std::memcpy(out.a, b + 12, 4);
+      out.set = true;
+      return out;
+    }
+    std::memcpy(out.a, b, 16);
+    out.v6 = true;
+    out.set = true;
+  }
+  return out;
 }
 
-bool locked_out(std::uint32_t ip) {
-  Guard g;
-  for (auto& l : g_locks) {
-    if (l.ip == ip && l.fails >= kAuthFailLimit && now_ms() < l.until_ms) return true;
-  }
-  return false;
+
+// The budget's table keys on a number, so the whole address is reduced to one —
+// but with a per-boot secret, not by folding. A fold lets a caller pick an
+// address that lands in a neighbour's bucket; a keyed hash does not, because
+// the caller does not know the key. A native IPv6 peer is reduced by its /64,
+// since one machine is routinely given a whole /64.
+std::uint32_t g_addr_salt = 0;
+
+std::uint32_t addr_key(const PeerAddr& p, bool whole) {
+  if (!p.valid()) return 0;  // every unseeable address shares one bucket
+  core::Sha256 sha;
+  const std::uint8_t salt[4] = {
+      static_cast<std::uint8_t>(g_addr_salt), static_cast<std::uint8_t>(g_addr_salt >> 8),
+      static_cast<std::uint8_t>(g_addr_salt >> 16), static_cast<std::uint8_t>(g_addr_salt >> 24)};
+  sha.update(salt, sizeof(salt));
+  sha.update(p.a, (p.v6 && !whole) ? 8u : 16u);
+  std::uint8_t d[32];
+  sha.finish(d);
+  const std::uint32_t k = static_cast<std::uint32_t>(d[0]) | (static_cast<std::uint32_t>(d[1]) << 8) |
+                          (static_cast<std::uint32_t>(d[2]) << 16) |
+                          (static_cast<std::uint32_t>(d[3]) << 24);
+  return k == 0 ? 1u : k;  // 0 is reserved for "no address"
 }
-void note_failure(std::uint32_t ip) {
-  Guard g;
-  Lock* slot = nullptr;
-  for (auto& l : g_locks) {
-    if (l.ip == ip) { slot = &l; break; }
-    if (slot == nullptr && l.fails == 0) slot = &l;
-  }
-  if (slot == nullptr) slot = &g_locks[0];  // table full: evict the first
-  if (slot->ip != ip) *slot = Lock{ip, 0, 0};
-  ++slot->fails;
-  slot->until_ms = now_ms() + kLockoutMs;
+
+// The mutex is NOT recursive, so there are two of these on purpose: a caller
+// that already holds it must use the _locked one, or the server task blocks on
+// itself and the hub's web server never answers again.
+bool locked_out_locked(const PeerAddr& ip) {
+  // A sealed caller, or one whose address holds a live lease from a device
+  // this home allows, is exempt from the prefix and global counts: there is no
+  // secret for it to guess — Noise has already settled who it is — so those
+  // counts could only shut the household out of its own hub.
+  const bool known = ip_is_known_locked(ip, now_ms());
+  return g_locks.locked(now_ms(), addr_key(ip, false), addr_key(ip, true), known);
 }
-void clear_failures(std::uint32_t ip) {
+
+bool locked_out(const PeerAddr& ip, bool sealed) {
   Guard g;
-  for (auto& l : g_locks) if (l.ip == ip) l = Lock{};
+  if (sealed) {
+    // Judge a sealed caller by its own address alone.
+    return g_locks.locked(now_ms(), addr_key(ip, false), addr_key(ip, true), true);
+  }
+  return locked_out_locked(ip);
+}
+void note_failure(const PeerAddr& ip) {
+  Guard g;
+  g_locks.note(now_ms(), addr_key(ip, false), addr_key(ip, true));
+}
+void clear_failures(const PeerAddr& ip) {
+  Guard g;
+  g_locks.clear(addr_key(ip, false), addr_key(ip, true));
 }
 
 std::size_t authed_count_locked() {
   std::size_t n = 0;
-  for (auto& c : g_clients) if (c.fd >= 0 && c.authed) ++n;
+  for (auto& c : g_clients) if (c.fd >= 0 && c.authed && !c.pending) ++n;
   return n;
 }
 
@@ -183,16 +343,28 @@ void compute_fingerprint() {
 
 // ---- esp_http_server session hooks ----------------------------------------------
 
+// Everything about whoever used this slot before. Call it when a slot is taken
+// and when it is given back: a slot that kept `sealed` from its last occupant
+// would hand the next connection an authenticated channel it never earned, and
+// would seal that connection's frames under a stranger's keys.
+void reset_slot_locked(Client& c) {
+  c.authed = false;
+  c.setup_only = false;
+  c.pending = false;
+  c.sealed = false;
+  c.noise = core::noise::Session{};
+  std::memset(c.peer_pub, 0, sizeof(c.peer_pub));
+}
+
 esp_err_t on_open(httpd_handle_t, int fd) {
   Guard g;
   for (auto& c : g_clients) {
     if (c.fd >= 0) continue;
+    reset_slot_locked(c);
     c.fd = fd;
-    c.authed = false;
-    c.setup_only = false;
     c.gen = ++g_gen;
     c.deadline_ms = now_ms() + kHelloTimeoutMs;
-    c.ip = peer_ip(fd);
+    c.ip = peer_addr(fd);
     c.inflight = 0;
     return ESP_OK;
   }
@@ -208,8 +380,7 @@ void on_close(httpd_handle_t, int fd) {
                static_cast<unsigned>(authed_count_locked() - (c->authed ? 1 : 0)),
                static_cast<unsigned>(esp_get_free_heap_size()));
       c->fd = -1;
-      c->authed = false;
-      c->setup_only = false;
+      reset_slot_locked(*c);
     }
   }
   close(fd);
@@ -226,6 +397,33 @@ struct Work {
   char data[1];
 };
 
+// Seals a frame for a client whose channel is up.
+//
+// Returns true when the client is sealed — and then `buf` holds the bytes to
+// send, or is null if they could not be produced. A null buffer with a true
+// return means "send nothing": a sealed channel must never fall back to clear
+// text, because that fallback is exactly what an attacker would try to force.
+bool seal_frame(int fd, const char* data, std::size_t len, std::uint8_t** buf, std::size_t* out_len) {
+  *buf = nullptr;
+  *out_len = 0;
+  Guard g;
+  Client* c = find_locked(fd);
+  if (c == nullptr || !c->sealed) return false;
+
+  const std::size_t cap = len + core::noise::kOverhead;
+  auto* sealed = static_cast<std::uint8_t*>(std::malloc(cap));
+  if (sealed == nullptr) return true;
+  std::size_t n = 0;
+  if (c->noise.seal(reinterpret_cast<const std::uint8_t*>(data), len, sealed, cap, n) !=
+      core::noise::Status::Ok) {
+    std::free(sealed);
+    return true;
+  }
+  *buf = sealed;
+  *out_len = n;
+  return true;
+}
+
 void work_fn(void* arg) {  // runs in the httpd task
   auto* w = static_cast<Work*>(arg);
   bool current = false;
@@ -239,14 +437,23 @@ void work_fn(void* arg) {  // runs in the httpd task
     if (w->close_only) {
       httpd_sess_trigger_close(w->h, w->fd);
     } else if (httpd_ws_get_fd_info(w->h, w->fd) == HTTPD_WS_CLIENT_WEBSOCKET) {
-      httpd_ws_frame_t f{};
-      f.type = HTTPD_WS_TYPE_TEXT;
-      f.payload = reinterpret_cast<std::uint8_t*>(w->data);
-      f.len = w->len;
-      if (httpd_ws_send_frame_async(w->h, w->fd, &f) != ESP_OK) {
-        ESP_LOGW(kTag, "send to fd=%d failed, dropping the client", w->fd);
+      std::uint8_t* sealed = nullptr;
+      std::size_t sealed_len = 0;
+      const bool is_sealed = seal_frame(w->fd, w->data, w->len, &sealed, &sealed_len);
+      if (is_sealed && sealed == nullptr) {
+        ESP_LOGW(kTag, "fd=%d: could not seal a frame, dropping the client", w->fd);
         httpd_sess_trigger_close(w->h, w->fd);
+      } else {
+        httpd_ws_frame_t f{};
+        f.type = is_sealed ? HTTPD_WS_TYPE_BINARY : HTTPD_WS_TYPE_TEXT;
+        f.payload = is_sealed ? sealed : reinterpret_cast<std::uint8_t*>(w->data);
+        f.len = is_sealed ? sealed_len : w->len;
+        if (httpd_ws_send_frame_async(w->h, w->fd, &f) != ESP_OK) {
+          ESP_LOGW(kTag, "send to fd=%d failed, dropping the client", w->fd);
+          httpd_sess_trigger_close(w->h, w->fd);
+        }
       }
+      std::free(sealed);
     }
   }
   std::free(w);
@@ -270,11 +477,19 @@ bool queue(int fd, std::uint32_t gen, bool close_only, const char* data, std::si
 
 // A frame to the client's socket from inside its own handler (synchronous).
 esp_err_t reply(httpd_req_t* req, const core::JsonWriter& w) {
+  const int fd = httpd_req_to_sockfd(req);
+  std::uint8_t* sealed = nullptr;
+  std::size_t sealed_len = 0;
+  const bool is_sealed = seal_frame(fd, w.c_str(), w.size(), &sealed, &sealed_len);
+  if (is_sealed && sealed == nullptr) return ESP_FAIL;
+
   httpd_ws_frame_t f{};
-  f.type = HTTPD_WS_TYPE_TEXT;
-  f.payload = reinterpret_cast<std::uint8_t*>(const_cast<char*>(w.c_str()));
-  f.len = w.size();
-  return httpd_ws_send_frame(req, &f);
+  f.type = is_sealed ? HTTPD_WS_TYPE_BINARY : HTTPD_WS_TYPE_TEXT;
+  f.payload = is_sealed ? sealed : reinterpret_cast<std::uint8_t*>(const_cast<char*>(w.c_str()));
+  f.len = is_sealed ? sealed_len : w.size();
+  const esp_err_t err = httpd_ws_send_frame(req, &f);
+  std::free(sealed);
+  return err;
 }
 
 // A reply to an authenticated client goes through the server task's queue, like every other frame to it. Writing it
@@ -294,12 +509,14 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
 
   bool authed = false;
   bool setup_only = false;
-  std::uint32_t ip = 0;
+  bool pending = false;
+  PeerAddr ip{};
   {
     Guard g;
     if (Client* c = find_locked(fd)) {
       authed = c->authed;
       setup_only = c->setup_only;
+      pending = c->pending;
       ip = c->ip;
     }
   }
@@ -321,14 +538,36 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
       reply(req, w);
       return ESP_FAIL;
     }
-    if (locked_out(ip)) {
+    bool sealed_now = false;
+    {
+      Guard g;
+      if (Client* c = find_locked(fd)) sealed_now = c->sealed;
+    }
+    if (locked_out(ip, sealed_now)) {
       encode_error(w, -1, Err::Unauthorized, "locked out");
       reply(req, w);
       return ESP_FAIL;
     }
+
     bool good = false;
     bool via_setup = false;
-    if (m.token_ok) {
+    bool via_pending = false;
+    if (sealed_now) {
+      // The Noise handshake already proved which device this is. The list is
+      // read again all the same: a key revoked in the seconds between the
+      // handshake and this frame must not get in on the strength of a
+      // handshake that was fine at the time.
+      Guard g;
+      Client* c = find_locked(fd);
+      good = c != nullptr && g_allowed != nullptr && g_allowed->find(c->peer_pub) != nullptr;
+      // Opening this frame proves the caller holds the key, which a replay of
+      // the handshake cannot. Only now does the address earn a share of the
+      // budget kept back for the household.
+      if (good) note_known_ip_locked(c->ip, c->peer_pub);
+      // A device that is waiting to be let in is a legitimate client of a very
+      // small protocol: it gets the welcome that says so, and nothing else.
+      if (!good && c != nullptr && c->pending) good = via_pending = true;
+    } else if (m.token_ok) {
       Guard g;
       good = g_token[0] != '\0' && ct_equal(m.token, g_token);
       if (!good && g_setup_code[0] != '\0') {
@@ -344,30 +583,74 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
       return ESP_FAIL;
     }
     clear_failures(ip);
+    // Decided under the lock, answered after it: reply() seals the frame for a
+    // sealed client, and sealing takes the same mutex.
+    bool busy = false;
+    bool seen_changed = false;
     {
       Guard g;
-      if (authed_count_locked() >= kMaxClients) {
-        encode_error(w, -1, Err::Busy);
-        reply(req, w);
-        return ESP_FAIL;
-      }
-      if (Client* c = find_locked(fd)) {
-        c->authed = true;
-        c->setup_only = via_setup;
+      // A phone that is only asking does not take one of the three, so it is
+      // never turned away as "busy" — and never costs the household a slot.
+      busy = !via_pending && authed_count_locked() >= kMaxClients;
+      if (!busy) {
+        if (Client* c = find_locked(fd)) {
+          c->authed = true;
+          c->setup_only = via_setup;
+          // "last seen" is read by a person deciding which of four phones to
+          // revoke, so it has to mean what it says: the moment the hub last
+          // heard from this device, on the clock the app renders as a date.
+          // A connection is rare enough to write; a frame is not.
+          if (c->sealed && !via_pending && g_allowed != nullptr) {
+            g_allowed->touch(c->peer_pub, static_cast<std::uint32_t>(time(nullptr)));
+            seen_changed = true;
+          }
+        }
       }
     }
+    if (busy) {
+      encode_error(w, -1, Err::Busy);
+      reply(req, w);
+      return ESP_FAIL;
+    }
     HubInfo info{"home", "?", 0, "UTC", false};
-    if (g_info != nullptr) g_info(info);
-    encode_welcome(w, info, via_setup);
+    // Where the home is, what network it is on and when its sun sets are facts
+    // about the household. A phone that has not been let in learns the hub's
+    // name and that it is waiting; the full picture comes with the yes.
+    if (g_info != nullptr && !via_pending) g_info(info);
+    encode_welcome(w, info, via_setup, via_pending);
     reply(req, w);
     Inbound in{};
-    in.kind = Inbound::Kind::Connected;
+    in.kind = via_pending ? Inbound::Kind::Pending : Inbound::Kind::Connected;
+    in.devices_touched = seen_changed;
     in.fd = fd;
     in.setup_only = via_setup;
+    // The client names itself in `hello`; a browser cannot hold a key the way a
+    // phone's keychain does, and the person deciding should see which it is.
+    in.kind_of_device = core::DeviceKind::Phone;
+    if (via_pending) {
+      const bool browser = m.client[0] != '\0' && std::strstr(m.client, "web") != nullptr;
+      in.kind_of_device = browser ? core::DeviceKind::Browser : core::DeviceKind::Phone;
+      Guard g;
+      if (g_pending.waiting()) g_pending.arrive(g_pending.key(), in.kind_of_device, now_ms() / 1000);
+    }
+    {
+      Guard g;
+      if (Client* c = find_locked(fd)) std::memcpy(in.peer_pub, c->peer_pub, 32);
+    }
     xQueueSend(g_in_q, &in, 0);
     ESP_LOGI(kTag, "client fd=%d authenticated%s (%u/%u), heap free %u", fd, via_setup ? " with the setup code" : "",
              static_cast<unsigned>(client_count()), static_cast<unsigned>(kMaxClients),
              static_cast<unsigned>(esp_get_free_heap_size()));
+    return ESP_OK;
+  }
+
+  // A phone waiting to be let in is authenticated in the sense that the hub
+  // knows which device it is, and authorised for nothing. The two must not be
+  // confused: above all it must not be able to send `device.approve` for
+  // itself, which would make the whole queue a formality.
+  if (pending && (m.kind == ClientMsg::Kind::Cmd || m.kind == ClientMsg::Kind::Req)) {
+    encode_error(w, m.has_id ? m.id : -1, Err::Unauthorized, "waiting to be let in");
+    post(fd, w);
     return ESP_OK;
   }
 
@@ -441,6 +724,139 @@ esp_err_t on_message(httpd_req_t* req, int fd, char* text, std::size_t len) {
   }
 }
 
+// A hub with no device keys yet has nothing to protect and no other way in:
+// unsealed frames are how the very first phone is enrolled. Once one key is
+// on the list, the clear-text path is gone unless a console command puts it
+// back for debugging (design doc §12).
+bool legacy_text_allowed() {
+  Guard g;
+  if (g_legacy_ok) return true;
+  // NOT "the list is empty": a damaged list reads as empty, and so does a list
+  // whose last device was revoked. Either of those falling back to the token
+  // would undo the revoking, which is the whole point of the list.
+  return !g_enrolled;
+}
+
+// Message 1 of the handshake. Everything expensive happens outside the lock:
+// four X25519 operations take about 700 ms on this chip, and the main loop
+// waits on the same mutex.
+esp_err_t handshake(httpd_req_t* req, int fd, const std::uint8_t* in, std::size_t len) {
+  if (!g_have_identity) {
+    ESP_LOGW(kTag, "fd=%d: a sealed frame, but this hub has no channel key yet", fd);
+    return ESP_FAIL;
+  }
+  // Exactly one shape is a handshake here: ours carries no payload. Anything
+  // else is refused before a single curve operation is spent on it.
+  if (len != core::noise::kMsg1Len) {
+    ESP_LOGW(kTag, "fd=%d: a handshake of %u bytes, expected %u", fd, static_cast<unsigned>(len),
+             static_cast<unsigned>(core::noise::kMsg1Len));
+    return ESP_FAIL;
+  }
+
+  PeerAddr ip{};
+  {
+    Guard g;
+    Client* c = find_locked(fd);
+    if (c == nullptr) return ESP_FAIL;
+    ip = c->ip;
+    if (locked_out_locked(ip)) return ESP_FAIL;
+    const bool known_peer = ip_is_known_locked(ip, now_ms());
+    if (!g_hs_budget.allow(now_ms(), addr_key(ip, known_peer), known_peer)) {
+      ESP_LOGW(kTag, "fd=%d: too many handshakes just now, refusing before spending the processor", fd);
+      return ESP_FAIL;
+    }
+  }
+
+  core::noise::Session session;
+  session.begin(core::noise::Role::Responder, g_id_priv, g_id_pub, core::crypto::X25519Key{});
+  std::uint8_t payload[64];
+  std::size_t payload_len = 0;
+  if (session.read_message(in, len, payload, sizeof(payload), payload_len) != core::noise::Status::Ok) {
+    note_failure(ip);
+    ESP_LOGW(kTag, "fd=%d: the handshake did not open", fd);
+    return ESP_FAIL;
+  }
+
+  std::uint8_t peer[32];
+  std::memcpy(peer, session.peer_static().b, 32);
+  bool allowed = false;
+  {
+    Guard g;
+    allowed = g_allowed != nullptr && g_allowed->find(peer) != nullptr;
+  }
+  // The reserve is NOT granted here, and the reason is worth keeping: an IK
+  // first message carries no freshness from the responder, so anyone who has
+  // once overheard a legitimate phone's msg1 can replay it. The replay cannot
+  // open a session — it has no private key — but it reaches exactly this line
+  // with `allowed` true. Marking the address here would hand the household's
+  // reserved budget to whoever sniffed one packet. The address earns it in
+  // on_message(), once a sealed frame has actually opened, which no replay can
+  // do.
+  // A hub that has never had a device cannot have anybody inside to say yes,
+  // so the queue would be a dead end: the first phone is enrolled by the
+  // console or by setup, and only then does knocking mean anything.
+  const bool queueable = allowed ? false : g_enrolled;
+  if (!allowed && !queueable) {
+    note_failure(ip);
+    char fp[20];
+    core::DeviceKeys::fingerprint(peer, fp);
+    // Logged, not answered. The device is told nothing, because a reply that
+    // distinguishes "not on the list" from "wrong hub" is a question anyone
+    // can ask the hub over and over.
+    ESP_LOGW(kTag, "fd=%d: device %s is not on the list and this hub has nobody to ask", fd, fp);
+    return ESP_FAIL;
+  }
+
+  std::uint8_t msg2[core::noise::kMsg2Len];
+  std::size_t msg2_len = 0;
+  if (session.write_message(nullptr, 0, msg2, sizeof(msg2), msg2_len) != core::noise::Status::Ok) {
+    return ESP_FAIL;
+  }
+
+  {
+    Guard g;
+    Client* c = find_locked(fd);
+    if (c == nullptr) return ESP_FAIL;  // it hung up while we were computing
+    c->noise = session;
+    c->sealed = true;
+    c->pending = queueable;
+    std::memcpy(c->peer_pub, peer, 32);
+    // The clock on `hello` restarts here. It was set when the socket opened,
+    // and everything since was the hub's own work: waiting for the server task
+    // behind whoever else arrived, then ~700 ms of X25519 that no client can
+    // hurry. Charging that to the client's deadline makes the hub drop people
+    // for being slow when the hub was the slow one — three phones reconnecting
+    // together after a Wi-Fi blip were enough to do it, and the slower the
+    // chip the more it does it.
+    c->deadline_ms = now_ms() + kHelloTimeoutMs;
+    if (queueable) {
+      // One entry. A second knock replaces the first and the first's socket
+      // goes: its request no longer exists, and leaving it open would let it
+      // sit there looking like it is still being considered.
+      for (auto& other : g_clients) {
+        if (other.fd >= 0 && other.fd != fd && other.pending) {
+          ESP_LOGI(kTag, "fd=%d: a newer phone is asking, dropping the earlier request", other.fd);
+          httpd_sess_trigger_close(g_server, other.fd);
+        }
+      }
+      // The kind is not knowable from a key; the device says it in its hello,
+      // and that is also when the household is told, because a phone that
+      // finished a handshake and then said nothing has not really asked.
+      g_pending.arrive(peer, core::DeviceKind::Phone, now_ms() / 1000);
+    }
+  }
+
+  char fp[20];
+  core::DeviceKeys::fingerprint(peer, fp);
+  ESP_LOGI(kTag, "fd=%d: sealed channel with device %s", fd, fp);
+
+  httpd_ws_frame_t f{};
+  f.type = HTTPD_WS_TYPE_BINARY;
+  f.payload = msg2;
+  f.len = msg2_len;
+  return httpd_ws_send_frame(req, &f);
+}
+
 esp_err_t ws_handler(httpd_req_t* req) {
   if (req->method == HTTP_GET) return ESP_OK;  // the upgrade itself; the socket is tracked since on_open
 
@@ -456,20 +872,89 @@ esp_err_t ws_handler(httpd_req_t* req) {
     reply(req, w);
     return ESP_FAIL;
   }
-  if (pkt.type != HTTPD_WS_TYPE_TEXT || !pkt.final || pkt.fragmented) {
-    core::app::encode_error(w, -1, core::app::Err::BadJson, "text frames only");
+  const bool binary = pkt.type == HTTPD_WS_TYPE_BINARY;
+  if ((pkt.type != HTTPD_WS_TYPE_TEXT && !binary) || !pkt.final || pkt.fragmented) {
+    core::app::encode_error(w, -1, core::app::Err::BadJson, "whole text or binary frames only");
     reply(req, w);
     return ESP_FAIL;
   }
-  char* buf = static_cast<char*>(std::malloc(pkt.len + 1));
-  if (buf == nullptr) return ESP_ERR_NO_MEM;
-  pkt.payload = reinterpret_cast<std::uint8_t*>(buf);
-  esp_err_t err = pkt.len > 0 ? httpd_ws_recv_frame(req, &pkt, pkt.len) : ESP_OK;
-  if (err == ESP_OK) {
-    buf[pkt.len] = '\0';
-    err = on_message(req, fd, buf, pkt.len);
+
+  bool sealed = false;
+  {
+    Guard g;
+    if (Client* c = find_locked(fd)) sealed = c->sealed;
   }
-  std::free(buf);
+
+  if (!binary) {
+    // A channel that is sealed never goes back to clear text. Accepting one
+    // unsealed frame on a sealed channel would undo the whole handshake.
+    if (sealed) {
+      ESP_LOGW(kTag, "fd=%d: clear text on a sealed channel", fd);
+      return ESP_FAIL;
+    }
+    if (!legacy_text_allowed()) {
+      core::app::encode_error(w, -1, core::app::Err::Unsupported, "this hub needs a sealed connection");
+      reply(req, w);
+      return ESP_FAIL;
+    }
+  }
+
+  auto* raw = static_cast<std::uint8_t*>(std::malloc(pkt.len + 1));
+  if (raw == nullptr) return ESP_ERR_NO_MEM;
+  pkt.payload = raw;
+  esp_err_t err = pkt.len > 0 ? httpd_ws_recv_frame(req, &pkt, pkt.len) : ESP_OK;
+  if (err != ESP_OK) {
+    std::free(raw);
+    return err;
+  }
+
+  if (binary && !sealed) {
+    err = handshake(req, fd, raw, pkt.len);
+    std::free(raw);
+    return err;
+  }
+
+  if (binary) {
+    // A sealed frame: open it, and only then is there any JSON to look at.
+    auto* plain = static_cast<char*>(std::malloc(pkt.len + 1));
+    if (plain == nullptr) {
+      std::free(raw);
+      return ESP_ERR_NO_MEM;
+    }
+    std::size_t plain_len = 0;
+    bool opened = false;
+    {
+      Guard g;
+      Client* c = find_locked(fd);
+      opened = c != nullptr && c->noise.open(raw, pkt.len, reinterpret_cast<std::uint8_t*>(plain),
+                                             pkt.len, plain_len) == core::noise::Status::Ok;
+      // Every frame that opens renews the lease on the household's share of the
+      // handshake budget. Renewing only at `hello` meant a phone connected for
+      // longer than the lease quietly lost the reserve, and a flood could then
+      // shut it out when it next reconnected — the one moment it needs it.
+      if (opened && c->authed && !c->pending && g_allowed != nullptr &&
+          g_allowed->find(c->peer_pub) != nullptr) {
+        note_known_ip_locked(c->ip, c->peer_pub);
+      }
+    }
+    std::free(raw);
+    if (!opened) {
+      // One frame that does not open ends the channel. Letting a caller try
+      // again is letting them try until something lands.
+      ESP_LOGW(kTag, "fd=%d: a sealed frame did not open, closing", fd);
+      std::free(plain);
+      return ESP_FAIL;
+    }
+    plain[plain_len] = '\0';
+    err = on_message(req, fd, plain, plain_len);
+    std::free(plain);
+    return err;
+  }
+
+  auto* text = reinterpret_cast<char*>(raw);
+  text[pkt.len] = '\0';
+  err = on_message(req, fd, text, pkt.len);
+  std::free(raw);
   return err;
 }
 
@@ -477,10 +962,201 @@ esp_err_t ws_handler(httpd_req_t* req) {
 
 // ---- public API ------------------------------------------------------------------------
 
+void set_identity(const core::crypto::X25519Key& priv, const core::crypto::X25519Key& pub) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  g_id_priv = priv;
+  g_id_pub = pub;
+  g_have_identity = true;
+}
+
+void set_allowed(core::DeviceKeys* keys) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  g_allowed = keys;
+}
+
+// Close every session that is still on the clear-text path. Called when that
+// path shuts: enrolling the first device, or `devices legacy off`. Without it
+// a session opened a moment earlier keeps the old door propped open for as
+// long as it stays connected, which is the same hole as a revoked phone that
+// keeps its channel — and it would be the setup session, the one most likely
+// to be somebody else's.
+void drop_unsealed_sessions(const char* why, bool spare_setup) {
+  std::vector<int> drop;
+  {
+    Guard g;
+    if (g_legacy_ok) return;  // the door is open on purpose; leave them
+    for (auto& c : g_clients) {
+      if (c.fd < 0 || !c.authed || c.sealed) continue;
+      // A setup session is how the first key arrives, over the clear-text path
+      // by definition. Closing it here would throw away the answer it is
+      // waiting for — the reply is queued, not yet written — and the phone
+      // would be left not knowing whether the hub took its key. The setup flow
+      // restarts the server a moment later, which closes it properly.
+      if (spare_setup && c.setup_only) continue;
+      drop.push_back(c.fd);
+    }
+  }
+  // Outside the lock: the close handler takes this mutex.
+  for (const int fd : drop) {
+    ESP_LOGW(kTag, "fd=%d: %s, and this session is not sealed — closing", fd, why);
+    if (g_server != nullptr) httpd_sess_trigger_close(g_server, fd);
+  }
+}
+
+void set_legacy_token_allowed(bool on) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  {
+    Guard g;
+    g_legacy_ok = on;
+  }
+  if (!on) drop_unsealed_sessions("the clear-text path was closed", false);
+}
+
+void set_enrolled(bool ever) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  g_enrolled = ever;
+}
+
+bool allow_device(const std::uint8_t pub[32], const char* name, core::DeviceKind kind,
+                  std::uint32_t now_s) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  bool first = false;
+  {
+    Guard g;
+    if (g_allowed == nullptr) return false;
+    if (!g_allowed->add(pub, name, kind, now_s)) return false;
+    first = !g_enrolled;
+    g_enrolled = true;
+  }
+  // The first device closes the clear-text path; a session already on it does
+  // not get to outlive that. The setup session is spared, for the reason given
+  // in drop_unsealed_sessions.
+  if (first) drop_unsealed_sessions("this hub now has a device of its own", true);
+  return true;
+}
+
+bool approve_pending(const char* fingerprint, const char* name, std::uint32_t now_s,
+                     std::uint8_t out_key[32]) {
+  std::uint8_t key[32];
+  core::DeviceKind kind = core::DeviceKind::Phone;
+  {
+    Guard g;
+    if (!g_pending.waiting_at(now_ms() / 1000) || !g_pending.matches(fingerprint)) return false;
+    std::memcpy(key, g_pending.key(), 32);
+    kind = g_pending.kind();
+    // Three is the limit, and a yes must not break it: a waiting phone takes no
+    // slot while it waits, so letting it in while three are connected would
+    // make four. Say no now, with the key still in the queue, rather than
+    // quietly seating a fourth.
+    if (authed_count_locked() >= kMaxClients) return false;
+    if (g_allowed == nullptr || !g_allowed->add(key, name, kind, now_s)) return false;
+    g_pending.clear();
+    // The waiting client becomes an ordinary one in the same breath. Making it
+    // reconnect would work, but the person just said yes and the phone in their
+    // hand should simply start working.
+    for (auto& c : g_clients) {
+      if (c.fd < 0 || !c.pending || std::memcmp(c.peer_pub, key, 32) != 0) continue;
+      c.pending = false;
+      // Its hello already opened under this key, so the address has proved
+      // itself: give it the lease now rather than on its next frame.
+      note_known_ip_locked(c.ip, key);
+    }
+  }
+  std::memcpy(out_key, key, 32);
+  return true;
+}
+
+bool pending_device(char fingerprint[20], core::DeviceKind& kind) {
+  Guard g;
+  if (!g_pending.waiting_at(now_ms() / 1000)) return false;
+  core::DeviceKeys::fingerprint(g_pending.key(), fingerprint);
+  kind = g_pending.kind();
+  return true;
+}
+
+bool revoke_device(const std::uint8_t pub[32]) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  std::vector<int> drop;
+  bool removed = false;
+  {
+    Guard g;
+    if (g_allowed == nullptr) return false;
+    removed = g_allowed->remove(pub);
+    if (removed) {
+      // The lost phone's network loses the household's reserved budget with it.
+      forget_known_key_locked(pub);
+      for (auto& c : g_clients) {
+        if (c.fd >= 0 && c.sealed && std::memcmp(c.peer_pub, pub, 32) == 0) drop.push_back(c.fd);
+      }
+    }
+  }
+  // Outside the lock: closing a session calls back into the server, and the
+  // close handler takes this mutex.
+  for (const int fd : drop) {
+    ESP_LOGW(kTag, "fd=%d: its device was revoked, closing", fd);
+    if (g_server != nullptr) httpd_sess_trigger_close(g_server, fd);
+  }
+  return removed;
+}
+
+std::size_t save_devices(std::uint8_t* out, std::size_t cap) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  return g_allowed != nullptr ? g_allowed->save(out, cap) : 0;
+}
+
+std::size_t device_count() {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  return g_allowed != nullptr ? g_allowed->count() : 0;
+}
+
+bool device_at(std::size_t i, core::DeviceKey& out) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  if (g_allowed == nullptr) return false;
+  const core::DeviceKey* d = g_allowed->at(i);
+  if (d == nullptr) return false;
+  out = *d;
+  return true;
+}
+
+// Whether this session is a device the hub allows *now*. Stricter than
+// device_of() on purpose, and the difference is the point: a sealed channel
+// only proves which key is on the other end. A phone waiting to be let in has
+// one too, and so does one whose key was taken off the list a moment ago. The
+// list is therefore read live, every time.
+bool is_allowed_device(int fd) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  const Client* c = find_locked(fd);
+  if (c == nullptr || !c->sealed || !c->authed || c->pending) return false;
+  return g_allowed != nullptr && g_allowed->find(c->peer_pub) != nullptr;
+}
+
+bool enrolled() {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  return g_enrolled;
+}
+
+bool device_of(int fd, std::uint8_t out[32]) {
+  if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  Guard g;
+  const Client* c = find_locked(fd);
+  if (c == nullptr || !c->sealed) return false;
+  std::memcpy(out, c->peer_pub, 32);
+  return true;
+}
+
 bool start(const char* token, HubInfoFn info, bool force_plain) {
   const std::size_t n = token != nullptr ? std::strlen(token) : 0;
   if (n != 0 && (n < 8 || n > core::app::kMaxToken)) return false;
   if (g_mu == nullptr) g_mu = xSemaphoreCreateMutex();
+  if (g_addr_salt == 0) g_addr_salt = esp_random() | 1u;  // see addr_key
   // A phone that has just reconnected fires several requests in one React tick
   // (matter.status, history, device.ota list, …), and 8 slots filled up before the
   // main loop drained them — the second request then saw `internal: busy, retry`.
@@ -640,7 +1316,7 @@ void broadcast(const char* data, std::size_t len) {
   {
     Guard g;
     // A setup client sees only the answers to its own requests, never the home's events.
-    for (auto& c : g_clients) if (c.fd >= 0 && c.authed && !c.setup_only) fds[n++] = c.fd;
+    for (auto& c : g_clients) if (c.fd >= 0 && c.authed && !c.setup_only && !c.pending) fds[n++] = c.fd;
   }
   for (std::size_t i = 0; i < n; ++i) send(fds[i], data, len);
 }
@@ -664,15 +1340,26 @@ void tick(std::uint32_t now) {
   std::size_t n = 0;
   {
     Guard g;
+    const std::uint32_t now_s = now / 1000;
     for (auto& c : g_clients) {
-      if (c.fd >= 0 && !c.authed && static_cast<std::int32_t>(now - c.deadline_ms) > 0) {
+      if (c.fd < 0) continue;
+      if (!c.authed && static_cast<std::int32_t>(now - c.deadline_ms) > 0) {
+        stale[n] = c.fd;
+        gens[n++] = c.gen;
+        continue;
+      }
+      // A waiting phone holds a real socket, and sockets are a fixed resource
+      // even though waiting costs no client slot. It goes when its request
+      // does: the window closed, or a newer phone replaced it in the queue.
+      if (c.pending && (!g_pending.waiting_at(now_ms() / 1000) || std::memcmp(g_pending.key(), c.peer_pub, 32) != 0)) {
         stale[n] = c.fd;
         gens[n++] = c.gen;
       }
     }
   }
   for (std::size_t i = 0; i < n; ++i) {
-    ESP_LOGW(kTag, "fd=%d: no hello within %u ms, closing", stale[i], static_cast<unsigned>(kHelloTimeoutMs));
+    ESP_LOGW(kTag, "fd=%d: no hello within %u ms, or a request that is over; closing", stale[i],
+             static_cast<unsigned>(kHelloTimeoutMs));
     queue(stale[i], gens[i], true, nullptr, 0);
   }
 }

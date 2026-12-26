@@ -11,6 +11,8 @@ import { DEFAULT_RELAY_HOST, relayClientUrl, relayTunnelUrlFromParts } from '../
 import { Button, ErrorText, Input } from './controls';
 import { ConfirmDialog, Sheet } from './Sheet';
 import { radius, useTheme } from './theme';
+import { allowedRows, pendingRows, revokeWarning, type AllowedRow } from '../model/devices-allowed';
+import { nameProblem } from '../model/names';
 
 /** What the hub answers about the running update. */
 interface OtaStatus {
@@ -301,6 +303,164 @@ export function AccessCard({ client, commands, onTokenChange, onUseRelay }: { cl
   );
 }
 
+/**
+ * Who may control this home. One row per device, each with the fingerprint a
+ * person can read off that device's own screen — the names are theirs to
+ * choose, so the fingerprint is the only thing that identifies a row for
+ * certain. A phone asking to be let in sits at the top, because answering it
+ * is the one thing on this card that somebody is waiting for.
+ */
+export function AllowedDevicesCard({ home, client, myFingerprint }: {
+  home: HomeState;
+  client: HubConnection;
+  myFingerprint: string | null;
+}) {
+  const t = useTheme();
+  const [now, setNow] = useState(() => Date.now());
+  const [asking, setAsking] = useState<AllowedRow | null>(null);
+  // The request the person is being asked about, captured when they tapped. The
+  // hub holds one request and a newer knock replaces it, so the row re-renders
+  // in place: without capturing, somebody reads one code and approves another.
+  const [letting, setLetting] = useState<{ fingerprint: string; name: string } | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  // What each waiting device will be called, keyed by its fingerprint: two
+  // requests in a row must not inherit each other's name.
+  const [names, setNames] = useState<Record<string, string>>({});
+
+  // "last seen" only has to be roughly right; a minute is plenty.
+  useEffect(() => {
+    const h = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(h);
+  }, []);
+
+  const rows = allowedRows(home.allowedDevices, myFingerprint, now);
+  const waiting = pendingRows(home.pendingDevices);
+
+  const revoke = async (row: AllowedRow) => {
+    setAsking(null);
+    setProblem(null);
+    try {
+      await client.req('device.revoke', { fingerprint: row.fingerprint });
+    } catch (e) {
+      setProblem(e instanceof Error ? e.message : 'the hub refused');
+    }
+  };
+
+  const approve = async (fp: string, name: string) => {
+    setProblem(null);
+    try {
+      setLetting(null);
+      await client.req('device.approve', { fingerprint: fp, name });
+      setNames(({ [fp]: _gone, ...rest }) => rest);
+    } catch (e) {
+      setProblem(e instanceof Error ? e.message : 'the hub refused');
+    }
+  };
+
+  return (
+    <View accessibilityLabel="Devices in this home" style={[styles.card, { backgroundColor: t.card, borderColor: t.border, borderRadius: t.cardRadius }]}>
+      <View style={styles.head}>
+        <Text style={[styles.h2, { color: t.text }]}>Devices in this home</Text>
+      </View>
+
+      {waiting.map((p) => (
+        <View key={p.fingerprint} style={[styles.pending, { borderColor: t.accent }]}>
+          <Text style={{ color: t.text, fontWeight: '600', fontSize: 13.5 }}>
+            {p.kindText} asking to be let in
+          </Text>
+          <Text selectable style={[styles.fp, { color: t.text }]}>{p.fingerprint}</Text>
+          <Text style={{ color: t.muted, fontSize: 11.5 }}>
+            Check this matches what that device shows before letting it in.
+          </Text>
+          {p.lessProtected && (
+            <Text style={{ color: t.muted, fontSize: 11.5 }}>
+              A browser keeps its key where anyone at that computer can read it, so it is less protected than a phone.
+            </Text>
+          )}
+          {/* The name is asked for here rather than afterwards: a list of
+              fingerprints is a list nobody can act on when one device has to
+              go. It is filled in, so letting a device in is still one tap. */}
+          <View style={{ gap: 8, marginTop: 6 }}>
+            <Input
+              label="What to call it"
+              value={names[p.fingerprint] ?? p.kindText.toLowerCase()}
+              onChangeText={(v) => setNames((m) => ({ ...m, [p.fingerprint]: v }))}
+            />
+            <View style={styles.row}>
+              <Button
+                label="Let it in"
+                size="compact"
+                a11y="Let this device in"
+                disabled={nameProblem(names[p.fingerprint] ?? p.kindText.toLowerCase()) !== null}
+                onPress={() =>
+                  setLetting({
+                    fingerprint: p.fingerprint,
+                    name: names[p.fingerprint] ?? p.kindText.toLowerCase(),
+                  })
+                }
+              />
+            </View>
+          </View>
+        </View>
+      ))}
+
+      {rows.length === 0 ? (
+        <Text style={{ color: t.muted, paddingVertical: 10 }}>
+          No devices yet — this hub still lets a device in with its token.
+        </Text>
+      ) : (
+        rows.map((row) => (
+          <View key={row.fingerprint} style={[styles.deviceRow, { borderTopColor: t.border }]}>
+            <View style={{ flex: 1, gap: 2 }}>
+              <View style={styles.inline}>
+                <Text style={{ color: t.text, fontWeight: '600', fontSize: 13.5 }}>{row.name}</Text>
+                {row.isThisDevice && (
+                  <Text style={{ color: t.accent, fontSize: 11, fontWeight: '600' }}>This device</Text>
+                )}
+              </View>
+              <Text selectable style={[styles.fp, { color: t.muted }]}>{row.fingerprint}</Text>
+              <Text style={{ color: t.muted, fontSize: 11.5 }}>
+                {row.kindText}
+                {row.lastSeenText ? ` · last seen ${row.lastSeenText}` : ''}
+                {row.lessProtected ? ' · less protected: a browser keeps its key where anyone at that computer can read it' : ''}
+              </Text>
+            </View>
+            <Button
+              label="Remove"
+              kind="danger"
+              size="mini"
+              a11y={`Remove ${row.name}`}
+              onPress={() => setAsking(row)}
+            />
+          </View>
+        ))
+      )}
+
+      {problem !== null && <ErrorText text={problem} />}
+
+      <ConfirmDialog
+        visible={letting !== null}
+        title="Let this device in?"
+        body="It will be able to control everything in this home. Check this code matches the one that device is showing."
+        {...(letting !== null ? { code: letting.fingerprint } : {})}
+        confirmLabel="Confirm letting this device in"
+        onConfirm={() => letting !== null && void approve(letting.fingerprint, letting.name)}
+        onCancel={() => setLetting(null)}
+      />
+
+      <ConfirmDialog
+        visible={asking !== null}
+        title={asking?.isThisDevice === true ? 'Remove this device?' : `Remove ${asking?.name ?? ''}?`}
+        body={asking === null ? '' : revokeWarning(asking)}
+        confirmLabel={`Confirm removing ${asking?.name ?? ''}`}
+        danger
+        onConfirm={() => asking !== null && void revoke(asking)}
+        onCancel={() => setAsking(null)}
+      />
+    </View>
+  );
+}
+
 export function HubActionsCard({ commands, onChangeHub }: { commands: Commands; onChangeHub(): void }) {
   const t = useTheme();
   const [armed, setArmed] = useState(false);
@@ -386,6 +546,11 @@ const styles = StyleSheet.create({
   label: { fontSize: 13, marginTop: 12, marginBottom: 6 },
   chipRow: { flexDirection: 'row', gap: 8 },
   chip: { paddingHorizontal: 11, paddingVertical: 6, borderRadius: radius.pill, borderWidth: 1 },
+  deviceRow: { flexDirection: 'row', alignItems: 'center', gap: 10, borderTopWidth: StyleSheet.hairlineWidth, paddingVertical: 10 },
+  pending: { borderWidth: 1, borderRadius: radius.field, padding: 10, gap: 3, marginTop: 8 },
+  // The fingerprint is read character by character against another screen, so
+  // it is set in a face where 0 and O cannot be confused.
+  fp: { fontFamily: 'monospace', fontSize: 12.5, letterSpacing: 0.5 },
   progress: { height: 4, borderRadius: 2, overflow: 'hidden' },
   progressFill: { height: 4, borderRadius: 2 },
 });

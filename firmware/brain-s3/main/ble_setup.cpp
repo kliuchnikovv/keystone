@@ -69,6 +69,7 @@ std::uint16_t g_apply_val_handle = 0;
 
 char g_name[32] = "keystone";
 char g_fp[80] = "";
+char g_hub_key[65] = "";  // the hub's Noise channel key, hex; empty until it has one
 char g_mac[24] = "";
 char g_fw[32] = "";
 char g_wifi_ssid[core::kMaxSsidLen + 1] = "";
@@ -121,6 +122,7 @@ int on_info_read(std::uint16_t /*conn_handle*/, std::uint16_t /*attr_handle*/,
   info.mac = g_mac;
   info.name = g_name;
   info.fp = g_fp;
+  info.hub_key = g_hub_key;
   info.ssid = g_wifi_ssid;
   const std::size_t n = core::app::ble::write_info(info, payload, sizeof(payload));
   if (n == 0) return BLE_ATT_ERR_INSUFFICIENT_RES;
@@ -352,6 +354,11 @@ void set_fingerprint(const char* fp) {
   } else {
     g_fp[0] = '\0';
   }
+}
+
+void set_hub_key(const char* hex) {
+  if (hex != nullptr) std::snprintf(g_hub_key, sizeof(g_hub_key), "%s", hex);
+  else g_hub_key[0] = '\0';
 }
 
 void set_hub_name(const char* name) {

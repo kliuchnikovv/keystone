@@ -98,11 +98,16 @@ class PinnedSocket implements SocketLike {
       }
       this.onopen?.({});
     });
-    this.ws.on('message', (d) => this.onmessage?.({ data: d.toString() }));
+    // Binary frames stay binary. `d.toString()` on a sealed frame produces
+    // mojibake that the client then reads as clear text and refuses, which
+    // looks exactly like a hub that is not encrypting.
+    this.ws.on('message', (d, isBinary) =>
+      this.onmessage?.({ data: isBinary ? (d as Buffer) : d.toString() }),
+    );
     this.ws.on('close', () => this.onclose?.({}));
     this.ws.on('error', (e) => this.onerror?.(e));
   }
-  send(data: string): void {
+  send(data: string | Uint8Array): void {
     this.ws.send(data);
   }
   close(): void {

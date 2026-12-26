@@ -11,6 +11,7 @@
 
 #include "core/button_map.hpp"
 #include "core/event_log.hpp"
+#include "core/device_keys.hpp"
 #include "core/json.hpp"
 #include "core/presence.hpp"
 #include "core/rule_engine.hpp"
@@ -304,10 +305,17 @@ struct HubInfo {
   char wifi_ssid[kMaxSsidLen + 1] = {};
   int wifi_rssi = 0;
   char wifi_ip[16] = {};
+  // The hub's Noise channel key, 64 hex characters, empty until the hub has
+  // made one. In IK the phone must know the responder's static key before it
+  // can send anything, so the hub states it wherever a phone first meets it
+  // (design doc §5.1). Empty means "not yet" and the field is left out
+  // entirely, rather than published as a key nobody can use.
+  char hub_key[65] = {};
 };
 
 inline void write_hub_info(JsonWriter& w, const HubInfo& h) noexcept {
   w.begin_object().kv("name", h.name).kv("fw", h.fw).kv("time", h.time).kv("tz", h.tz).kv("synced", h.synced);
+  if (h.hub_key[0] != '\0') w.kv("hub_key", h.hub_key);
   w.key("location");
   if (h.has_location) w.begin_object().key("lat").f64(h.lat).key("lon").f64(h.lon).end_object();
   else w.null();
@@ -330,11 +338,37 @@ inline void write_hub_info(JsonWriter& w, const HubInfo& h) noexcept {
 
 // `setup`: the client authenticated with the setup code (docs/app-protocol.md §11). It gets no snapshot and may
 // only scan for networks and send `setup.apply`.
-inline void encode_welcome(JsonWriter& w, const HubInfo& h, bool setup = false) noexcept {
+inline void encode_welcome(JsonWriter& w, const HubInfo& h, bool setup = false,
+                           bool pending = false) noexcept {
   w.begin_object().kv("type", "welcome").kv("v", kProtocolVersion).key("hub");
   write_hub_info(w, h);
   if (setup) w.kv("setup", true);
+  // A phone whose key the hub does not know yet gets a sealed channel and
+  // nothing else until somebody inside says yes. It has to be told that, or it
+  // cannot tell waiting from broken — and a person watches a spinner either way.
+  if (pending) w.kv("pending", true);
   w.end_object();
+}
+
+// The same phone, in the snapshot: a client that connects after the knock has to
+// be able to see it, or saying yes depends on having had the app open at that
+// second. At most one, so the section holds zero rows or one.
+inline void write_pending(JsonWriter& w, const char* fingerprint, DeviceKind kind) noexcept {
+  w.begin_object()
+      .kv("fingerprint", fingerprint)
+      .kv("kind", kind == DeviceKind::Browser ? "browser" : "phone")
+      .end_object();
+}
+
+// Somebody is asking to be let in. Goes to every allowed client, so whoever has
+// the app open can say yes; the fingerprint is what they compare against the
+// one shown on the phone that is knocking.
+inline void encode_device_pending(JsonWriter& w, const char* fingerprint, DeviceKind kind) noexcept {
+  w.begin_object()
+      .kv("type", "device_pending")
+      .kv("fingerprint", fingerprint)
+      .kv("kind", kind == DeviceKind::Browser ? "browser" : "phone")
+      .end_object();
 }
 
 // The hub's own facts changed (its location, the clock became known): the whole object again.
@@ -1090,6 +1124,30 @@ inline void write_timer(JsonWriter& w, const TimerView& t) noexcept {
   w.kv("left_s", t.left_s).end_object();
 }
 
+// ---- devices: who may control this home -------------------------------------------
+//
+// The public key itself never leaves the hub: every client would then hold
+// every other device's key, and the fingerprint is all a person needs in order
+// to tell one phone from another.
+//
+// There is deliberately no "this is you" flag. A snapshot is encoded once and
+// broadcast to every client, so no single value of such a flag could be right
+// for all of them, and re-encoding the whole snapshot per client — on every
+// rename, rule and schedule — would cost the hub real time for something the
+// app already knows: it holds its own key, and its own fingerprint is the same
+// function of it. The app matches the list against that.
+
+inline void write_device(JsonWriter& w, const DeviceKey& d) noexcept {
+  char fp[20];
+  DeviceKeys::fingerprint(d.pub, fp);
+  w.begin_object()
+      .kv("name", d.name)
+      .kv("fingerprint", fp)
+      .kv("kind", d.kind == DeviceKind::Browser ? "browser" : "phone")
+      .kv("last_seen", static_cast<std::int64_t>(d.last_seen))
+      .end_object();
+}
+
 // ---- snapshot, chunked to fit a frame --------------------------------------------
 
 // The snapshot can exceed one frame with many entities, so it is sent as parts:
@@ -1098,8 +1156,8 @@ inline void write_timer(JsonWriter& w, const TimerView& t) noexcept {
 // part with "last":true completes it. A Source provides, per section, a count and
 // a writer for item i (the brain adapts its registry, rules, … to this):
 //   size_t count(Section) ; void write(Section, size_t i, JsonWriter&)
-enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes, Buttons, Groups };
-inline constexpr int kSections = 8;
+enum class Section : std::uint8_t { Entities, Chips, Rules, Schedules, Timers, Scenes, Buttons, Groups, Devices, Pending };
+inline constexpr int kSections = 10;
 
 inline const char* section_key(Section s) noexcept {
   switch (s) {
@@ -1111,6 +1169,8 @@ inline const char* section_key(Section s) noexcept {
     case Section::Scenes: return "scenes";
     case Section::Buttons: return "buttons";
     case Section::Groups: return "groups";
+    case Section::Devices: return "devices";
+    case Section::Pending: return "pending";
   }
   return "";
 }

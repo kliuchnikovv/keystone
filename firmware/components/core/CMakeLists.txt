@@ -9,6 +9,8 @@ idf_component_register(
     "${CORE}/src/placeholder.cpp"
     "${CORE}/src/uart_transport.cpp"
     "${CORE}/src/sha256.cpp"
+    "${CORE}/src/crypto_mbedtls.cpp"
+    "${CORE}/src/noise.cpp"
     "${CORE}/src/ota_receiver.cpp"
     "${CORE}/src/ota_sender.cpp"
     "${CORE}/src/device_ota_receiver.cpp"
@@ -16,4 +18,5 @@ idf_component_register(
   INCLUDE_DIRS
     "${CORE}/include"
   REQUIRES
-    hubproto)
+    hubproto
+    mbedtls)

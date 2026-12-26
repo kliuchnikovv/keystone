@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View } from './kit';
 import { useDiscovery } from '../hooks/useDiscovery';
+import { loadDeviceIdentity } from '../deviceidentity';
 import { describeSetupFailure, generateToken, normalizeSetupCode, setupCodeProblem } from '../model/setup';
 import { signalText, wifiRequest } from '../model/automation';
 import { hubUrl } from '../native/discovery';
@@ -88,9 +89,20 @@ export function SetupScreen({ onCancel, onDone, socketFactory, url }: SetupScree
     setStep('applying');
     try {
       const token = await generateToken();
-      await c.apply(ssid, password, token);
+      // Setup is the one moment the two keys can be exchanged: the hub learns
+      // its first device (everything afterwards needs somebody already inside
+      // to approve a newcomer), and this phone learns the hub's channel key.
+      // Without both, the app refuses every later connection as 'not_set_up'
+      // and the hub goes on taking anybody who knows the token.
+      const device = await loadDeviceIdentity();
+      await c.apply(ssid, password, token, device.pub);
       // The hub is now switching networks: remember what is needed to find it again, and stop talking.
-      const settings: Settings = { url: FALLBACK_URL, token, ...(c.fingerprint ? { fingerprint: c.fingerprint } : {}) };
+      const settings: Settings = {
+        url: FALLBACK_URL,
+        token,
+        ...(c.fingerprint ? { fingerprint: c.fingerprint } : {}),
+        ...(c.hub?.hub_key ? { hubKey: c.hub.hub_key } : {}),
+      };
       c.close();
       setResult({ ssid, settings });
       setStep('finish');

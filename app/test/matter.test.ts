@@ -212,7 +212,11 @@ describe('matter.share: open a commissioning window from the mock hub', () => {
     const { HubClient } = await import('../src/protocol/client.js');
     const { WebSocket: NodeWebSocket } = await import('ws');
     hub = await MockHub.start({ helloTimeoutMs: 500, ackDelayMs: 10 });
+    const { publicFrom } = await import('../src/devicekeycore.js');
+    const mPriv = Uint8Array.from({ length: 32 }, (_, i) => (i * 5 + 7) & 0xff);
     c = new HubClient({
+      hubKey: hub.channelPub,
+      deviceKey: { priv: mPriv, pub: publicFrom(mPriv) },
       url: hub.url,
       token: hub.token,
       socketFactory: (u: string) => new NodeWebSocket(u) as never,

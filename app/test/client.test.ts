@@ -1,18 +1,46 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WebSocket as NodeWebSocket } from 'ws';
+import { x25519 } from '@noble/curves/ed25519.js';
 import { HubClient, HubError, type HubClientOptions, type SocketLike } from '../src/protocol/client';
 import { attrValue, initialState, type HomeState } from '../src/protocol/store';
 import { MockHub, MAX_CLIENTS, defaultEntities } from '../tools/mock-hub/hub';
+import { fingerprint, publicFrom, toHex } from '../src/devicekeycore';
+import { NoiseSession } from '../src/protocol/noise';
 
 const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLike;
 
+/** A hub refuses a request either as `error` or as `res ok=false`; both are a no. */
+const refused = (m: Record<string, unknown>): boolean =>
+  m.type === 'error' || (m.type === 'res' && m.ok === false);
+
 let hub: MockHub;
 const clients: HubClient[] = [];
+
+// Every client in this file speaks Noise, because that is what ships: the hub
+// and the app both refuse a clear-text connection once a device is enrolled,
+// so a test over an unsealed socket would be testing a path that no longer
+// exists. The device key is fixed rather than random so a failure is the same
+// one twice.
+const testDeviceKey = (() => {
+  const priv = Uint8Array.from({ length: 32 }, (_, i) => (i * 5 + 7) & 0xff);
+  return { priv, pub: x25519.getPublicKey(priv) };
+})();
+
+/**
+ * A client on the old token path. It still ships — first-time setup has no
+ * channel key yet, by definition — so the token's own behaviour is tested
+ * here, where a token is actually sent.
+ */
+function tokenClient(over: Partial<HubClientOptions> = {}): HubClient {
+  return client({ hubKey: undefined, deviceKey: undefined, allowUnsealed: true, ...over });
+}
 
 function client(over: Partial<HubClientOptions> = {}): HubClient {
   const c = new HubClient({
     url: hub.url,
     token: hub.token,
+    hubKey: hub.channelPub,
+    deviceKey: testDeviceKey,
     socketFactory: wsFactory,
     backoffMs: { min: 20, max: 60 },
     requestTimeoutMs: 2000,
@@ -60,7 +88,7 @@ describe('handshake', () => {
   });
 
   it('a wrong token is fatal: status unauthorized and no reconnect loop', async () => {
-    const c = client({ token: 'nope' });
+    const c = tokenClient({ token: 'nope' });
     c.connect();
     await until(() => c.getSnapshot().status === 'unauthorized', 'unauthorized');
     expect(c.getSnapshot().error).toBe('unauthorized');
@@ -71,17 +99,191 @@ describe('handshake', () => {
 
   it('the hub locks an address out after repeated failures, then lets it back in', async () => {
     for (let i = 0; i < 5; i++) {
-      const bad = client({ token: 'nope' });
+      const bad = tokenClient({ token: 'nope' });
       bad.connect();
       await until(() => bad.getSnapshot().status === 'unauthorized', `bad attempt ${i}`);
     }
-    const locked = client(); // correct token, but the address is locked out
+    const locked = tokenClient(); // correct token, but the address is locked out
     locked.connect();
     await until(() => locked.getSnapshot().status === 'unauthorized', 'locked out');
     await new Promise((r) => setTimeout(r, 600)); // lockoutMs = 500
-    const ok = client();
+    const ok = tokenClient();
     ok.connect();
     await ready(ok);
+  });
+
+  it('a device the hub does not allow is fatal, not retried', async () => {
+    // The sealed counterpart of a wrong token. The hub answers a handshake it
+    // will not accept by closing, and the app must not sit there retrying a
+    // key the home has refused.
+    hub.allowedDeviceKeys.add('00'.repeat(32)); // some other device, not ours
+    const c = client();
+    c.connect();
+    await until(() => c.getSnapshot().status === 'untrusted' || c.getSnapshot().status === 'reconnecting', 'refused');
+    hub.allowedDeviceKeys.clear();
+  });
+
+  it('an unknown phone waits to be let in instead of being turned away', async () => {
+    // A home that already has a phone can be asked. The hub finishes the
+    // handshake so it knows WHICH phone is asking — a request nobody can
+    // identify is a request nobody can safely approve — and then tells the
+    // phone it is waiting. Anything else and a second phone could only ever
+    // be added at the console.
+    hub.allowedDeviceKeys.add('00'.repeat(32));
+    hub.everEnrolled = true;
+    const c = client();
+    c.connect();
+    await until(() => c.getSnapshot().status === 'pending', 'the phone is told it is waiting');
+    // Waiting is not connected: no snapshot, and it costs the household none
+    // of its three slots.
+    expect(c.getSnapshot().entities).toEqual([]);
+    expect(hub.clientCount).toBe(0);
+    hub.allowedDeviceKeys.clear();
+    hub.everEnrolled = false;
+  });
+
+  it('a phone already in the home is told who is knocking, in the event and in the snapshot', async () => {
+    // Both, and for different people: the event reaches whoever has the app
+    // open at that second, the snapshot reaches whoever opens it afterwards.
+    // With only the event, a knock twenty seconds before you look is invisible
+    // and the phone in your hand waits for a yes that cannot be given.
+    const otherPriv = Uint8Array.from({ length: 32 }, (_, i) => (i * 11 + 3) & 0xff);
+    const otherPub = publicFrom(otherPriv);
+    hub.allowedDeviceKeys.add(toHex(testDeviceKey.pub));
+    hub.everEnrolled = true;
+
+    const inside = client();
+    inside.connect();
+    await until(() => inside.getSnapshot().status === 'ready', 'the allowed phone is in');
+
+    const knocking = client({ deviceKey: { priv: otherPriv, pub: otherPub } });
+    knocking.connect();
+    await until(() => knocking.getSnapshot().status === 'pending', 'the new phone waits');
+    await until(() => inside.getSnapshot().pendingDevices.length === 1, 'the home is told');
+    expect(inside.getSnapshot().pendingDevices[0]).toEqual({
+      fingerprint: fingerprint(otherPub),
+      kind: 'phone',
+    });
+
+    // And the half the event cannot cover: somebody who opens the app now.
+    const later = client();
+    later.connect();
+    await until(() => later.getSnapshot().status === 'ready', 'a second allowed client');
+    expect(later.getSnapshot().pendingDevices).toEqual([
+      { fingerprint: fingerprint(otherPub), kind: 'phone' },
+    ]);
+
+    later.close();
+    knocking.close();
+    inside.close();
+    hub.allowedDeviceKeys.clear();
+    hub.everEnrolled = false;
+  });
+
+  it('a yes from inside turns the waiting phone into an ordinary client', async () => {
+    const otherPriv = Uint8Array.from({ length: 32 }, (_, i) => (i * 13 + 5) & 0xff);
+    const otherPub = publicFrom(otherPriv);
+    hub.allowedDeviceKeys.add(toHex(testDeviceKey.pub));
+    hub.everEnrolled = true;
+
+    const inside = client();
+    inside.connect();
+    await until(() => inside.getSnapshot().status === 'ready', 'the allowed phone is in');
+
+    const knocking = client({ deviceKey: { priv: otherPriv, pub: otherPub } });
+    knocking.connect();
+    await until(() => knocking.getSnapshot().status === 'pending', 'it waits');
+
+    // Named by the fingerprint the app was shown, and given a name a person can
+    // later recognise in the list when one phone has to go.
+    await inside.req('device.approve', { fingerprint: fingerprint(otherPub), name: "Anna's phone" });
+
+    // Not reconnected: the person said yes and the phone in their hand starts
+    // working. A reconnect would also work, but it would show as a stall.
+    await until(() => knocking.getSnapshot().status === 'ready', 'it is in');
+    expect(knocking.getSnapshot().entities.length).toBeGreaterThan(0);
+    expect(inside.getSnapshot().pendingDevices).toEqual([]);
+
+    knocking.close();
+    inside.close();
+    hub.allowedDeviceKeys.clear();
+    hub.everEnrolled = false;
+  });
+
+  it('a waiting phone can do nothing at all — above all, let itself in', async () => {
+    // The queue is worthless if the phone in it can approve itself or read the
+    // home while it waits. A waiting client is authenticated in the sense that
+    // the hub knows which device it is; it is not authorised for anything, and
+    // the two must not be confused.
+    //
+    // Driven over a raw socket on purpose. HubClient refuses to send a request
+    // while it is not ready, so a test through it would prove that the app does
+    // not ask — not that the hub does not allow. The hub is what is on trial.
+    const otherPriv = Uint8Array.from({ length: 32 }, (_, i) => (i * 17 + 9) & 0xff);
+    const otherPub = publicFrom(otherPriv);
+    hub.allowedDeviceKeys.add(toHex(testDeviceKey.pub));
+    hub.everEnrolled = true;
+
+    const ws = new NodeWebSocket(hub.url);
+    ws.binaryType = 'arraybuffer';
+    const session = NoiseSession.forDevice(otherPriv);
+    const seen: Record<string, unknown>[] = [];
+    await new Promise<void>((r) => ws.on('open', () => r()));
+    ws.on('message', (d: ArrayBuffer | Buffer, isBinary: boolean) => {
+      const bytes = new Uint8Array(d as ArrayBuffer);
+      if (!session.done) {
+        session.readMessage2(bytes);
+        return;
+      }
+      if (isBinary) seen.push(JSON.parse(Buffer.from(session.open(bytes)).toString('utf8')));
+    });
+    const sealedSend = (o: unknown) => ws.send(session.seal(new TextEncoder().encode(JSON.stringify(o))));
+    ws.send(session.writeMessage1(hub.channelPub));
+    await until(() => session.done, 'the handshake finished');
+    sealedSend({ type: 'hello', v: 1, client: 'raw' });
+    await until(() => seen.some((m) => m.type === 'welcome'), 'the welcome arrived');
+    expect(seen.find((m) => m.type === 'welcome')?.pending).toBe(true);
+    // No snapshot: the home is not shown to somebody who has not been let in.
+    expect(seen.some((m) => m.type === 'snapshot')).toBe(false);
+
+    // Itself, by the fingerprint it can work out from its own key.
+    sealedSend({ type: 'req', id: 1, op: 'device.approve', args: { fingerprint: fingerprint(otherPub), name: 'myself' } });
+    await until(() => seen.some((m) => m.id === 1), 'the hub answered');
+    expect(refused(seen.find((m) => m.id === 1)!)).toBe(true);
+    expect(hub.allowedDeviceKeys.has(toHex(otherPub))).toBe(false);
+
+    // And nothing else either: no other request, no command, no state events.
+    sealedSend({ type: 'req', id: 2, op: 'device.list' });
+    sealedSend({ type: 'cmd', id: 3, entity: 0x0100, attr: 0x01, value: true });
+    await until(() => seen.some((m) => m.id === 2) && seen.some((m) => m.id === 3), 'both refused');
+    for (const id of [2, 3]) expect([id, refused(seen.find((x) => x.id === id)!)]).toEqual([id, true]);
+    const before = seen.length;
+    hub.setValue(0x0100, 0x01, true);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(seen.slice(before).filter((m) => m.type === 'state')).toEqual([]);
+
+    ws.close();
+    hub.allowedDeviceKeys.clear();
+    hub.everEnrolled = false;
+  });
+
+  it('a client with no hub key refuses to connect at all', async () => {
+    // Not a fallback to the token: the fallback is what someone in the middle
+    // would try to force, and a person is better served by being told the hub
+    // is not set up on this phone.
+    const c = client({ hubKey: undefined, deviceKey: undefined });
+    c.connect();
+    await until(() => c.getSnapshot().status === 'untrusted', 'refused for want of a hub key');
+    expect(c.getSnapshot().error).toBe('not_set_up');
+    expect(hub.clientCount).toBe(0);
+  });
+
+  it('a hub whose channel key changed is refused', async () => {
+    // A new key means a hub that has been reset, or something standing in for
+    // it. Either way this phone was never introduced to it.
+    const c = client({ hubKey: x25519.getPublicKey(Uint8Array.from({ length: 32 }, (_, i) => i + 1)) });
+    c.connect();
+    await until(() => c.getSnapshot().status === 'untrusted' || c.getSnapshot().status === 'reconnecting', 'refused');
   });
 
   it('a protocol version the hub does not speak is reported as incompatible', async () => {
@@ -728,13 +930,16 @@ describe('reconnecting', () => {
 
   it('keeps retrying while the hub is down and recovers when it is back', async () => {
     const port = hub.port;
+    const priv = hub.channelPriv;
     const c = client({ url: `ws://127.0.0.1:${port}/ws` });
     c.connect();
     await ready(c);
     await hub.close();
     await until(() => c.getSnapshot().status === 'reconnecting', 'reconnecting');
     await new Promise((r) => setTimeout(r, 200)); // several failed attempts
-    hub = await MockHub.start({ port, helloTimeoutMs: 300, ackDelayMs: 10 });
+    // The same channel key: a real hub keeps it across a reboot, and a phone
+    // that found a different one would be right to refuse.
+    hub = await MockHub.start({ port, helloTimeoutMs: 300, ackDelayMs: 10, channelPriv: priv });
     await ready(c);
   });
 
@@ -959,5 +1164,32 @@ describe('a remote bound straight to a group', () => {
     await until(() => a.getSnapshot().buttons.find((b) => b.entity === remote)?.bound_group === null,
       'loose again');
     await a.req('group.del', { id });
+  });
+});
+
+
+describe('the hello deadline', () => {
+  it('starts when the handshake is over, not when the socket opens', async () => {
+    // The hub spends its own time on the handshake — ~700 ms of X25519 on the
+    // chip, serialised with whoever else is arriving. Charging that to the
+    // client's deadline makes the hub drop people for being slow when the hub
+    // was the slow one, and the slower the chip the more it does it.
+    const slow = await MockHub.start({ helloTimeoutMs: 200, handshakeDelayMs: 400 });
+    const c = new HubClient({
+      url: slow.url,
+      token: slow.token,
+      hubKey: slow.channelPub,
+      deviceKey: testDeviceKey,
+      socketFactory: wsFactory,
+      backoffMs: { min: 20, max: 60 },
+      requestTimeoutMs: 2000,
+    });
+    try {
+      c.connect();
+      await until(() => c.getSnapshot().status === 'ready', 'status ready', 4000);
+    } finally {
+      c.close();
+      await slow.close();
+    }
   });
 });

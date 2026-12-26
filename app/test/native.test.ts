@@ -191,7 +191,7 @@ describe('chooseSocketFactory', () => {
 
   it('HubClient: a certificate mismatch from the platform ends in untrusted, and no hello was sent', async () => {
     const f = fakeModule();
-    const client = new HubClient({ url: URL, token: 'secret-token', pinnedFingerprint: PIN, socketFactory: chooseSocketFactory(f.mod), reconnect: false });
+    const client = new HubClient({ url: URL, token: 'secret-token', allowUnsealed: true, pinnedFingerprint: PIN, socketFactory: chooseSocketFactory(f.mod), reconnect: false });
     client.connect();
     f.emit({ id: 's1', kind: 'error', pinMismatch: true, seen: OTHER });
     f.emit({ id: 's1', kind: 'close' });
@@ -202,7 +202,7 @@ describe('chooseSocketFactory', () => {
 
   it('HubClient: the token is sent only after a verified open', () => {
     const f = fakeModule();
-    const client = new HubClient({ url: URL, token: 'secret-token', pinnedFingerprint: PIN, socketFactory: chooseSocketFactory(f.mod), reconnect: false });
+    const client = new HubClient({ url: URL, token: 'secret-token', allowUnsealed: true, pinnedFingerprint: PIN, socketFactory: chooseSocketFactory(f.mod), reconnect: false });
     client.connect();
     expect(f.calls.filter((c) => c.startsWith('send'))).toEqual([]);
     f.emit({ id: 's1', kind: 'open', fingerprint: PIN });

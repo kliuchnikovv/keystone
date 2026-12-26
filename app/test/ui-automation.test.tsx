@@ -12,12 +12,23 @@ import { AutomationBuilder, type AutomationBuilderProps } from '../src/ui/Automa
 import { NewAutomation, type NewAutomationProps } from '../src/ui/NewAutomation';
 import { emptyAutomationDraft, PRESET_AUTOMATIONS, type AutomationDraft } from '../src/model/automation';
 import { MockHub, defaultEntities } from '../tools/mock-hub/hub';
+import { setDeviceIdentity } from '../src/deviceidentity';
+import { publicFrom, toHex } from '../src/devicekeycore';
 
 const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLike;
 vi.mock('../src/native/position', () => ({ locatePhone: vi.fn() }));
 // Stub for skipped tests that reference the old collapsible-section UI.
 const openSection = (_name: string) => {};
 let hub: MockHub;
+
+// The app refuses a hub it does not know, so these tests say which hub this is
+// — the same thing a phone learns at setup — and which device they are.
+const hubKeyHex = (): string => toHex(hub.channelPub);
+const testDevice = (() => {
+  const priv = Uint8Array.from({ length: 32 }, (_, i) => (i * 5 + 7) & 0xff);
+  return { priv, pub: publicFrom(priv) };
+})();
+setDeviceIdentity(testDevice);
 
 beforeEach(async () => {
   hub = await MockHub.start({ helloTimeoutMs: 500, ackDelayMs: 10 });
@@ -30,7 +41,7 @@ afterEach(async () => {
 async function openApp() {
   render(
     <Home
-      settings={{ url: hub.url, token: hub.token }}
+      settings={{ url: hub.url, token: hub.token, hubKey: hubKeyHex() }}
       onChangeHub={() => {}}
       clientOptions={{ socketFactory: wsFactory, backoffMs: { min: 20, max: 60 }, requestTimeoutMs: 2000 }}
     />,

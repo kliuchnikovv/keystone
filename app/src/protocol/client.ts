@@ -13,15 +13,47 @@ import {
   PROTOCOL_VERSION,
   parseServerMessage,
 } from './messages';
+import { NoiseSession } from './noise';
 import { type ConnectionStatus, type HomeState, initialState, markedStale, reduce, withStatus } from './store';
+
+/**
+ * A binary frame's bytes, or null when the frame was not binary.
+ *
+ * Platforms disagree about what a binary frame looks like: a browser gives an
+ * ArrayBuffer (or a Blob, which cannot be read synchronously and so is not
+ * accepted here — the socket must be set to arraybuffer), Node's `ws` gives a
+ * Buffer, React Native gives an ArrayBuffer.
+ */
+function asBytes(data: unknown): Uint8Array | null {
+  if (typeof data !== 'object' || data === null) return null;
+  // Deliberately not `instanceof`: a frame can arrive from another realm (a
+  // jsdom test, a React Native bridge), where `ArrayBuffer` is a different
+  // constructor and every `instanceof` says no about an object that is one.
+  // That failure looks exactly like a hub sending clear text, so the client
+  // would refuse a perfectly good channel and blame the hub.
+  const v = data as { byteLength?: unknown; buffer?: unknown; byteOffset?: unknown };
+  if (typeof v.byteLength !== 'number') return null;
+  if (v.buffer !== undefined) {
+    const offset = typeof v.byteOffset === 'number' ? v.byteOffset : 0;
+    return new Uint8Array(v.buffer as ArrayBuffer, offset, v.byteLength);
+  }
+  return new Uint8Array(data as ArrayBuffer);
+}
 
 /** The subset of the standard WebSocket API this client uses. */
 export interface SocketLike {
+  /**
+   * How a binary frame is delivered. Browsers, React Native and Node's global
+   * WebSocket all default to 'blob', which cannot be read synchronously — so
+   * the client sets this to 'arraybuffer' before the handshake. A factory that
+   * returns a socket without this property simply has nothing to set.
+   */
+  binaryType?: string;
   onopen: ((ev: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
   onclose: ((ev: unknown) => void) | null;
   onerror: ((ev: unknown) => void) | null;
-  send(data: string): void;
+  send(data: string | Uint8Array): void;
   close(): void;
 }
 /**
@@ -62,6 +94,24 @@ export interface HubClientOptions {
   token: string;
   /** Sent in `hello`, for the hub's log. */
   clientName?: string;
+  /**
+   * The hub's Noise channel key (32 bytes) and this device's own key pair.
+   *
+   * Both are required: the connection is sealed end to end, so a relay in the
+   * middle carries bytes it cannot read. A client with no hub key does not
+   * fall back to the token — it refuses, because the fallback is exactly what
+   * someone in the middle would try to force. The key comes from `setup.apply`
+   * or from the hub over Bluetooth, and lives beside the certificate
+   * fingerprint in the connection settings.
+   */
+  hubKey?: Uint8Array;
+  deviceKey?: { priv: Uint8Array; pub: Uint8Array };
+  /**
+   * Connect without a sealed channel. Only the hub's own first-time setup
+   * needs this — it is how the first key is enrolled, and there is no key yet.
+   * Everything else refuses rather than falling back.
+   */
+  allowUnsealed?: boolean;
   socketFactory?: SocketFactory;
   /** SHA-256 fingerprint of the hub's certificate to trust (for self-signed hubs on wss://). */
   pinnedFingerprint?: string;
@@ -115,13 +165,19 @@ export class HubClient {
   private live = false;
   /** The connection lives on in someone else's hands: it must not be closed with us. */
   private handedOver = false;
-  private readonly opts: Required<Omit<HubClientOptions, 'socketFactory'>> & { socketFactory: SocketFactory };
+  /** The sealed channel, once the handshake starts. Null means clear text. */
+  private noise: NoiseSession | null = null;
+  private readonly opts: Required<Omit<HubClientOptions, 'socketFactory' | 'hubKey' | 'deviceKey'>> &
+    Pick<HubClientOptions, 'hubKey' | 'deviceKey'> & { socketFactory: SocketFactory };
 
   constructor(options: HubClientOptions) {
     // `??` rather than a spread: an explicit `undefined` must not erase a default.
     this.opts = {
       url: options.url,
       token: options.token,
+      hubKey: options.hubKey,
+      deviceKey: options.deviceKey,
+      allowUnsealed: options.allowUnsealed ?? false,
       clientName: options.clientName ?? 'keystone-app',
       reconnect: options.reconnect ?? true,
       backoffMs: options.backoffMs ?? { min: 500, max: 10_000 },
@@ -180,6 +236,18 @@ export class HubClient {
   connect(): void {
     this.stopped = false; // an explicit connect() after close() starts over
     if (this.socket) return;
+    const { hubKey, deviceKey } = this.opts;
+    this.noise = null;
+    // No hub key means this hub has not been set up on this device. There is
+    // deliberately no token fallback: falling back is exactly what someone in
+    // the middle would try to force, and the person is better served by being
+    // told to set the hub up than by a connection that looks the same and
+    // protects less. `allowUnsealed` exists for the hub's own first-time
+    // setup, which has no key yet by definition.
+    if ((hubKey === undefined || deviceKey === undefined) && !this.opts.allowUnsealed) {
+      this.fatal('untrusted', 'not_set_up');
+      return;
+    }
     this.clearRetry();
     this.set(withStatus(this.state, this.attempt === 0 ? 'connecting' : 'reconnecting', this.state.error));
     let sock: SocketLike;
@@ -194,18 +262,84 @@ export class HubClient {
       return;
     }
     this.socket = sock;
+    // Before anything arrives: a sealed frame delivered as a Blob cannot be
+    // read where it is needed, and every platform defaults to Blob.
+    try {
+      if ('binaryType' in sock) sock.binaryType = 'arraybuffer';
+    } catch {
+      /* a socket that will not be told; asBytes reports what it gets */
+    }
     this.lastRx = Date.now();
     this.startStaleWatch(sock);
     sock.onopen = () => {
       if (this.socket !== sock) return;
       this.lastRx = Date.now();
       this.set(withStatus(this.state, 'authenticating', this.state.error));
+      if (hubKey !== undefined && deviceKey !== undefined) {
+        // The handshake comes first and `hello` waits for it: the hub proves
+        // which hub it is, and this device proves which device it is, before
+        // anything that matters is on the wire.
+        try {
+          this.noise = NoiseSession.forDevice(deviceKey.priv);
+          sock.send(this.noise.writeMessage1(hubKey));
+        } catch {
+          this.noise = null;
+          this.fatal('untrusted', 'handshake_failed');
+          this.closeSocket(sock);
+        }
+        return;
+      }
       this.send({ type: 'hello', v: PROTOCOL_VERSION, token: this.opts.token, client: this.opts.clientName });
     };
     sock.onmessage = (ev) => {
-      if (this.socket !== sock || typeof ev.data !== 'string') return;
+      if (this.socket !== sock) return;
       this.lastRx = Date.now();
-      const msg = parseServerMessage(ev.data);
+
+      // Mid-handshake: the only thing expected is message 2, in binary.
+      if (this.noise !== null && !this.noise.done) {
+        const bytes = asBytes(ev.data);
+        if (bytes === null) {
+          // Clear text where the sealed answer belongs. Not a protocol slip to
+          // tolerate: this is what a hub that cannot do the handshake — or
+          // something standing in for it — would send.
+          this.fatal('untrusted', 'handshake_failed');
+          this.closeSocket(sock);
+          return;
+        }
+        try {
+          this.noise.readMessage2(bytes);
+        } catch {
+          this.fatal('untrusted', 'handshake_failed');
+          this.closeSocket(sock);
+          return;
+        }
+        // Sealed from here on, and the token does not travel: the handshake
+        // already said which device this is.
+        this.send({ type: 'hello', v: PROTOCOL_VERSION, client: this.opts.clientName });
+        return;
+      }
+
+      let text: string | null = null;
+      if (this.noise !== null) {
+        const bytes = asBytes(ev.data);
+        if (bytes === null) {
+          // A sealed channel never goes back to clear text.
+          this.fatal('untrusted', 'unsealed_frame');
+          this.closeSocket(sock);
+          return;
+        }
+        try {
+          text = new TextDecoder().decode(this.noise.open(bytes));
+        } catch {
+          this.fatal('untrusted', 'unsealed_frame');
+          this.closeSocket(sock);
+          return;
+        }
+      } else if (typeof ev.data === 'string') {
+        text = ev.data;
+      }
+      if (text === null) return;
+      const msg = parseServerMessage(text);
       if (msg) this.handle(msg);
     };
     sock.onerror = (ev) => {
@@ -411,9 +545,23 @@ export class HubClient {
 
   private send(m: ClientMessage): void {
     try {
-      this.socket?.send(JSON.stringify(m));
+      const text = JSON.stringify(m);
+      if (this.noise !== null) {
+        if (!this.noise.done) return;  // nothing goes out before the channel is up
+        this.socket?.send(this.noise.seal(new TextEncoder().encode(text)));
+        return;
+      }
+      this.socket?.send(text);
     } catch {
       /* the close handler deals with a dead socket */
+    }
+  }
+
+  private closeSocket(sock: SocketLike): void {
+    try {
+      sock.close();
+    } catch {
+      /* already closed */
     }
   }
 

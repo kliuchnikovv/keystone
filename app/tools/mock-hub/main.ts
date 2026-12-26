@@ -2,6 +2,7 @@
 // It also drifts power_w and flips the occupancy sensor now and then so a UI has
 // live events to show.
 import { MockHub } from './hub';
+import { toHex } from '../../src/devicekeycore';
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -12,6 +13,12 @@ const port = Number(arg('port', '8080'));
 const token = arg('token', 'dev-token');
 const hub = await MockHub.start({ port, token });
 console.log(`mock hub listening on ${hub.url} (token: ${token})`);
+// The app and hub-check need this to open a sealed channel, exactly as they need
+// the real hub's key from its console.
+console.log(`channel key: ${toHex(hub.channelPub)}`);
+// A device has to be enrolled for a newcomer to have anybody to ask; without
+// this a knock at the mock is refused, as it is on a blank hub.
+hub.everEnrolled = true;
 
 setInterval(() => {
   hub.setValue(0x0100, 0x13, Math.round(Math.random() * 40));

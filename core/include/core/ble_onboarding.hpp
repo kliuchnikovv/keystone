@@ -49,6 +49,10 @@ struct HubInfo {
   const char* name = "";      // "Keystone-EEFF" — same SSID the AP uses
   const char* fp = "";        // SHA-256 of the TLS cert, "AA:BB:...", or empty
   const char* ssid = "";      // Current Wi-Fi SSID if already connected, or empty
+  // The hub's Noise channel key as 64 hex characters, or empty. Bluetooth is
+  // one of the two places a phone first meets a hub, and in IK it cannot start
+  // a handshake without this key (design doc §5.1).
+  const char* hub_key = "";
 };
 
 /** One row in a `wifi_scan` NOTIFY. `rssi` in dBm, usually negative. `sec` is one of
@@ -71,6 +75,7 @@ inline std::size_t write_info(const HubInfo& i, char* buf, std::size_t cap) noex
       .kv("name", i.name != nullptr ? i.name : "")
       .kv("fp", i.fp != nullptr ? i.fp : "");
   if (i.ssid != nullptr && i.ssid[0] != '\0') w.kv("ssid", i.ssid);
+  if (i.hub_key != nullptr && i.hub_key[0] != '\0') w.kv("hub_key", i.hub_key);
   w.end_object();
   return w.ok() ? w.size() : 0;
 }
@@ -159,6 +164,11 @@ struct ApplyRequest {
   char password[kMaxPasswordLen + 1] = {};
   char token[kMaxToken + 1] = {};
   bool keep_wifi = false;
+  // The phone's own channel key, if it brought one. Optional so that an app
+  // that predates the sealed channel can still set a hub up; it simply gets
+  // no sealed channel until it learns how.
+  bool has_key = false;
+  std::uint8_t key[32] = {};
 };
 
 /** Parse a `{"ssid","password","token"}` frame — or `{"keep_wifi":true,"token"}` when
@@ -187,6 +197,17 @@ Outcome parse_apply_request(const Reader& r, ApplyRequest& out) noexcept {
   if (!r.get_string(r.find(root, "token"), out.token, sizeof(out.token)) ||
       !token_valid(out.token)) {
     return Outcome::fail(Err::BadArgs, "token: 8..64 printable characters");
+  }
+  const int key = r.find(root, "key");
+  if (key >= 0) {
+    // Present but wrong is an error, never something to pass over: passing
+    // over it would set the hub up and leave the phone locked out with no
+    // sign of why.
+    char hex[80] = {};
+    if (!r.get_string(key, hex, sizeof(hex)) || !parse_hex_key(hex, out.key)) {
+      return Outcome::fail(Err::BadArgs, "key: 64 hex characters");
+    }
+    out.has_key = true;
   }
   return Outcome::done();
 }

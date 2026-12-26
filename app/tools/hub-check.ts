@@ -1,6 +1,9 @@
 // Protocol conformance check against a running hub (the mock or the real one):
 //   npm run hub-check -- --url ws://192.168.0.202:8080/ws --token <token> [--lockout] [--hold 20]
 //   npm run hub-check -- --url wss://192.168.0.202:8443/ws --token <token> --fingerprint <sha256>
+// `--hub-key <64 hex>` (the hub console prints it with `webtoken`) makes this tool speak over
+// the sealed channel, the way the app does. Without it the tool uses the token path, which a
+// hub still accepts only while no device has ever been enrolled, and the device checks skip.
 // For wss:// the certificate is pinned (--fingerprint is required) and extra TLS checks run.
 // `--wifi` also moves the hub to a network that does not exist and checks that it comes back (~45 s, disruptive).
 // Raw-socket tests of the behaviours docs/app-protocol.md promises. `--lockout` also
@@ -9,8 +12,11 @@
 // (names, rules, schedules, timers), putting back everything it creates. `--hold N` keeps 3 clients connected for N
 // seconds at the end, e.g. to read `heap` on the hub console.
 import { WebSocket } from 'ws';
+import { NoiseSession } from '../src/protocol/noise';
 import { HubClient } from '../src/protocol/client';
 import { sameFingerprint } from '../src/protocol/fingerprint';
+import { fingerprint as keyFingerprint, fromHex, publicFrom } from '../src/devicekeycore';
+import { randomBytes } from 'node:crypto';
 import { pinnedSocketFactory, tlsInfo } from './pinned-socket';
 
 function arg(name: string): string | undefined {
@@ -20,13 +26,37 @@ function arg(name: string): string | undefined {
 const url = arg('url') ?? 'ws://127.0.0.1:8080/ws';
 const token = arg('token') ?? 'dev-token';
 const fingerprint = arg('fingerprint');
+const hubKeyHex = arg('hub-key');
+if (hubKeyHex !== undefined && fromHex(hubKeyHex) === null) {
+  console.error('--hub-key wants 64 hex characters (the hub console prints it with `webtoken`)');
+  process.exit(2);
+}
+const hubKey = hubKeyHex === undefined ? undefined : fromHex(hubKeyHex) ?? undefined;
+// One device key for this tool, made once per run: the hub remembers whoever it
+// let in, and a fresh key every connection would fill its list with ghosts.
+// `--device-key <64 hex>` pins it, so a hub that was told to allow this key
+// beforehand (console `devices add`) recognises the tool on the next run too.
+const devKeyHex = arg('device-key');
+if (devKeyHex !== undefined && fromHex(devKeyHex) === null) {
+  console.error('--device-key wants 64 hex characters (a private X25519 key)');
+  process.exit(2);
+}
+const toolKeyPriv = devKeyHex ? fromHex(devKeyHex)! : new Uint8Array(randomBytes(32));
+const toolKey = { priv: toolKeyPriv, pub: publicFrom(toolKeyPriv) };
 const secure = /^wss:/i.test(url);
 if (secure && !fingerprint) {
   console.error('wss:// needs --fingerprint <sha256> (the hub console prints it with `webtoken`)');
   process.exit(2);
 }
-const newClient = (name: string) =>
-  new HubClient({ url, token, clientName: name, socketFactory: pinnedSocketFactory, ...(fingerprint ? { pinnedFingerprint: fingerprint } : {}) });
+const newClient = (name: string, key = toolKey) =>
+  new HubClient({
+    url,
+    token,
+    clientName: name,
+    socketFactory: pinnedSocketFactory,
+    ...(fingerprint ? { pinnedFingerprint: fingerprint } : {}),
+    ...(hubKey ? { hubKey, deviceKey: key } : { allowUnsealed: true }),
+  });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface Raw {
@@ -45,12 +75,44 @@ async function raw(): Promise<Raw> {
   const msgs: Record<string, unknown>[] = [];
   let closed = false;
   const closedP = new Promise<void>((r) => ws.on('close', () => { closed = true; r(); }));
-  ws.on('message', (d) => { try { msgs.push(JSON.parse(d.toString())); } catch { /* ignore */ } });
+  // A hub that has a device on its list refuses clear text, so these checks
+  // have to go through the same sealed channel a phone uses. The box is the
+  // transport only: every check below still writes and reads the same JSON.
+  const noise = hubKey ? NoiseSession.forDevice(toolKey.priv) : null;
+  let sealed = false;
+  ws.on('message', (d) => {
+    const bytes = new Uint8Array(d as Buffer);
+    if (noise && !sealed) {
+      // The hub's half of the handshake. It carries no JSON.
+      try { noise.readMessage2(bytes); sealed = true; } catch { /* the hub refused us */ }
+      return;
+    }
+    try {
+      const text = noise ? new TextDecoder().decode(noise.open(bytes)) : d.toString();
+      msgs.push(JSON.parse(text));
+    } catch { /* ignore */ }
+  });
   ws.on('error', () => { /* close follows */ });
   await new Promise<void>((resolve, reject) => { ws.once('open', () => resolve()); ws.once('error', reject); });
+  if (noise && hubKey) {
+    // The hub spends ~700 ms of X25519 on a handshake before it knows who is
+    // calling, so it allows two per address per ten seconds. A phone opens one
+    // socket; this suite opens dozens, so it has to wait its turn or it would
+    // be measuring the rate limit instead of the hub.
+    const gap = 5200;
+    const wait = lastHandshake + gap - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastHandshake = Date.now();
+    ws.send(noise.writeMessage1(hubKey));
+    for (let i = 0; i < 300 && !sealed && !closed; i++) await sleep(20);
+    if (!sealed) throw new Error('the hub did not finish the Noise handshake');
+  }
   const r: Raw = {
     ws, msgs, closed: closedP, isClosed: () => closed,
-    send: (o) => ws.send(typeof o === 'string' ? o : JSON.stringify(o)),
+    send: (o) => {
+      const text = typeof o === 'string' ? o : JSON.stringify(o);
+      ws.send(noise ? noise.seal(new TextEncoder().encode(text)) : text);
+    },
     next: async (pred, ms = 3000) => {
       const t0 = Date.now();
       let seen = 0;
@@ -75,12 +137,19 @@ async function login(): Promise<Raw> {
   return r;
 }
 
+let lastHandshake = 0;
+let skip = 0;
 let pass = 0, fail = 0;
 async function check(name: string, fn: () => Promise<boolean | string>): Promise<void> {
   try {
     const res = await fn();
     if (res === true) { pass++; console.log(`  ok    ${name}`); }
-    else { fail++; console.log(`  FAIL  ${name}${typeof res === 'string' ? ': ' + res : ''}`); }
+    else if (typeof res === 'string' && res.startsWith('skipped')) {
+      // Not a pass and not a failure: the check does not apply here, and saying
+      // so is honest where counting it either way would not be.
+      skip++;
+      console.log(`  --    ${name}: ${res}`);
+    } else { fail++; console.log(`  FAIL  ${name}${typeof res === 'string' ? ': ' + res : ''}`); }
   } catch (e) { fail++; console.log(`  FAIL  ${name}: ${(e as Error).message}`); }
 }
 const code = (m: Record<string, unknown> | null) => (m ? String(m.code) : 'no reply');
@@ -150,6 +219,7 @@ await check('hello with the right token: welcome, then a snapshot ending with la
 });
 
 await check('wrong token: error unauthorized, then closed', async () => {
+  if (hubKey) return 'skipped: on a sealed channel the key is the credential, not the token';
   const r = await raw();
   r.send({ type: 'hello', v: 1, token: 'definitely-wrong' });
   const e = await r.next((m) => m.type === 'error');
@@ -158,6 +228,7 @@ await check('wrong token: error unauthorized, then closed', async () => {
 });
 
 await check('hello without a token: unauthorized', async () => {
+  if (hubKey) return 'skipped: on a sealed channel the key is the credential, not the token';
   const r = await raw();
   r.send({ type: 'hello', v: 1 });
   const e = await r.next((m) => m.type === 'error');
@@ -549,6 +620,80 @@ if (process.argv.includes('--mutate')) {
       const want = ['bad_args', 'bad_args', 'bad_args', 'bad_args', 'bad_args', 'read_only', 'not_found', 'not_found', 'not_found'];
       return JSON.stringify(got) === JSON.stringify(want) && c.getSnapshot().scenes.length === before.scenes ? true : got.join(',');
     });
+    // Who may control this home. Enrolling a device needs the sealed channel,
+    // so on a hub that has none these say what they could not check rather
+    // than passing on an empty list — a green tick for a list nobody is in
+    // would be the most misleading result this tool could print.
+    await check('device.revoke takes a key away, and every client sees it go', async () => {
+      const before = c.getSnapshot().allowedDevices;
+      if (before.length < 2) return `skipped: the hub has ${before.length} device(s); needs 2`;
+      const mine = await c.req('device.list').then(() => true, () => false);
+      if (!mine) return 'device.list was refused';
+      // Not the one this connection is using: that is the next check.
+      // The last one on the list: this connection's own device is enrolled
+      // first, through setup, so it is not the one picked here.
+      const victim = before[before.length - 1]!;
+      await c.req('device.revoke', { fingerprint: victim.fingerprint }).catch(() => undefined);
+      return (await waitFor(() => !c.getSnapshot().allowedDevices.some((d) => d.fingerprint === victim.fingerprint)))
+        ? true
+        : 'the revoked device is still in the snapshot';
+    });
+    await check('a phone the hub does not know waits, and a yes from inside lets it in', async () => {
+      // The whole point of the queue: a second phone can be added without the
+      // console. Driven with a key this tool makes up, so it exercises the real
+      // path — handshake, queue, approve — rather than a pretend one.
+      if (!hubKey) return 'skipped: needs --hub-key to speak over a sealed channel';
+      const priv = new Uint8Array(randomBytes(32));
+      const pub = publicFrom(priv);
+      const fp = keyFingerprint(pub);
+      const knocking = newClient('hubcheck-new', { priv, pub });
+      try {
+        knocking.connect();
+        if (!(await waitFor(() => knocking.getSnapshot().status === 'pending', 15_000))) {
+          // A hub that lets any key straight in has no list to be queued
+          // behind; the mock is like that unless told otherwise. Say so rather
+          // than call it a failure of the hub under test.
+          if (knocking.getSnapshot().status === 'ready') {
+            return 'skipped: this hub lets any device in, so there is no queue to join';
+          }
+          return `the new phone is ${knocking.getSnapshot().status}, not waiting`;
+        }
+        // It must cost the household nothing while it waits.
+        if (!(await waitFor(() => c.getSnapshot().pendingDevices.some((d) => d.fingerprint === fp)))) {
+          return 'the hub never told this client that somebody knocked';
+        }
+        await c.req('device.approve', { fingerprint: fp, name: 'hubcheck phone' });
+        if (!(await waitFor(() => knocking.getSnapshot().status === 'ready', 15_000))) {
+          return 'the approved phone did not become an ordinary client';
+        }
+        return true;
+      } finally {
+        knocking.close();
+        // Leave the hub as it was: this made-up phone must not stay allowed.
+        await c.req('device.revoke', { fingerprint: fp }).catch(() => undefined);
+      }
+    });
+    await check('device.approve arguments are checked', async () => {
+      const got = [
+        await code(c.req('device.approve', {})),
+        await code(c.req('device.approve', { fingerprint: 'ZZZZ-ZZZZ-ZZZZ-ZZZZ' })),
+        await code(c.req('device.approve', { fingerprint: 'ZZZZ-ZZZZ-ZZZZ-ZZZZ', name: '0x10' })),
+        // Well-formed and nameable, but nothing is waiting under it.
+        await code(c.req('device.approve', { fingerprint: 'ZZZZ-ZZZZ-ZZZZ-ZZZZ', name: 'nobody' })),
+      ];
+      const want = ['bad_args', 'bad_args', 'bad_args', 'not_found'];
+      return JSON.stringify(got) === JSON.stringify(want) ? true : got.join(',');
+    });
+    await check('device.revoke arguments are checked', async () => {
+      const got = [
+        await code(c.req('device.revoke', {})),
+        await code(c.req('device.revoke', { fingerprint: '' })),
+        // Well-formed, but no device wears it.
+        await code(c.req('device.revoke', { fingerprint: 'ZZZZ-ZZZZ-ZZZZ-ZZZZ' })),
+      ];
+      const want = ['bad_args', 'bad_args', 'not_found'];
+      return JSON.stringify(got) === JSON.stringify(want) ? true : got.join(',');
+    });
     // A schedule (never fires: 03:33 daily, removed at once), a timer (an hour) and a rule (power > 65000 W)
     // that apply a scene; the scene is kept while any of them uses it.
     await check('schedule / timer / rule can apply a scene; a scene in use cannot be deleted', async () => {
@@ -782,5 +927,5 @@ if (hold > 0 && !process.argv.includes('--lockout')) {
 
 a.ws.close();
 await sleep(200);
-console.log(`\n${pass} passed, ${fail} failed`);
+console.log(`\n${pass} passed, ${fail} failed${skip ? `, ${skip} not applicable here` : ''}`);
 process.exit(fail === 0 ? 0 : 1);

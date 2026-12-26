@@ -12,9 +12,20 @@ import { ConnectScreen } from '../src/ui/ConnectScreen';
 import { Home } from '../src/ui/Home';
 import { __resetFiles } from './stubs/expo-file-system';
 import { MockHub } from '../tools/mock-hub/hub';
+import { setDeviceIdentity } from '../src/deviceidentity';
+import { publicFrom, toHex } from '../src/devicekeycore';
 
 const wsFactory = (url: string) => new NodeWebSocket(url) as unknown as SocketLike;
 let hub: MockHub;
+
+// The app refuses a hub it does not know, so these tests say which hub this is
+// — the same thing a phone learns at setup — and which device they are.
+const hubKeyHex = (): string => toHex(hub.channelPub);
+const testDevice = (() => {
+  const priv = Uint8Array.from({ length: 32 }, (_, i) => (i * 5 + 7) & 0xff);
+  return { priv, pub: publicFrom(priv) };
+})();
+setDeviceIdentity(testDevice);
 
 beforeEach(async () => {
   __resetFiles(); // the state cache of one test is not the next test's
@@ -25,10 +36,10 @@ afterEach(async () => {
   await hub.close();
 });
 
-function renderHome(over: { token?: string; onChangeHub?: () => void } = {}) {
+function renderHome(over: { token?: string; onChangeHub?: () => void; hubKey?: string } = {}) {
   return render(
     <Home
-      settings={{ url: hub.url, token: over.token ?? hub.token }}
+      settings={{ url: hub.url, token: over.token ?? hub.token, hubKey: over.hubKey ?? hubKeyHex() }}
       onChangeHub={over.onChangeHub ?? (() => {})}
       clientOptions={{ socketFactory: wsFactory, backoffMs: { min: 20, max: 60 }, requestTimeoutMs: 2000 }}
     />,
@@ -206,10 +217,14 @@ describe('Hub tab', () => {
   });
 });
 
-describe('Connection problems', () => {  it('a wrong token is explained and can be edited', async () => {
+describe('Connection problems', () => {  it('a hub this phone was never introduced to is explained and can be edited', async () => {
+    // The sealed channel's version of a wrong token. The person needs to be
+    // told which thing went wrong — a hub that does not know this phone is
+    // not the same problem as a certificate someone swapped — and to be given
+    // the way back to Connect either way.
     const onChangeHub = vi.fn();
-    renderHome({ token: 'wrong-token', onChangeHub });
-    await screen.findByText('Authentication failed');
+    renderHome({ hubKey: '00'.repeat(32), onChangeHub });
+    await screen.findByText(/did not recognise this phone/);
     expect(screen.getByText('Waiting for the hub…')).toBeTruthy();
     fireEvent.click(screen.getByLabelText('Go to Connect'));
     expect(onChangeHub).toHaveBeenCalled();
@@ -330,7 +345,7 @@ describe('Certificate fingerprint', () => {
   it('a build that cannot pin says so instead of connecting unverified', async () => {
     const onChangeHub = vi.fn();
     // No socketFactory override: this is the platform WebSocket, which cannot check a pin.
-    render(<Home settings={{ url: hub.url, token: hub.token, fingerprint: colons }} onChangeHub={onChangeHub} />);
+    render(<Home settings={{ url: hub.url, token: hub.token, fingerprint: colons, hubKey: hubKeyHex() }} onChangeHub={onChangeHub} />);
     await screen.findByText(/can't pin a certificate/);
     fireEvent.click(screen.getByLabelText('Go to Connect'));
     expect(onChangeHub).toHaveBeenCalled();
@@ -413,7 +428,7 @@ describe('Handing the connection over', () => {
     let handed: HubConnection | null = null;
 
     function Owner({ onReady }: { onReady(c: HubConnection): void }) {
-      const client = useHubClient({ url: hub.url, token: hub.token }, { socketFactory: wsFactory });
+      const client = useHubClient({ url: hub.url, token: hub.token, hubKey: hubKeyHex() }, { socketFactory: wsFactory });
       const home = useHome(client);
       useEffect(() => {
         if (home.status === 'ready') {
