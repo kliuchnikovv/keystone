@@ -12,6 +12,7 @@
 // (names, rules, schedules, timers), putting back everything it creates. `--hold N` keeps 3 clients connected for N
 // seconds at the end, e.g. to read `heap` on the hub console.
 import { WebSocket } from 'ws';
+import { NoiseSession } from '../src/protocol/noise';
 import { HubClient } from '../src/protocol/client';
 import { sameFingerprint } from '../src/protocol/fingerprint';
 import { fingerprint as keyFingerprint, fromHex, publicFrom } from '../src/devicekeycore';
@@ -33,7 +34,14 @@ if (hubKeyHex !== undefined && fromHex(hubKeyHex) === null) {
 const hubKey = hubKeyHex === undefined ? undefined : fromHex(hubKeyHex) ?? undefined;
 // One device key for this tool, made once per run: the hub remembers whoever it
 // let in, and a fresh key every connection would fill its list with ghosts.
-const toolKeyPriv = new Uint8Array(randomBytes(32));
+// `--device-key <64 hex>` pins it, so a hub that was told to allow this key
+// beforehand (console `devices add`) recognises the tool on the next run too.
+const devKeyHex = arg('device-key');
+if (devKeyHex !== undefined && fromHex(devKeyHex) === null) {
+  console.error('--device-key wants 64 hex characters (a private X25519 key)');
+  process.exit(2);
+}
+const toolKeyPriv = devKeyHex ? fromHex(devKeyHex)! : new Uint8Array(randomBytes(32));
 const toolKey = { priv: toolKeyPriv, pub: publicFrom(toolKeyPriv) };
 const secure = /^wss:/i.test(url);
 if (secure && !fingerprint) {
@@ -67,12 +75,44 @@ async function raw(): Promise<Raw> {
   const msgs: Record<string, unknown>[] = [];
   let closed = false;
   const closedP = new Promise<void>((r) => ws.on('close', () => { closed = true; r(); }));
-  ws.on('message', (d) => { try { msgs.push(JSON.parse(d.toString())); } catch { /* ignore */ } });
+  // A hub that has a device on its list refuses clear text, so these checks
+  // have to go through the same sealed channel a phone uses. The box is the
+  // transport only: every check below still writes and reads the same JSON.
+  const noise = hubKey ? NoiseSession.forDevice(toolKey.priv) : null;
+  let sealed = false;
+  ws.on('message', (d) => {
+    const bytes = new Uint8Array(d as Buffer);
+    if (noise && !sealed) {
+      // The hub's half of the handshake. It carries no JSON.
+      try { noise.readMessage2(bytes); sealed = true; } catch { /* the hub refused us */ }
+      return;
+    }
+    try {
+      const text = noise ? new TextDecoder().decode(noise.open(bytes)) : d.toString();
+      msgs.push(JSON.parse(text));
+    } catch { /* ignore */ }
+  });
   ws.on('error', () => { /* close follows */ });
   await new Promise<void>((resolve, reject) => { ws.once('open', () => resolve()); ws.once('error', reject); });
+  if (noise && hubKey) {
+    // The hub spends ~700 ms of X25519 on a handshake before it knows who is
+    // calling, so it allows two per address per ten seconds. A phone opens one
+    // socket; this suite opens dozens, so it has to wait its turn or it would
+    // be measuring the rate limit instead of the hub.
+    const gap = 5200;
+    const wait = lastHandshake + gap - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastHandshake = Date.now();
+    ws.send(noise.writeMessage1(hubKey));
+    for (let i = 0; i < 300 && !sealed && !closed; i++) await sleep(20);
+    if (!sealed) throw new Error('the hub did not finish the Noise handshake');
+  }
   const r: Raw = {
     ws, msgs, closed: closedP, isClosed: () => closed,
-    send: (o) => ws.send(typeof o === 'string' ? o : JSON.stringify(o)),
+    send: (o) => {
+      const text = typeof o === 'string' ? o : JSON.stringify(o);
+      ws.send(noise ? noise.seal(new TextEncoder().encode(text)) : text);
+    },
     next: async (pred, ms = 3000) => {
       const t0 = Date.now();
       let seen = 0;
@@ -97,12 +137,19 @@ async function login(): Promise<Raw> {
   return r;
 }
 
+let lastHandshake = 0;
+let skip = 0;
 let pass = 0, fail = 0;
 async function check(name: string, fn: () => Promise<boolean | string>): Promise<void> {
   try {
     const res = await fn();
     if (res === true) { pass++; console.log(`  ok    ${name}`); }
-    else { fail++; console.log(`  FAIL  ${name}${typeof res === 'string' ? ': ' + res : ''}`); }
+    else if (typeof res === 'string' && res.startsWith('skipped')) {
+      // Not a pass and not a failure: the check does not apply here, and saying
+      // so is honest where counting it either way would not be.
+      skip++;
+      console.log(`  --    ${name}: ${res}`);
+    } else { fail++; console.log(`  FAIL  ${name}${typeof res === 'string' ? ': ' + res : ''}`); }
   } catch (e) { fail++; console.log(`  FAIL  ${name}: ${(e as Error).message}`); }
 }
 const code = (m: Record<string, unknown> | null) => (m ? String(m.code) : 'no reply');
@@ -172,6 +219,7 @@ await check('hello with the right token: welcome, then a snapshot ending with la
 });
 
 await check('wrong token: error unauthorized, then closed', async () => {
+  if (hubKey) return 'skipped: on a sealed channel the key is the credential, not the token';
   const r = await raw();
   r.send({ type: 'hello', v: 1, token: 'definitely-wrong' });
   const e = await r.next((m) => m.type === 'error');
@@ -180,6 +228,7 @@ await check('wrong token: error unauthorized, then closed', async () => {
 });
 
 await check('hello without a token: unauthorized', async () => {
+  if (hubKey) return 'skipped: on a sealed channel the key is the credential, not the token';
   const r = await raw();
   r.send({ type: 'hello', v: 1 });
   const e = await r.next((m) => m.type === 'error');
@@ -878,5 +927,5 @@ if (hold > 0 && !process.argv.includes('--lockout')) {
 
 a.ws.close();
 await sleep(200);
-console.log(`\n${pass} passed, ${fail} failed`);
+console.log(`\n${pass} passed, ${fail} failed${skip ? `, ${skip} not applicable here` : ''}`);
 process.exit(fail === 0 ? 0 : 1);
