@@ -108,20 +108,29 @@ export function DeviceWidget({
     else onOpen();
   };
 
-  // The card: gold when it is on, quiet when it is not.
-  const lit = on || held;
+  // A device the hub cannot reach right now is grey: the card never lights up (its last known
+  // "on" is not something the hub can vouch for any more), and every line of it is in the muted
+  // ink — the name included, which is all that is left of the device while it is away. The card
+  // stays readable rather than nearly invisible: the point is to recognise which device it is.
+  const away = !reachable;
+  // The card: gold when it is on, quiet when it is not, grey when it is away.
+  const lit = !away && (on || held);
+  const ink = away ? t.muted : t.text;
   const card = [
     styles.card,
     {
       backgroundColor: lit ? t.glowFill : t.card,
       borderColor: lit ? t.glowBorder : t.border,
       borderRadius: t.cardRadius,
-      opacity: reachable ? (down ? 0.88 : 1) : 0.4,
+      opacity: away ? 0.55 : down ? 0.88 : 1,
     },
     cardStyle,
   ];
 
   const note = status === 'offline' ? 'offline' : status === 'unreachable' ? 'unreachable' : null;
+  // While it is away the name is shown whatever the grid said: a grey tile with a reading and no
+  // name is an anonymous box, and the name is the one thing still worth showing.
+  const showName = !hideName || away;
 
   // The icon tile: filled gold when the device is on.
   const tile = (
@@ -154,19 +163,22 @@ export function DeviceWidget({
         )}
       </View>
     );
-    const hasTemp = temp !== undefined && typeof temp.value === 'number';
+    const hasTemp = !away && temp !== undefined && typeof temp.value === 'number';
     const hasHumid = humid !== undefined && typeof humid.value === 'number';
     // A temperature sensor: the degrees big, the unit small beside them, and
     // humidity + freshness on the quiet line underneath.
-    const footer =
-      temp !== undefined
+    const footer = away
+      ? ''
+      : temp !== undefined
         ? [hasHumid ? `Humidity ${Math.round(Number(humid.value) / 10)}%` : null, updated]
             .filter((p): p is string => p !== null)
             .join(' · ')
         : (updated ?? '');
-    const headline = temp === undefined ? headlineOf(entity) : null;
+    // Away: no reading is claimed, only the placeholder dash under the name.
+    const headline = temp === undefined ? (away ? '—' : headlineOf(entity)) : null;
     const degrees = hasTemp ? Number(temp.value) / 10 : null;
-    const bigNumber = degrees !== null ? (temperatureUnit === 'F' ? cToF(degrees) : degrees).toFixed(1) : temp !== undefined ? '—' : null;
+    const bigNumber =
+      degrees !== null ? (temperatureUnit === 'F' ? cToF(degrees) : degrees).toFixed(1) : temp !== undefined ? '—' : null;
     const unit = temperatureUnit === 'F' ? '°F' : '°C';
     return (
       <View style={card}>
@@ -182,24 +194,24 @@ export function DeviceWidget({
           style={[styles.inner, styles.sensor, down && styles.pressed, held && styles.pressedHeld]}
         >
           {head}
-          {!hideName && (
-            <Text style={[styles.name, { color: t.text }]} numberOfLines={1}>
+          {showName && (
+            <Text style={[styles.name, { color: ink }]} numberOfLines={1}>
               {displayName}
             </Text>
           )}
           {bigNumber !== null ? (
             <View style={styles.bigRow}>
-              <Text style={[styles.bigReading, { color: t.text }]} numberOfLines={1}>
+              <Text style={[styles.bigReading, { color: ink }]} numberOfLines={1}>
                 {bigNumber}
               </Text>
               {degrees !== null && <Text style={[styles.bigUnit, { color: t.muted }]}>{unit}</Text>}
             </View>
           ) : headline !== null ? (
-            <Text style={[styles.bigReading, { color: t.text }]} numberOfLines={1}>
+            <Text style={[styles.bigReading, { color: ink }]} numberOfLines={1}>
               {headline}
             </Text>
           ) : null}
-          {temp === undefined && gridReadings(entity).length > 1 ? <ReadingsGrid entity={entity} /> : null}
+          {!away && temp === undefined && gridReadings(entity).length > 1 ? <ReadingsGrid entity={entity} /> : null}
           {footer !== '' && (
             <Text style={[styles.footer, { color: t.muted }]} numberOfLines={1}>
               {footer}
@@ -224,7 +236,8 @@ export function DeviceWidget({
         color={colorOf(entity)}
         spoken={`${title} is ${spoken}`}
         note={note}
-        cardStyle={[cardStyle, !reachable && { opacity: 0.4 }]}
+        away={away}
+        cardStyle={[cardStyle, away && { opacity: 0.55 }]}
         onChange={(v) => {
           if (!reachable) {
             onUnreachable?.();
@@ -260,11 +273,11 @@ export function DeviceWidget({
           <View style={styles.thermoHead}>
             {tile}
             <View style={styles.text}>
-              <Text style={[styles.name, { color: t.text }]} numberOfLines={1}>
+              <Text style={[styles.name, { color: ink }]} numberOfLines={1}>
                 {displayName}
               </Text>
               <Text style={[styles.sub, { color: t.muted }]} numberOfLines={1}>
-                now {current.toFixed(1)}° · target {target.toFixed(1)}°
+                {away ? (note ?? 'offline') : `now ${current.toFixed(1)}° · target ${target.toFixed(1)}°`}
               </Text>
             </View>
           </View>
@@ -274,10 +287,11 @@ export function DeviceWidget({
     );
   }
 
-  // A switchable device: the icon, the name, and what it is doing.
-  const subtitle = subtitleOf(entity);
-  const colour = colorOf(entity);
-  const battery = batteryOf(entity);
+  // A switchable device: the icon, the name, and what it is doing. While it is away it says
+  // nothing about what it is doing — the note below says why.
+  const subtitle = away ? null : subtitleOf(entity);
+  const colour = away ? null : colorOf(entity);
+  const battery = away ? null : batteryOf(entity);
   const percent = attrOf(entity, 'brightness');
   const brightness =
     percent !== undefined && typeof percent.value === 'number' ? Math.round((percent.value / 254) * 100) : null;
@@ -306,7 +320,7 @@ export function DeviceWidget({
             <Text style={[styles.grip, { color: t.accentInk }]}>{brightness}%</Text>
           ) : null}
         </View>
-        <Text style={[styles.name, { color: t.text }]} numberOfLines={1}>
+        <Text style={[styles.name, { color: ink }]} numberOfLines={1}>
           {displayName}
         </Text>
         {subtitle !== null && (

@@ -1164,7 +1164,7 @@
               </div>
               <div class="device-btn" style="opacity:.55">
                 <div class="icon"><svg><use href="#i-sensor"/></svg></div>
-                <div class="body"><div class="name">Window</div><div class="val dim">offline</div></div>
+                <div class="body"><div class="name">Window</div><div class="val dim">&mdash;</div><div class="val dim">offline</div></div>
               </div>
             </div>
             <div class="add-device" style="margin:14px 14px 0"><svg><use href="#i-plus"/></svg>Add a device</div>
@@ -1180,7 +1180,10 @@
       <div class="fig-cap"><span class="fig-state">Датчики и кнопка</span><div class="cap-title">Читалки в той же сетке</div>
         <div class="cap-note">Датчик — та же кнопка, только без включения: под именем показание.
           Кнопка без настроек объясняет это в листе («This button has no settings here — it can trigger rules.»),
-          а «Last pressed: 2 min ago» живёт там же. Устройство недоступного чипа гаснет и пишет «offline».</div></div>
+          а «Last pressed: 2 min ago» живёт там же. Устройство недоступного чипа становится серым (прозрачность 0.55,
+          весь текст приглушённым цветом, ничего не горит золотом даже если было включено): показания оно больше не
+          утверждает — вместо значения «&mdash;» и подпись «offline», а имя остаётся всегда, даже там, где сетка его прячет,
+          и служит плейсхолдером.</div></div>
     </div>
 
 

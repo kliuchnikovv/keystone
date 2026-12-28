@@ -149,6 +149,16 @@ class RuleEngine {
   void set_fire_hook(FireFn fn, void* ctx) noexcept { fire_fn_ = fn; fire_ctx_ = ctx; }
   void set_state_reader(ReadFn fn, void* ctx) noexcept { read_fn_ = fn; read_ctx_ = ctx; }
 
+  // Can this action be carried out right now? The brain answers from the registry
+  // (core/automation_action.hpp). A rule whose target is momentarily absent — a co-processor in
+  // the middle of a declaration cycle: an OTA or commissioner-image swap, a Zigbee device
+  // joining, a chip that crashed (SPEC §4.4) — stays quiet instead of burning its cool-down on an
+  // action that nothing can send, the same way an unknown clock or state keeps it quiet. Without
+  // the hook every action is taken to be ready.
+  using ReadyFn = bool (*)(void* ctx, std::uint16_t entity, std::uint8_t attr,
+                           const hubproto::Value& value);
+  void set_ready_check(ReadyFn fn, void* ctx) noexcept { ready_fn_ = fn; ready_ctx_ = ctx; }
+
   // Is `minute` inside the rule's time window? No window = always; window set but
   // minute unknown (-1) = never. A sun-relative end needs `sun`; without it (no location, polar
   // day/night) the answer is "never", like an unknown clock. A sun-relative end that lands outside
@@ -328,6 +338,8 @@ class RuleEngine {
   void* action_ctx_ = nullptr;
   FireFn fire_fn_ = nullptr;
   void* fire_ctx_ = nullptr;
+  ReadyFn ready_fn_ = nullptr;
+  void* ready_ctx_ = nullptr;
   Rule rules_[MaxRules];
   bool fired_[MaxRules] = {};                // cool-down bookkeeping, not persisted
   std::uint32_t last_fire_ms_[MaxRules] = {};
@@ -378,11 +390,19 @@ void RuleEngine<Dispatcher, MaxRules>::evaluate(
             static_cast<std::uint32_t>(r.cooldown_s) * 1000u) {
       continue;
     }
-    if (fire_fn_ != nullptr) fire_fn_(fire_ctx_, static_cast<std::size_t>(i), r);
-    std::uint16_t seq = 0;
-    if (action_fn_ == nullptr || !action_fn_(action_ctx_, r.action_entity, r.action_attr, r.action_value, now)) {
-      disp_.send(r.action_entity, r.action_attr, r.action_value, now, seq);
+    // Nothing can be sent while the target is not there: stay quiet rather than spend the
+    // cool-down (and tell the history it fired) on an action that goes nowhere.
+    if (ready_fn_ != nullptr && !ready_fn_(ready_ctx_, r.action_entity, r.action_attr, r.action_value)) {
+      continue;
     }
+    if (fire_fn_ != nullptr) fire_fn_(fire_ctx_, static_cast<std::size_t>(i), r);
+    bool done = action_fn_ != nullptr &&
+                action_fn_(action_ctx_, r.action_entity, r.action_attr, r.action_value, now);
+    if (!done) {
+      std::uint16_t seq = 0;
+      done = disp_.send(r.action_entity, r.action_attr, r.action_value, now, seq);
+    }
+    if (!done) continue;  // the registry refused it after all: no cool-down, try on the next edge
     fired_[i] = true;
     last_fire_ms_[i] = now;
   }

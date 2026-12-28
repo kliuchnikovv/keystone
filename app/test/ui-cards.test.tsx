@@ -162,3 +162,81 @@ describe('the room chips', () => {
     expect(onPick).toHaveBeenCalledWith('Living room');
   });
 });
+
+describe('a device the hub cannot reach', () => {
+  // Grey, and its name is what is left: the card claims no reading and no state it cannot vouch
+  // for, so the name stands in as the placeholder.
+  const sensor = (name: string): Entity => ({
+    id: 0x300,
+    name,
+    room: 'Bedroom',
+    chip: 1,
+    device: 'sensor',
+    attrs: [attr(0x10, 'temperature', 'i16', 234), attr(0x11, 'humidity', 'u16', 580)],
+  });
+
+  function away(e: Entity, extra: Record<string, unknown> = {}) {
+    render(
+      <ThemeProvider mode="light">
+        <DeviceWidget entity={e} status="offline" reachable={false} onOpen={() => {}} {...extra} />
+      </ThemeProvider>,
+    );
+    return screen.getByLabelText(`Device ${e.name}`);
+  }
+
+  it('goes grey and stops claiming a reading', () => {
+    const card = away(sensor('Climate'), { updatedText: '12 s ago' });
+    const name = within(card).getByText('Climate');
+    expect(name.getAttribute('style')).toContain('rgb(116, 109, 93)'); // the muted ink
+    expect(within(card).getByText('—')).toBeTruthy();
+    expect(within(card).queryByText('23.4')).toBeNull();
+    expect(within(card).queryByText(/updated/)).toBeNull();
+    expect(within(card).getByText('offline')).toBeTruthy();
+  });
+
+  it('keeps its name even where the grid would have hidden it', () => {
+    // A lone sensor of its kind normally shows no name — but a grey tile with neither a name nor
+    // a reading is an anonymous box, so while it is away the name comes back.
+    const card = away(sensor('Climate'), { hideName: true });
+    expect(within(card).getByText('Climate')).toBeTruthy();
+  });
+
+  it('a lamp that was on does not stay gold while it is away', () => {
+    const el = away(lamp(true));
+    const card = el.parentElement?.getAttribute('style') ?? '';
+    expect(card).not.toContain('rgba(207, 159, 51, 0.55)'); // no gold hairline
+    expect(card).toContain('rgb(232, 225, 208)'); // the plain one
+    expect(within(el).queryByText('On')).toBeNull();
+  });
+  it('a dimmable lamp that is away shows no level and no glow', () => {
+    const dim: Entity = {
+      id: 0x101,
+      name: 'Shelf lamp',
+      room: 'Living room',
+      chip: 1,
+      device: 'light',
+      attrs: [
+        attr(1, 'on_off', 'bool', true, ['r', 'w', 'rep']),
+        attr(2, 'brightness', 'u8', 200, ['r', 'w', 'rep']),
+      ],
+    };
+    render(
+      <ThemeProvider mode="light">
+        <DeviceWidget
+          entity={dim}
+          status="offline"
+          reachable={false}
+          onOpen={() => {}}
+          onToggle={() => {}}
+          onBrightness={() => {}}
+        />
+      </ThemeProvider>,
+    );
+    const card = screen.getByLabelText('Device Shelf lamp');
+    expect(card.getAttribute('style') ?? '').not.toContain('rgba(207, 159, 51, 0.55)'); // no gold
+    expect(card.getAttribute('style') ?? '').toContain('rgb(232, 225, 208)'); // the plain hairline
+    expect(within(card).getByText('Shelf lamp')).toBeTruthy();
+    expect(within(card).getByText('—')).toBeTruthy();
+    expect(within(card).queryByText('79%')).toBeNull();
+  });
+});

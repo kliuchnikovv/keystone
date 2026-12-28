@@ -28,6 +28,10 @@ class TimerTable {
   // Beyond this threshold, an overdue timer is considered stale and dropped.
   static constexpr std::uint64_t kDefaultMaxOverdueSeconds = 600;  // 10 minutes
 
+  // How long poll() keeps re-trying a timer whose action could not be carried out (the device is
+  // not in the registry right now). Same ten minutes a schedule's late window allows.
+  static constexpr std::uint32_t kDefaultGiveUpMs = 600000;
+
   struct Timer {
     bool                active = false;
     std::uint16_t       entity_id = 0;
@@ -38,7 +42,9 @@ class TimerTable {
     bool                has_wall_deadline = false;
   };
 
-  using FireCallback = void (*)(void* ctx, std::size_t slot, std::uint16_t entity_id,
+  // Returns whether the action was actually carried out. False ("the device is not in the
+  // registry right now") keeps the timer for a later poll instead of consuming it — see poll().
+  using FireCallback = bool (*)(void* ctx, std::size_t slot, std::uint16_t entity_id,
                                 std::uint8_t attr_id, const hubproto::Value& val);
 
   // Schedule a timer. Returns slot index (0..MaxTimers-1) or -1 if full.
@@ -129,32 +135,57 @@ class TimerTable {
   }
 
   // Poll for due timers and invoke `cb` for each. Returns count of fired timers.
+  //
+  // `cb` says whether the action was actually carried out. A timer used to delete itself before
+  // the action was even tried, so one that came due while its device was missing from the
+  // registry — a co-processor in the middle of a declaration cycle: an OTA or commissioner-image
+  // swap, a Zigbee device joining, a chip that crashed (SPEC §4.4) — was simply lost, silently.
+  // Now it stays and is tried again on later polls, until `give_up_ms` past its deadline (the
+  // same patience a schedule's late window gives).
   std::size_t poll(std::uint32_t now_monotonic_ms, std::uint64_t now_epoch_s,
-                   FireCallback cb, void* ctx) noexcept {
+                   FireCallback cb, void* ctx,
+                   std::uint32_t give_up_ms = kDefaultGiveUpMs) noexcept {
     std::size_t fired = 0;
     for (std::size_t i = 0; i < MaxTimers; ++i) {
       Timer& tm = timers_[i];
       if (!tm.active) continue;
 
       bool due = false;
+      bool gave_up = false;
       if (tm.has_wall_deadline && now_epoch_s > 0) {
         due = (now_epoch_s >= tm.deadline_epoch_s);
+        gave_up = due && (now_epoch_s - tm.deadline_epoch_s) > give_up_ms / 1000u;
       } else {
         // Relative evaluation: either a relative timer, or an absolute one
         // whose clock isn't known yet — in both cases `when_monotonic_ms`
         // holds a valid remaining-delay anchor (fresh after load()).
-        due = (static_cast<std::int32_t>(now_monotonic_ms - tm.when_monotonic_ms) >= 0);
+        const std::int32_t late = static_cast<std::int32_t>(now_monotonic_ms - tm.when_monotonic_ms);
+        due = late >= 0;
+        gave_up = due && static_cast<std::uint32_t>(late) > give_up_ms;
       }
 
-      if (due) {
+      if (!due) continue;
+      if (gave_up) {
+        // Its device never came back. Dropping it beats firing hours late.
         tm.active = false;
-        ++fired;
-        if (cb) {
-          cb(ctx, i, tm.entity_id, tm.attr_id, tm.value);
-        }
+        pruned_ = true;
+        continue;
       }
+      if (cb != nullptr && !cb(ctx, i, tm.entity_id, tm.attr_id, tm.value)) {
+        continue;  // nothing went out: keep the timer and try again
+      }
+      tm.active = false;
+      ++fired;
     }
     return fired;
+  }
+
+  // True once after poll() dropped a timer it gave up on: the stored table changed without
+  // anything firing, so the caller saves it.
+  bool take_pruned() noexcept {
+    const bool p = pruned_;
+    pruned_ = false;
+    return p;
   }
 
   // Serialized size needed for current active timers.
@@ -269,6 +300,7 @@ class TimerTable {
 
  private:
   Timer timers_[MaxTimers] = {};
+  bool pruned_ = false;
 };
 
 }  // namespace core

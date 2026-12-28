@@ -69,6 +69,7 @@
 #include "core/command_dispatcher.hpp"
 #include "core/reconciler.hpp"
 #include "core/ota_verifier.hpp"
+#include "core/automation_action.hpp"
 #include "core/rule_engine.hpp"
 #include "core/timer_table.hpp"
 #include "core/schedule_table.hpp"
@@ -2623,9 +2624,7 @@ int cmd_toggle(int argc, char** argv) {
 
 // A timer's action value. "toggle" is stored as U8 2 (a Bool attribute can never
 // hold it): it is resolved against the live state when the timer fires.
-bool is_toggle(const hubproto::Value& v) {
-  return v.type == hubproto::ValueType::U8 && v.raw[0] == 2;
-}
+bool is_toggle(const hubproto::Value& v) { return core::is_toggle_value(v); }
 const char* timer_action_text(const hubproto::Value& v) {
   return is_toggle(v) ? "toggle" : (v.as_bool() ? "on" : "off");
 }
@@ -2662,11 +2661,14 @@ void run_group(Dispatcher& disp, Registry& reg, std::uint8_t group_id, core::Gro
            static_cast<unsigned>(sent), static_cast<unsigned>(g->count - sent));
 }
 
-void run_scene(Dispatcher& disp, Registry& reg, std::uint8_t scene_id, std::uint32_t now, const char* kind) {
+// Apply a scene. TRUE means something went out (or there was nothing that could ever go out, so
+// there is no point in trying again): a timer or a schedule keeps itself for a later try when a
+// scene's devices are all missing for the moment — see run_action().
+bool run_scene(Dispatcher& disp, Registry& reg, std::uint8_t scene_id, std::uint32_t now, const char* kind) {
   const auto* sc = g_scenes != nullptr ? g_scenes->find_by_id(scene_id) : nullptr;
   if (sc == nullptr) {
     ESP_LOGW(kTag, "%s: scene %u no longer exists", kind, static_cast<unsigned>(scene_id));
-    return;
+    return true;  // waiting changes nothing: the scene is gone for good
   }
   CmdSrcScope src(core::CmdSource::Scene);
   const auto res = core::app::apply_scene(reg, *g_scenes, sc->name,
@@ -2674,37 +2676,55 @@ void run_scene(Dispatcher& disp, Registry& reg, std::uint8_t scene_id, std::uint
                                             std::uint16_t seq = 0;
                                             return disp.send(e, a, v, now, seq);
                                           });
+  if (res.sent == 0 && res.skipped != 0) {
+    ESP_LOGW(kTag, "%s: scene %s sent nothing — all %u of its devices are away right now", kind,
+             sc->name, static_cast<unsigned>(res.skipped));
+    return false;
+  }
   ev_plain(core::EventKind::Scene, static_cast<std::uint8_t>(scene_via(kind)), scene_id);
   ESP_LOGI(kTag, "%s applied scene %s: %u sent, %u skipped", kind, sc->name,
            static_cast<unsigned>(res.sent), static_cast<unsigned>(res.skipped));
+  return true;
 }
 
-void run_action(Dispatcher& disp, Registry& reg, std::uint32_t now, const char* kind,
+// Run a timer's or a schedule's action. TRUE means it actually went out — the table consumes the
+// automation only then (core/automation_action.hpp): a device can be missing from the registry
+// for a moment (a co-processor in the middle of a declaration cycle — the Matter chip going into
+// its commissioner image and back, a Zigbee device joining, an OTA swap, a crash), and an
+// automation that was consumed by an attempt which sent nothing used to be lost without a word.
+// A failed attempt records no history event either: nothing happened, so nothing is reported.
+bool run_action(Dispatcher& disp, Registry& reg, std::uint32_t now, const char* kind,
                 std::size_t slot, std::uint16_t entity_id, std::uint8_t attr_id,
                 const hubproto::Value& val) {
   const core::EventKind trigger = std::strcmp(kind, "timer") == 0 ? core::EventKind::Timer : core::EventKind::Schedule;
   if (entity_id == core::kSceneTarget) {
+    if (!run_scene(disp, reg, attr_id, now, kind)) return false;
     ev_attr(trigger, entity_id, attr_id, nullptr, 0, static_cast<std::uint16_t>(slot));
-    run_scene(disp, reg, attr_id, now, kind);
-    return;
+    return true;
   }
-  hubproto::Value v = val;
-  if (is_toggle(val)) {
-    hubproto::Value cur{};
-    if (!reg.get_value(entity_id, attr_id, cur) || cur.type != hubproto::ValueType::Bool) {
-      ESP_LOGW(kTag, "%s #%u: toggle skipped, state of 0x%04x unknown", kind,
-               static_cast<unsigned>(slot), static_cast<unsigned>(entity_id));
-      return;
+  hubproto::Value v{};
+  const core::ActionReady ready = core::resolve_action(reg, entity_id, attr_id, val, v);
+  if (ready != core::ActionReady::Ok) {
+    // Said once per table per 10 s: the main loop retries ten times a second while the device is
+    // away, and the window it keeps trying in is minutes long.
+    static std::uint32_t s_last_said_ms[2] = {0, 0};
+    const std::size_t which = trigger == core::EventKind::Timer ? 0 : 1;
+    if (s_last_said_ms[which] == 0 || now - s_last_said_ms[which] >= 10000u) {
+      s_last_said_ms[which] = now;
+      ESP_LOGW(kTag, "%s #%u waits: entity 0x%04x attr 0x%02x — %s", kind,
+               static_cast<unsigned>(slot), static_cast<unsigned>(entity_id),
+               static_cast<unsigned>(attr_id), core::action_ready_text(ready));
     }
-    v = hubproto::Value::make_bool(!cur.as_bool());
+    return false;
   }
   ev_attr(trigger, entity_id, attr_id, &v, 0, static_cast<std::uint16_t>(slot));
   CmdSrcScope src(cmd_src_of(kind));
   std::uint16_t seq = 0;
-  disp.send(entity_id, attr_id, v, now, seq);
+  const bool sent = disp.send(entity_id, attr_id, v, now, seq);
   ESP_LOGI(kTag, "%s #%u fired: entity 0x%04x attr 0x%02x (seq=%u)", kind,
            static_cast<unsigned>(slot), static_cast<unsigned>(entity_id),
            static_cast<unsigned>(attr_id), static_cast<unsigned>(seq));
+  return sent;
 }
 
 // True while the hub is re-publishing a gesture it counted itself, so the press handler does
@@ -6462,6 +6482,18 @@ extern "C" void app_main(void) {
   }
   rules.set_action_hook(&rule_action_hook, nullptr);
   rules.set_fire_hook(&rule_fire_hook, nullptr);
+  // A rule whose target is away for the moment (a co-processor re-declaring: the Matter chip in
+  // its commissioner image, a Zigbee device joining, an OTA swap) stays quiet instead of spending
+  // its cool-down — and the history is not told it fired. A scene action is the hub's own work,
+  // so it is always ready; apply_scene() skips whatever is missing device by device.
+  rules.set_ready_check(
+      [](void* ctx, std::uint16_t entity, std::uint8_t attr, const hubproto::Value& v) noexcept -> bool {
+        if (entity == core::kSceneTarget || entity == core::kGroupTarget) return true;
+        auto* r = static_cast<Registry*>(ctx);
+        hubproto::Value out{};
+        return core::resolve_action(*r, entity, attr, v, out) == core::ActionReady::Ok;
+      },
+      &reg);
   rules.set_sun(&sun_cb, nullptr);
   restore_location();
 
@@ -6817,11 +6849,16 @@ extern "C" void app_main(void) {
                      [](void* ctx, std::size_t slot, std::uint16_t entity_id,
                         std::uint8_t attr_id, const hubproto::Value& val) {
                        auto* c = static_cast<TimerFireContext*>(ctx);
+                       // False keeps the timer for a later try: its device is away right now.
+                       if (!run_action(*c->disp, *c->reg, c->now_ms, "timer", slot, entity_id,
+                                       attr_id, val)) {
+                         return false;
+                       }
                        c->fired = true;
-                       run_action(*c->disp, *c->reg, c->now_ms, "timer", slot, entity_id,
-                                  attr_id, val);
+                       return true;
                      }, &fc);
-    if (fc.fired) {
+    // Saved after a fire, and after poll() gave up on one whose device never came back.
+    if (fc.fired || timer_table.take_pruned()) {
       persist_timers(timer_table, t);
     }
 
@@ -6838,8 +6875,9 @@ extern "C" void app_main(void) {
           local,
           [](void* ctx, std::size_t slot, const Schedules::Schedule& s) {
             auto* c = static_cast<TimerFireContext*>(ctx);
-            run_action(*c->disp, *c->reg, c->now_ms, "schedule", slot, s.entity_id,
-                       s.attr_id, s.value);
+            // False leaves the schedule unfired, so a later poll inside its late window runs it.
+            return run_action(*c->disp, *c->reg, c->now_ms, "schedule", slot, s.entity_id,
+                              s.attr_id, s.value);
           },
           &fc, core::ScheduleTable<8>::kDefaultMaxLateMin, have_sun ? &sun : nullptr);
       // Saved after a fire (keeps last_fired_day across reboots, drops a finished one-off) and after an expired one-off was dropped.

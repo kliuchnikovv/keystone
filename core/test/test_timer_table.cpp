@@ -16,7 +16,10 @@ struct FiredRecord {
   bool fired = false;
 };
 
-void test_callback(void* ctx, std::size_t slot, std::uint16_t entity_id,
+// The callback says whether the action was actually carried out; these tests are about the
+// table's own clock, so it always was. That an action which could NOT go out keeps the timer is
+// in test_automation_gap.cpp.
+bool test_callback(void* ctx, std::size_t slot, std::uint16_t entity_id,
                    std::uint8_t attr_id, const hubproto::Value& val) {
   auto* rec = static_cast<FiredRecord*>(ctx);
   rec->slot = slot;
@@ -24,6 +27,7 @@ void test_callback(void* ctx, std::size_t slot, std::uint16_t entity_id,
   rec->attr_id = attr_id;
   rec->val = val;
   rec->fired = true;
+  return true;
 }
 
 }  // namespace

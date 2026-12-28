@@ -52,7 +52,10 @@ class ScheduleTable {
     std::int32_t    once_day = 0;  // 0 = recurring; else the one civil_day_number it runs on, then it is gone
   };
 
-  using FireCallback = void (*)(void* ctx, std::size_t slot, const Schedule& s);
+  // Returns whether the action was actually carried out. False ("the device is not in the
+  // registry right now") leaves the schedule unfired, so a later poll inside the late window
+  // runs it — see poll().
+  using FireCallback = bool (*)(void* ctx, std::size_t slot, const Schedule& s);
 
   // Add a schedule. Returns the slot (0..MaxSchedules-1), or -1 if the table is
   // full or the arguments are out of range.
@@ -145,9 +148,15 @@ class ScheduleTable {
       if (due < 0 || due >= 24 * 60) continue;  // a sun offset that leaves the day: skipped today
       const int late = minute_now - due;
       if (late < 0 || late > max_late_min) continue;
+      // Fire it — and only count it as fired for today once the action has actually gone out.
+      // A schedule used to burn its day on an attempt that sent nothing: when its device is
+      // momentarily absent from the registry (a co-processor in the middle of a declaration
+      // cycle — an OTA or commissioner-image swap, a Zigbee device joining, a chip that crashed,
+      // SPEC §4.4) there is no command to send, and the schedule was lost without a word. The
+      // late window above is the bound on the retries.
+      if (cb != nullptr && !cb(ctx, i, s)) continue;
       s.last_fired_day = today;
       ++fired;
-      if (cb != nullptr) cb(ctx, i, s);
       if (s.once_day != 0) s.active = false;  // a one-off has done its job
     }
     return fired;

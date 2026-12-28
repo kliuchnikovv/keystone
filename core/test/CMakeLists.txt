@@ -18,6 +18,7 @@ add_executable(core_tests
   test_entity_icons.cpp
   test_timer_table.cpp
   test_schedule_table.cpp
+  test_automation_gap.cpp
   test_scene_table.cpp
   test_group_table.cpp
   test_presence.cpp

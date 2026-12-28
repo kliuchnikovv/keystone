@@ -41,11 +41,25 @@ export interface DimmerProps {
   spoken?: string;
   /** "offline" — the lamp cannot be reached right now. */
   note?: string | null;
+  /** The hub cannot reach the lamp: the card goes grey, keeps its name, and claims no level. */
+  away?: boolean;
   /** The card's size in the grid. */
   cardStyle?: StyleProp<ViewStyle>;
 }
 
-export function Dimmer({ value, on, onChange, onToggle, onOpen, color = null, title, spoken, note = null, cardStyle }: DimmerProps) {
+export function Dimmer({
+  value,
+  on,
+  onChange,
+  onToggle,
+  onOpen,
+  color = null,
+  title,
+  spoken,
+  note = null,
+  away = false,
+  cardStyle,
+}: DimmerProps) {
   const t = useTheme();
   const [width, setWidth] = useState(0);
   // Where the drag started, and where the level was then.
@@ -93,7 +107,7 @@ export function Dimmer({ value, on, onChange, onToggle, onOpen, color = null, ti
       onResponderRelease={release}
       onResponderTerminate={release}
       onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
-      style={[styles.card, { borderColor: on ? t.glowBorder : t.border, borderRadius: t.cardRadius }, cardStyle]}
+      style={[styles.card, { borderColor: on && !away ? t.glowBorder : t.border, borderRadius: t.cardRadius }, cardStyle]}
     >
       {/* The fill: the level, as a warm wash with a gold edge. */}
       <View pointerEvents="none" style={styles.fillLayer}>
@@ -101,12 +115,18 @@ export function Dimmer({ value, on, onChange, onToggle, onOpen, color = null, ti
           testID="dimmer-fill"
           style={[
             styles.fill,
-            { width: `${level}%`, backgroundColor: on ? 'rgba(207,159,51,0.26)' : 'rgba(207,159,51,0.10)' },
+            {
+              width: away ? '0%' : `${level}%`,
+              backgroundColor: on && !away ? 'rgba(207,159,51,0.26)' : 'rgba(207,159,51,0.10)',
+            },
           ]}
         />
         <View
           pointerEvents="none"
-          style={[styles.edge, { left: `${level}%`, backgroundColor: t.accent, opacity: on ? 0.8 : 0.35 }]}
+          style={[
+            styles.edge,
+            { left: away ? '0%' : `${level}%`, backgroundColor: t.accent, opacity: away ? 0 : on ? 0.8 : 0.35 },
+          ]}
         />
       </View>
 
@@ -114,22 +134,24 @@ export function Dimmer({ value, on, onChange, onToggle, onOpen, color = null, ti
         <View
           accessible={spoken !== undefined}
           accessibilityLabel={spoken}
-          style={[styles.tile, { backgroundColor: on ? t.accent : t.fill }]}
+          style={[styles.tile, { backgroundColor: on && !away ? t.accent : t.fill }]}
         >
-          <Glyph name="light" size={21} color={on ? t.onAccent : t.muted} filled={on} />
+          <Glyph name="light" size={21} color={on && !away ? t.onAccent : t.muted} filled={on && !away} />
         </View>
         <View style={styles.text}>
           {title !== undefined ? (
-            <Text style={[styles.name, { color: t.text }]} numberOfLines={1}>
+            <Text style={[styles.name, { color: away ? t.muted : t.text }]} numberOfLines={1}>
               {title}
             </Text>
           ) : null}
-          <Text style={[styles.sub, { color: on ? t.accentInk : t.muted }]} numberOfLines={1}>
-            {on ? 'On' : 'Off'}
+          <Text style={[styles.sub, { color: away ? t.muted : on ? t.accentInk : t.muted }]} numberOfLines={1}>
+            {away ? '—' : on ? 'On' : 'Off'}
           </Text>
         </View>
-        <Text style={[styles.grip, { color: t.accentInk }]}>{level}%</Text>
-        {color !== null ? <View style={[styles.colorDot, { backgroundColor: color, borderColor: t.card }]} /> : null}
+        {away ? null : <Text style={[styles.grip, { color: t.accentInk }]}>{level}%</Text>}
+        {color !== null && !away ? (
+          <View style={[styles.colorDot, { backgroundColor: color, borderColor: t.card }]} />
+        ) : null}
       </View>
       {note !== null ? <Text style={[styles.note, { color: t.muted }]}>{note}</Text> : null}
     </Pressable>

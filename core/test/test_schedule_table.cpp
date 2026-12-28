@@ -18,12 +18,16 @@ struct Fired {
   bool on = false;
 };
 
-void on_fire(void* ctx, std::size_t slot, const core::ScheduleTable<4>::Schedule& s) {
+// The callback says whether the action went out; these tests are about the table's own clock, so
+// it always did. That an action which could NOT go out leaves the schedule unfired is in
+// test_automation_gap.cpp.
+bool on_fire(void* ctx, std::size_t slot, const core::ScheduleTable<4>::Schedule& s) {
   auto* f = static_cast<Fired*>(ctx);
   ++f->count;
   f->slot = slot;
   f->entity = s.entity_id;
   f->on = s.value.as_bool();
+  return true;
 }
 
 // 2026-10-12 is a Monday.
