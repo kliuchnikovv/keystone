@@ -69,6 +69,7 @@ Matter-controller в масштабе, Thread border router, полноценн�
 - Wi-Fi STA + SNTP, пароль Wi-Fi в NVS, 30-секундный trial при смене сети с автооткатом, `wifi.scan` для приложения.
 - Персистентные правила (с окном времени, доп. условием и cooldown), расписания (включая once-on-date и sunrise/sunset ±180 мин), таймеры, сцены со стабильным id, имена сущностей, desired-state + reconciler.
 - Chip-мониторинг (silent 20 с, flapping ≥3 перезагрузок за 5 мин), `self`-entities (uptime/heap/boot_id/rx-tx/CRC) каждого чипа.
+- Автоматизация переживает «дыру объявления» (HELLO/смена `boot_id` временно убирают сущности чипа из реестра): расписание, таймер и правило отмечают себя выполненными только после отправки. Разбор — [docs/automation-gaps.md](automation-gaps.md) (хост-тесты, на железе не проверено).
 - OTA обоих C6 с проверкой образа и откатом (`ota <chip> <url> <sha256>`, `ota status`).
 - WebSocket-сервер wss://:8443 (TLS 1.2 ECDHE-ECDSA/AES-GCM), токен в NVS, пининг через SHA-256 сертификата, mDNS `keystone.local` + `_keystone._tcp`.
 - Management-операции по сокету: `name.set/clear`, `rule.add/del`, `schedule.add/del`, `timer.add/cancel`, `scene.put/del/apply`, `location.set/clear`, `wifi.set`/`wifi.scan`, `pair`/`unpair`/`identify`.
